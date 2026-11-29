@@ -375,10 +375,10 @@ def test_optional_declaration_is_not_persisted_or_writable() -> None:
         "startup_required" not in get_config_section_metadata(schema).field_section_ids
     )
 
-    # 管理接口的可写字段就是 model_fields ∩ 对外 model_dump 的交集。
-    assert "startup_required" not in config_api._get_fields(instance)
+    # 管理接口的可写字段不含存储专用字段与 ClassVar startup_required。
+    assert "startup_required" not in config_api._get_fields(schema)
     assert "startup_required" not in config_api._get_field_metadata(
-        instance, get_config_section_metadata(schema)
+        schema, get_config_section_metadata(schema)
     )
 
 

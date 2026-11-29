@@ -184,6 +184,16 @@ class ConfigFieldUpdateRequest(BaseModel):
     value: Any = Field(description="新的字段值")
 
 
+def _error_detail_payload(
+    code: ConfigErrorCode,
+    message: str | None = None,
+) -> dict[str, str]:
+    return {
+        "code": code,
+        "message": message or _SAFE_ERROR_MESSAGES[code],
+    }
+
+
 def _config_error(
     code: ConfigErrorCode,
     *,
@@ -191,10 +201,7 @@ def _config_error(
 ) -> HTTPException:
     return HTTPException(
         status_code=_ERROR_STATUS_BY_CODE[code],
-        detail={
-            "code": code,
-            "message": message or _SAFE_ERROR_MESSAGES[code],
-        },
+        detail=_error_detail_payload(code, message),
     )
 
 
@@ -205,12 +212,7 @@ def _config_error_response(
 ) -> JSONResponse:
     return JSONResponse(
         status_code=_ERROR_STATUS_BY_CODE[code],
-        content={
-            "detail": {
-                "code": code,
-                "message": message or _SAFE_ERROR_MESSAGES[code],
-            }
-        },
+        content={"detail": _error_detail_payload(code, message)},
     )
 
 
@@ -255,18 +257,25 @@ class _ConfigAPIRoute(APIRoute):
         return sanitized
 
 
+def _resolve_audit_header(
+    resolver: Callable[[str | None], str],
+    value: str | None,
+) -> str:
+    try:
+        return resolver(value)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT:
+            raise _config_error("invalid_request") from None
+        raise
+
+
 def _require_config_change_reason(
     value: Annotated[
         str | None,
         Header(alias="X-Komari-Change-Reason"),
     ] = None,
 ) -> str:
-    try:
-        return require_management_change_reason(value)
-    except HTTPException as exc:
-        if exc.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT:
-            raise _config_error("invalid_request") from None
-        raise
+    return _resolve_audit_header(require_management_change_reason, value)
 
 
 def _resolve_config_request_id(
@@ -275,12 +284,7 @@ def _resolve_config_request_id(
         Header(alias="X-Request-ID"),
     ] = None,
 ) -> str:
-    try:
-        return resolve_management_request_id(value)
-    except HTTPException as exc:
-        if exc.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT:
-            raise _config_error("invalid_request") from None
-        raise
+    return _resolve_audit_header(resolve_management_request_id, value)
 
 
 def _parse_strong_revision_etag(request: Request, if_match: str) -> int:

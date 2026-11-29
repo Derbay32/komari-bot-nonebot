@@ -273,7 +273,10 @@ class ConfigManager:
                 )
 
     def _validate_stored_config(self, stored: StoredConfig) -> BaseModel:
-        """按当前 Schema 校验存储快照；失败时抛出脱敏的持久化损坏异常。"""
+        """按当前 Schema 与正整数修订约束校验存储快照；失败时抛出脱敏异常。"""
+        if isinstance(stored.revision, bool) or stored.revision < 1:
+            msg = f"[{self._plugin_name}] 持久化配置修订号无效"
+            raise StoredConfigCorruptedError(msg)
         try:
             return self._config_schema(**stored.config_data)
         except (ValidationError, ValueError, TypeError):
@@ -573,13 +576,12 @@ class ConfigManager:
             msg = f"[{self._plugin_name}] 配置缓存意外丢失"
             raise RuntimeError(msg)
 
-    async def get_fresh_snapshot_async(self) -> ConfigSnapshot:
-        """绕过进程内陈旧缓存直接读取 PostgreSQL 最新快照。
-
-        空表首次读取时调用 ``insert_if_absent_async`` 初始化单行（revision = 1）；
-        存储读写异常或持久化记录损坏时直接失败，绝不退回内存缓存。
-        """
-        self._ensure_watcher_registered()
+    async def _fetch_or_init_fresh_stored_async(
+        self,
+        *,
+        log_reload: bool = False,
+    ) -> StoredConfig:
+        """从存储读取最新快照（缺失则初始化），并统一校验与归一化缺省字段。"""
         storage = get_config_storage()
         stored = await storage.fetch_async(self._plugin_name)
         if stored is None:
@@ -588,14 +590,29 @@ class ConfigManager:
                 plugin_name=self._plugin_name,
                 config=initial,
             )
-        else:
-            self._validate_stored_config(stored)
-            try:
-                _, stored = await self._load_and_sync_stored_config_async(stored)
-            except (ValidationError, ValueError, TypeError):
-                msg = f"[{self._plugin_name}] 持久化配置无法通过 Schema 校验"
-                raise StoredConfigCorruptedError(msg) from None
+            if log_reload:
+                logger.info(
+                    f"[{self._plugin_name}] PostgreSQL 无配置，已从 .env 异步重新初始化"
+                )
+        elif log_reload:
+            logger.info(f"[{self._plugin_name}] 已异步从 PostgreSQL 重新加载配置")
 
+        self._validate_stored_config(stored)
+        try:
+            _, stored = await self._load_and_sync_stored_config_async(stored)
+        except (ValidationError, ValueError, TypeError):
+            msg = f"[{self._plugin_name}] 持久化配置无法通过 Schema 校验"
+            raise StoredConfigCorruptedError(msg) from None
+        return stored
+
+    async def get_fresh_snapshot_async(self) -> ConfigSnapshot:
+        """绕过进程内陈旧缓存直接读取 PostgreSQL 最新快照。
+
+        空表首次读取时调用 ``insert_if_absent_async`` 初始化单行（revision = 1）；
+        存储读写异常或持久化记录损坏时直接失败，绝不退回内存缓存。
+        """
+        self._ensure_watcher_registered()
+        stored = await self._fetch_or_init_fresh_stored_async()
         snapshot = self._snapshot_from_stored(stored)
         self._try_accept_stored_snapshot(stored)
         return snapshot
@@ -826,26 +843,7 @@ class ConfigManager:
         """异步从 PostgreSQL 重新加载配置并返回本次重载对应的版本化快照。"""
         self._ensure_watcher_registered()
         async with self._async_lock:
-            storage = get_config_storage()
-            stored = await storage.fetch_async(self._plugin_name)
-            if stored is None:
-                config = self._initialize_from_env()
-                stored = await storage.insert_if_absent_async(
-                    plugin_name=self._plugin_name,
-                    config=config,
-                )
-                logger.info(
-                    f"[{self._plugin_name}] PostgreSQL 无配置，已从 .env 异步重新初始化"
-                )
-            else:
-                self._validate_stored_config(stored)
-                try:
-                    _, stored = await self._load_and_sync_stored_config_async(stored)
-                except (ValidationError, ValueError, TypeError):
-                    msg = f"[{self._plugin_name}] 持久化配置无法通过 Schema 校验"
-                    raise StoredConfigCorruptedError(msg) from None
-                logger.info(f"[{self._plugin_name}] 已异步从 PostgreSQL 重新加载配置")
-
+            stored = await self._fetch_or_init_fresh_stored_async(log_reload=True)
             snapshot = self._snapshot_from_stored(stored)
             self._try_accept_stored_snapshot(stored)
             return snapshot

@@ -378,7 +378,7 @@ async def test_list_is_static_and_detail_reads_fresh_storage_or_fails_closed(
         assert unavailable.status_code == 503
         assert unavailable.json()["detail"]["code"] == "storage_unavailable"
 
-        # 5. 数据库行损坏时返回 503 storage_unavailable，不泄露原始坏值
+        # 5. 数据库行损坏（非法值或非法 revision <= 0）时均返回 503 storage_unavailable
         storage.fail_on_fetch = None
         storage.seed("komari_search", {"max_results": -999}, revision=3, raw=True)
         corrupted = await client.get(
@@ -388,6 +388,35 @@ async def test_list_is_static_and_detail_reads_fresh_storage_or_fails_closed(
         assert corrupted.status_code == 503
         assert corrupted.json()["detail"]["code"] == "storage_unavailable"
         assert "-999" not in corrupted.text
+
+        storage.seed("komari_search", {}, revision=0)
+        corrupted_revision = await client.get(
+            f"{API_PREFIX}/resources/komari_search",
+            headers=_auth_headers(),
+        )
+        assert corrupted_revision.status_code == 503
+        assert corrupted_revision.json()["detail"]["code"] == "storage_unavailable"
+
+        # 6. 空表首次读取遭遇并发插入未归一化行时仍执行缺省字段同步并正常返回
+        storage.rows.pop("komari_search", None)
+
+        async def _concurrent_insert_partial(
+            *,
+            plugin_name: str,
+            config: BaseModel,
+        ) -> StoredConfig:
+            del config
+            return storage.seed(plugin_name, {"max_results": 8}, revision=1, raw=True)
+
+        storage.insert_if_absent_async = _concurrent_insert_partial  # type: ignore[method-assign]
+        synced_detail = await client.get(
+            f"{API_PREFIX}/resources/komari_search",
+            headers=_auth_headers(),
+        )
+        assert synced_detail.status_code == 200
+        assert synced_detail.json()["revision"] == 2
+        assert synced_detail.headers["etag"] == '"2"'
+        assert synced_detail.json()["values"]["max_results"] == 8
 
 
 @pytest.mark.asyncio
