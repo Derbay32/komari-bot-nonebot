@@ -424,6 +424,9 @@ from komari_bot.plugins.config_manager.manager import (
 from komari_bot.plugins.config_manager.manager import (
     ConfigSnapshot as _RealConfigSnapshot,
 )
+from komari_bot.plugins.config_manager.manager import (
+    StoredConfigCorruptedError as _RealStoredConfigCorruptedError,
+)
 
 _inject_package_exports(
     "config_manager",
@@ -434,6 +437,7 @@ _inject_package_exports(
     {
         "ConfigManager": _RealConfigManager,
         "ConfigSnapshot": _RealConfigSnapshot,
+        "StoredConfigCorruptedError": _RealStoredConfigCorruptedError,
     },
 )
 _inject_package_exports(

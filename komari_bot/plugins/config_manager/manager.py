@@ -15,6 +15,9 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, Never
 
 from nonebot import get_plugin_config, logger
+from pydantic import ValidationError
+
+from komari_bot.config.typed_config import public_config_model_field_names
 
 from .storage import StoredConfig, get_config_storage
 
@@ -31,6 +34,10 @@ _SECURITY_CONFIG_MAX_STALENESS_SECONDS = 0.25
 
 class ConfigUpdateConflictError(RuntimeError):
     """配置在连续重试期间仍被其他进程修改。"""
+
+
+class StoredConfigCorruptedError(RuntimeError):
+    """持久化配置记录无法通过当前 Schema 校验。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +116,11 @@ class ConfigManager:
         if isinstance(table_name, str) and table_name:
             return f"postgresql:{table_name}"
         return f"postgresql:{self._plugin_name}"
+
+    @property
+    def config_schema(self) -> type[BaseModel]:
+        """返回本管理器绑定的强类型配置 Schema 类。"""
+        return self._config_schema
 
     @property
     def config_file(self) -> str:
@@ -260,6 +272,34 @@ class ConfigManager:
                     f"revision={snapshot.revision}, error={type(exc).__name__}"
                 )
 
+    def _validate_stored_config(self, stored: StoredConfig) -> BaseModel:
+        """按当前 Schema 校验存储快照；失败时抛出脱敏的持久化损坏异常。"""
+        try:
+            return self._config_schema(**stored.config_data)
+        except (ValidationError, ValueError, TypeError):
+            msg = f"[{self._plugin_name}] 持久化配置无法通过 Schema 校验"
+            raise StoredConfigCorruptedError(msg) from None
+
+    def _snapshot_from_stored(self, stored: StoredConfig) -> ConfigSnapshot:
+        """从单份不可变存储快照构造严格绑定同一修订的内存快照值对象。"""
+        return ConfigSnapshot(
+            value=self._validate_stored_config(stored),
+            revision=stored.revision,
+            updated_at=stored.updated_at,
+        )
+
+    def _try_accept_stored_snapshot(self, stored: StoredConfig) -> None:
+        """尽最大努力单调刷新进程内缓存；缓存接纳异常不掩盖已提交的存储结果。"""
+        try:
+            self._accept_stored_snapshot(stored)
+        except Exception as exc:
+            logger.warning(
+                "[{}] 接纳已提交配置快照到进程内缓存失败: revision={}, error_type={}",
+                self._plugin_name,
+                stored.revision,
+                type(exc).__name__,
+            )
+
     def get_cached_versioned_snapshot(self) -> ConfigSnapshot:
         """读取进程内不可变版本化配置快照。
 
@@ -274,6 +314,10 @@ class ConfigManager:
             )
             raise RuntimeError(msg)
         return snapshot
+
+    def get_cached_versioned_snapshot_or_none(self) -> ConfigSnapshot | None:
+        """无 I/O 读取当前进程内已接纳的版本化配置快照；未初始化时返回 None。"""
+        return self._snapshot
 
     def register_snapshot_listener(
         self,
@@ -529,6 +573,33 @@ class ConfigManager:
             msg = f"[{self._plugin_name}] 配置缓存意外丢失"
             raise RuntimeError(msg)
 
+    async def get_fresh_snapshot_async(self) -> ConfigSnapshot:
+        """绕过进程内陈旧缓存直接读取 PostgreSQL 最新快照。
+
+        空表首次读取时调用 ``insert_if_absent_async`` 初始化单行（revision = 1）；
+        存储读写异常或持久化记录损坏时直接失败，绝不退回内存缓存。
+        """
+        self._ensure_watcher_registered()
+        storage = get_config_storage()
+        stored = await storage.fetch_async(self._plugin_name)
+        if stored is None:
+            initial = self._initialize_from_env()
+            stored = await storage.insert_if_absent_async(
+                plugin_name=self._plugin_name,
+                config=initial,
+            )
+        else:
+            self._validate_stored_config(stored)
+            try:
+                _, stored = await self._load_and_sync_stored_config_async(stored)
+            except (ValidationError, ValueError, TypeError):
+                msg = f"[{self._plugin_name}] 持久化配置无法通过 Schema 校验"
+                raise StoredConfigCorruptedError(msg) from None
+
+        snapshot = self._snapshot_from_stored(stored)
+        self._try_accept_stored_snapshot(stored)
+        return snapshot
+
     def update_field(self, field_name: str, value: Any) -> BaseModel:
         """以字段级 CAS 更新单个配置字段。"""
         with self._sync_lock:
@@ -638,6 +709,51 @@ class ConfigManager:
                 return None
             return self._accept_stored_snapshot(updated)
 
+    async def update_field_strict_async(
+        self,
+        field_name: str,
+        value: Any,
+        *,
+        expected_revision: int,
+    ) -> ConfigSnapshot | None:
+        """在单事务行锁内执行严格修订条件更新，并返回本次提交产生的快照。
+
+        不持有进程内 ``_async_lock`` 跨越数据库事务，从而允许并发请求在
+        PostgreSQL 行锁上真实串行化；成功提交后仅以严格更高修订单调推进
+        进程内缓存，但始终向调用方返回本次事务实际提交的快照。
+        """
+        self._ensure_watcher_registered()
+        if field_name not in public_config_model_field_names(self._config_schema):
+            msg = f"未知的配置字段: {field_name}"
+            raise ValueError(msg)
+
+        def _validate_against_locked_row(stored: StoredConfig) -> BaseModel:
+            current_model = self._validate_stored_config(stored)
+            candidate_data = current_model.model_dump()
+            candidate_data[field_name] = value
+            return self._config_schema(**candidate_data)
+
+        updated = await get_config_storage().update_field_transactional_if_revision_async(
+            plugin_name=self._plugin_name,
+            field_name=field_name,
+            expected_revision=expected_revision,
+            validator=_validate_against_locked_row,
+        )
+        if updated is None:
+            logger.info(
+                f"[{self._plugin_name}] 严格 CAS 修订冲突，未更新配置: "
+                f"field={field_name}, expected_revision={expected_revision}"
+            )
+            return None
+
+        committed_snapshot = self._snapshot_from_stored(updated)
+        self._try_accept_stored_snapshot(updated)
+        logger.info(
+            f"[{self._plugin_name}] 配置已按严格 CAS 更新: "
+            f"field={field_name}, revision={committed_snapshot.revision}"
+        )
+        return committed_snapshot
+
     async def mutate_field_async(
         self,
         field_name: str,
@@ -706,24 +822,37 @@ class ConfigManager:
                 logger.info(f"[{self._plugin_name}] 已从 PostgreSQL 重新加载配置")
             return self._cache_stored_config(stored)
 
-    async def reload_async(self) -> BaseModel:
-        """异步从 PostgreSQL 重新加载配置。"""
+    async def reload_snapshot_async(self) -> ConfigSnapshot:
+        """异步从 PostgreSQL 重新加载配置并返回本次重载对应的版本化快照。"""
+        self._ensure_watcher_registered()
         async with self._async_lock:
             storage = get_config_storage()
             stored = await storage.fetch_async(self._plugin_name)
             if stored is None:
                 config = self._initialize_from_env()
-                stored = await self._save_to_pg_async(config)
+                stored = await storage.insert_if_absent_async(
+                    plugin_name=self._plugin_name,
+                    config=config,
+                )
                 logger.info(
                     f"[{self._plugin_name}] PostgreSQL 无配置，已从 .env 异步重新初始化"
                 )
             else:
-                _, stored = await self._load_and_sync_stored_config_async(stored)
+                self._validate_stored_config(stored)
+                try:
+                    _, stored = await self._load_and_sync_stored_config_async(stored)
+                except (ValidationError, ValueError, TypeError):
+                    msg = f"[{self._plugin_name}] 持久化配置无法通过 Schema 校验"
+                    raise StoredConfigCorruptedError(msg) from None
                 logger.info(f"[{self._plugin_name}] 已异步从 PostgreSQL 重新加载配置")
 
-            self._cache_stored_config(stored)
-            assert self._dynamic_config is not None
-            return self._dynamic_config
+            snapshot = self._snapshot_from_stored(stored)
+            self._try_accept_stored_snapshot(stored)
+            return snapshot
+
+    async def reload_async(self) -> BaseModel:
+        """异步从 PostgreSQL 重新加载配置。"""
+        return (await self.reload_snapshot_async()).value
 
     def reload_from_json(self) -> BaseModel:
         """兼容旧接口：改为从 PostgreSQL 重新加载配置。"""

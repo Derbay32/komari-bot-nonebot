@@ -145,3 +145,67 @@ async def test_strict_cas_conflict_returns_none_without_retry_or_reread(
     snapshot = manager.get_cached_versioned_snapshot()
     assert snapshot.revision == 1
     assert cast("_MarkerConfig", snapshot.value).marker == 10
+
+
+@pytest.mark.asyncio
+async def test_transactional_strict_cas_returns_committed_snapshot_without_cache_regression(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from komari_bot.plugins.config_manager import StoredConfigCorruptedError
+
+    class _TransactionalStorage(_CasStorage):
+        def __init__(self) -> None:
+            super().__init__(_stored(42, marker=420), [])
+            self.current = _stored(42, marker=420)
+            self.tx_calls: list[tuple[str, str, int]] = []
+
+        async def fetch_async(self, _plugin_name: str) -> StoredConfig:
+            self.fetch_calls += 1
+            return self.current
+
+        async def update_field_transactional_if_revision_async(
+            self,
+            *,
+            plugin_name: str,
+            field_name: str,
+            expected_revision: int,
+            validator: Callable[[StoredConfig], BaseModel],
+        ) -> StoredConfig | None:
+            self.tx_calls.append((plugin_name, field_name, expected_revision))
+            if self.current.revision != expected_revision:
+                return None
+            validated = validator(self.current)
+            self.current = StoredConfig(
+                plugin_name=plugin_name,
+                config_data=validated.model_dump(mode="json"),
+                revision=expected_revision + 1,
+                updated_at=_UPDATED_AT_BASE + timedelta(seconds=expected_revision + 1),
+            )
+            # 模拟提交后、返回前并发请求已把管理器缓存推进到 44
+            manager._accept_stored_snapshot(_stored(44, marker=440))
+            return self.current
+
+    storage = _TransactionalStorage()
+    monkeypatch.setattr(manager_module, "get_config_storage", lambda: storage)
+    manager = ConfigManager("strict-tx-test", _MarkerConfig)
+
+    fresh = await manager.get_fresh_snapshot_async()
+    assert fresh.revision == 42
+
+    committed = await manager.update_field_strict_async(
+        "marker", 430, expected_revision=42
+    )
+    assert committed is not None
+    assert committed.revision == 43
+    assert cast("_MarkerConfig", committed.value).marker == 430
+    assert manager.get_cached_versioned_snapshot().revision == 44
+
+    # 损坏数据触发 StoredConfigCorruptedError
+    storage.current = StoredConfig(
+        plugin_name="strict-tx-test",
+        config_data={"marker": "not-an-int"},
+        revision=44,
+        updated_at=_UPDATED_AT_BASE + timedelta(seconds=44),
+    )
+    with pytest.raises(StoredConfigCorruptedError):
+        await manager.get_fresh_snapshot_async()
