@@ -244,7 +244,7 @@ async def test_config_api_strict_cas_end_to_end_over_real_postgres() -> None:
                     request_id="pg-summary-1",
                     if_match=summary_init.headers["etag"],
                 ),
-                json={"value": 150},
+                json={"value": 350},
             )
             assert upd_scan.status_code == 200 and upd_scan.json()["revision"] == 2
 
@@ -259,7 +259,7 @@ async def test_config_api_strict_cas_end_to_end_over_real_postgres() -> None:
             )
             assert upd_max.status_code == 200 and upd_max.json()["revision"] == 3
 
-            # 用旧基线 "2"（此时 max 还是 100）提交 min=80，在 rev=3 下会违反 min <= default=50，
+            # 用旧基线 "2"（此时 max 还是 200）提交 min=80，在 rev=3 下会违反 min <= default=50，
             # 必须返回 409 revision_conflict 而非 422
             stale_cross = await client.patch(
                 f"{API_PREFIX}/resources/group_history_summary/fields/min_summary_count",
@@ -291,7 +291,7 @@ async def test_config_api_strict_cas_end_to_end_over_real_postgres() -> None:
             )
             assert after_summary.status_code == 200
             assert after_summary.json()["revision"] == 3
-            assert after_summary.json()["values"]["min_summary_count"] == 20
+            assert after_summary.json()["values"]["min_summary_count"] == 10
     finally:
         await storage_module.close_config_storage_if_created()
         await _reset_tables()
