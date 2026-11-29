@@ -75,15 +75,36 @@ class _FakeConfigManager:
     def config_source(self) -> str:
         return "postgres:komari_plugin_configs/komari_management"
 
-    async def get_async(self) -> BaseModel:
-        return _FakeConfigSchema()
+    @property
+    def config_schema(self) -> type[BaseModel]:
+        return _FakeConfigSchema
 
-    async def update_field_async(self, field_name: str, value: object) -> BaseModel:
-        del field_name, value
-        return await self.get_async()
+    def get_cached_versioned_snapshot_or_none(self) -> Any:
+        from datetime import UTC, datetime
 
-    async def reload_async(self) -> BaseModel:
-        return await self.get_async()
+        from komari_bot.plugins.config_manager import ConfigSnapshot
+
+        return ConfigSnapshot(
+            value=_FakeConfigSchema(),
+            revision=1,
+            updated_at=datetime(2026, 11, 29, 0, 0, 0, tzinfo=UTC),
+        )
+
+    async def get_fresh_snapshot_async(self) -> Any:
+        return self.get_cached_versioned_snapshot_or_none()
+
+    async def update_field_strict_async(
+        self,
+        field_name: str,
+        value: object,
+        *,
+        expected_revision: int,
+    ) -> Any:
+        del field_name, value, expected_revision
+        return self.get_cached_versioned_snapshot_or_none()
+
+    async def reload_snapshot_async(self) -> Any:
+        return self.get_cached_versioned_snapshot_or_none()
 
 
 def _build_api_app() -> FastAPI:

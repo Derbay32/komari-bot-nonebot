@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import nonebot
@@ -73,15 +73,36 @@ class _DummyConfigManager:
     def config_source(self) -> str:
         return "postgres:komari_plugin_configs/komari_management"
 
-    async def get_async(self) -> BaseModel:
-        return _DummyConfigModel()
+    @property
+    def config_schema(self) -> type[BaseModel]:
+        return _DummyConfigModel
 
-    async def update_field_async(self, field_name: str, value: object) -> BaseModel:
-        del field_name, value
-        return await self.get_async()
+    def get_cached_versioned_snapshot_or_none(self) -> Any:
+        from datetime import UTC, datetime
 
-    async def reload_async(self) -> BaseModel:
-        return await self.get_async()
+        from komari_bot.plugins.config_manager import ConfigSnapshot
+
+        return ConfigSnapshot(
+            value=_DummyConfigModel(),
+            revision=1,
+            updated_at=datetime(2026, 11, 29, 0, 0, 0, tzinfo=UTC),
+        )
+
+    async def get_fresh_snapshot_async(self) -> Any:
+        return self.get_cached_versioned_snapshot_or_none()
+
+    async def update_field_strict_async(
+        self,
+        field_name: str,
+        value: object,
+        *,
+        expected_revision: int,
+    ) -> Any:
+        del field_name, value, expected_revision
+        return self.get_cached_versioned_snapshot_or_none()
+
+    async def reload_snapshot_async(self) -> Any:
+        return self.get_cached_versioned_snapshot_or_none()
 
 
 def _noop_roulette_registrar(*_args: object, **_kwargs: object) -> None:
@@ -461,6 +482,7 @@ async def test_production_config_routes_do_not_expose_management_credentials(
     headers = {
         "Authorization": "Bearer test-startup-token-0123456789",
         "X-Komari-Change-Reason": "test-retired-resource",
+        "If-Match": '"1"',
     }
     base = "/api/v2/komari-management-config/resources/komari_management"
     async with httpx.AsyncClient(
@@ -532,9 +554,13 @@ class _InMemoryConfigManager:
     """用真实 Schema 实例校验写入的内存配置管理器，不访问存储。"""
 
     def __init__(self, schema: type[BaseModel], *, source: str) -> None:
+        from datetime import UTC, datetime
+
         self._schema = schema
         self._config = schema()
         self._source = source
+        self.revision = 1
+        self.updated_at = datetime(2026, 11, 29, 0, 0, 0, tzinfo=UTC)
         self.update_calls: list[tuple[str, object]] = []
         self.reload_count = 0
 
@@ -542,29 +568,55 @@ class _InMemoryConfigManager:
     def config_source(self) -> str:
         return self._source
 
-    async def get_async(self) -> BaseModel:
-        return self._config
+    @property
+    def config_schema(self) -> type[BaseModel]:
+        return self._schema
 
-    async def update_field_async(self, field_name: str, value: object) -> BaseModel:
+    def get_cached_versioned_snapshot_or_none(self) -> Any:
+        from komari_bot.plugins.config_manager import ConfigSnapshot
+
+        return ConfigSnapshot(
+            value=self._config,
+            revision=self.revision,
+            updated_at=self.updated_at,
+        )
+
+    async def get_fresh_snapshot_async(self) -> Any:
+        return self.get_cached_versioned_snapshot_or_none()
+
+    async def update_field_strict_async(
+        self,
+        field_name: str,
+        value: object,
+        *,
+        expected_revision: int,
+    ) -> Any:
+        if expected_revision != self.revision:
+            return None
         data = self._config.model_dump()
         if field_name not in data:
             msg = f"未知的配置字段: {field_name}"
             raise ValueError(msg)
         data[field_name] = value
         self._config = self._schema.model_validate(data)
+        self.revision += 1
         self.update_calls.append((field_name, value))
-        return self._config
+        return self.get_cached_versioned_snapshot_or_none()
 
-    async def reload_async(self) -> BaseModel:
+    async def reload_snapshot_async(self) -> Any:
         self.reload_count += 1
-        return self._config
+        return self.get_cached_versioned_snapshot_or_none()
 
 
-def _config_headers(*, request_id: str | None = None) -> dict[str, str]:
+def _config_headers(
+    *, request_id: str | None = None, if_match: str | None = None
+) -> dict[str, str]:
     headers = {"Authorization": "Bearer test-startup-token-0123456789"}
     if request_id is not None:
         headers["X-Komari-Change-Reason"] = "verify config resource registration"
         headers["X-Request-ID"] = request_id
+    if if_match is not None:
+        headers["If-Match"] = if_match
     return headers
 
 
@@ -627,19 +679,28 @@ async def test_production_config_routes_manage_search_and_custom_resources(
         custom_detail = await client.get(custom_base, headers=_config_headers())
         search_updated = await client.patch(
             f"{search_base}/fields/max_results",
-            headers=_config_headers(request_id="search-field-update"),
+            headers=_config_headers(
+                request_id="search-field-update",
+                if_match=search_detail.headers["etag"],
+            ),
             json={"value": 7},
         )
         custom_updated = await client.patch(
             f"{custom_base}/fields/list_chunk_size",
-            headers=_config_headers(request_id="custom-field-update"),
+            headers=_config_headers(
+                request_id="custom-field-update",
+                if_match=custom_detail.headers["etag"],
+            ),
             json={"value": 37},
         )
         search_refetched = await client.get(search_base, headers=_config_headers())
         custom_refetched = await client.get(custom_base, headers=_config_headers())
         key_updated = await client.patch(
             f"{search_base}/fields/search_api_key",
-            headers=_config_headers(request_id="search-secret-update"),
+            headers=_config_headers(
+                request_id="search-secret-update",
+                if_match=search_refetched.headers["etag"],
+            ),
             json={"value": _SENTINEL_SEARCH_API_KEY},
         )
         key_refetched = await client.get(search_base, headers=_config_headers())
