@@ -535,6 +535,54 @@ class ConfigStorage:
 
         return operation
 
+    def _update_field_transactional_if_revision_op(
+        self,
+        *,
+        plugin_name: str,
+        field_name: str,
+        expected_revision: int,
+        validator: Callable[[StoredConfig], BaseModel],
+    ) -> _StorageFactory[StoredConfig | None]:
+        async def operation(session: AsyncSession) -> StoredConfig | None:
+            model_cls = self._resolve_model(plugin_name)
+            table = _model_table(model_cls)
+            locked_result = await session.execute(
+                select(model_cls).where(table.c.id == 1).with_for_update()
+            )
+            entity = locked_result.scalars().first()
+            if entity is None or int(entity.revision) != expected_revision:
+                await session.rollback()
+                return None
+
+            current_stored = _stored_config_from_model(plugin_name, entity)
+            new_config = validator(current_stored)
+
+            session.expire(entity)
+            statement = (
+                update(model_cls)
+                .where(
+                    table.c.id == 1,
+                    table.c.revision == expected_revision,
+                )
+                .values(
+                    revision=expected_revision + 1,
+                    updated_at=_utcnow(),
+                    **_write_values(model_cls, new_config, {field_name}),
+                )
+                .returning(model_cls)
+                .execution_options(populate_existing=True)
+            )
+            result = await session.execute(statement)
+            updated_entity = result.scalars().first()
+            if updated_entity is None:
+                await session.rollback()
+                return None
+            stored = _stored_config_from_model(plugin_name, updated_entity)
+            await session.commit()
+            return stored
+
+        return operation
+
     # ------------------------------ 公共 API ------------------------------
 
     def fetch(self, plugin_name: str) -> StoredConfig | None:
@@ -640,6 +688,25 @@ class ConfigStorage:
                 config=config,
                 field_names=field_names,
                 expected_revision=expected_revision,
+            )
+        )
+
+    async def update_field_transactional_if_revision_async(
+        self,
+        *,
+        plugin_name: str,
+        field_name: str,
+        expected_revision: int,
+        validator: Callable[[StoredConfig], BaseModel],
+    ) -> StoredConfig | None:
+        """在单事务行锁内核对修订、基于当期兄弟字段校验并原子递增更新。"""
+        self._require_open()
+        return await self._run_on_app_session(
+            self._update_field_transactional_if_revision_op(
+                plugin_name=plugin_name,
+                field_name=field_name,
+                expected_revision=expected_revision,
+                validator=validator,
             )
         )
 

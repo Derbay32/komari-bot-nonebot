@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -16,7 +17,7 @@ from komari_bot.config.typed_config import (
     ensure_typed_config_model,
     typed_model_config,
 )
-from komari_bot.plugins.config_manager.manager import ConfigUpdateConflictError
+from komari_bot.plugins.config_manager import ConfigSnapshot
 from komari_bot.plugins.komari_management.config_api import (
     API_PREFIX,
     register_config_api,
@@ -113,57 +114,122 @@ class _FakeConfigManager:
         self.config = _ConfigSchema()
         self.config_source = "postgres:komari_plugin_configs/komari_management"
         self.reload_count = 0
+        self.revision = 1
+        self.updated_at = datetime(2026, 11, 29, 0, 0, 0, tzinfo=UTC)
 
-    async def get_async(self) -> _ConfigSchema:
-        return self.config
+    @property
+    def config_schema(self) -> type[BaseModel]:
+        return _ConfigSchema
 
-    async def update_field_async(
-        self, field_name: str, value: object
-    ) -> _ConfigSchema:
+    def get_cached_versioned_snapshot_or_none(self) -> ConfigSnapshot | None:
+        return ConfigSnapshot(
+            value=self.config,
+            revision=self.revision,
+            updated_at=self.updated_at,
+        )
+
+    async def get_fresh_snapshot_async(self) -> ConfigSnapshot:
+        return ConfigSnapshot(
+            value=self.config,
+            revision=self.revision,
+            updated_at=self.updated_at,
+        )
+
+    async def update_field_strict_async(
+        self,
+        field_name: str,
+        value: object,
+        *,
+        expected_revision: int,
+    ) -> ConfigSnapshot | None:
+        if expected_revision != self.revision:
+            return None
         data = self.config.model_dump()
         if field_name not in data:
             detail = f"未知的配置字段: {field_name}"
             raise ValueError(detail)
         data[field_name] = value
         self.config = _ConfigSchema(**data)
-        return self.config
+        self.revision += 1
+        return ConfigSnapshot(
+            value=self.config,
+            revision=self.revision,
+            updated_at=self.updated_at,
+        )
 
-    async def reload_async(self) -> _ConfigSchema:
+    async def reload_snapshot_async(self) -> ConfigSnapshot:
         self.reload_count += 1
-        return self.config
+        return ConfigSnapshot(
+            value=self.config,
+            revision=self.revision,
+            updated_at=self.updated_at,
+        )
 
 
 class _ConflictConfigManager(_FakeConfigManager):
-    async def update_field_async(
-        self, field_name: str, value: object
-    ) -> _ConfigSchema:
-        del field_name, value
-        msg = "配置已被其他进程连续修改，请重试"
-        raise ConfigUpdateConflictError(msg)
+    async def update_field_strict_async(
+        self,
+        field_name: str,
+        value: object,
+        *,
+        expected_revision: int,
+    ) -> ConfigSnapshot | None:
+        del field_name, value, expected_revision
+        return None
 
 
 class _StaticConfigManager:
     def __init__(self, config: BaseModel) -> None:
         self.config = config
         self.config_source = "postgresql:test_config:static"
+        self.revision = 1
+        self.updated_at = datetime(2026, 11, 29, 0, 0, 0, tzinfo=UTC)
 
-    async def get_async(self) -> BaseModel:
-        return self.config
+    @property
+    def config_schema(self) -> type[BaseModel]:
+        return type(self.config)
 
-    async def update_field_async(self, field_name: str, value: object) -> BaseModel:
-        del field_name, value
-        return self.config
+    def get_cached_versioned_snapshot_or_none(self) -> ConfigSnapshot | None:
+        return ConfigSnapshot(
+            value=self.config,
+            revision=self.revision,
+            updated_at=self.updated_at,
+        )
 
-    async def reload_async(self) -> BaseModel:
-        return self.config
+    async def get_fresh_snapshot_async(self) -> ConfigSnapshot:
+        return ConfigSnapshot(
+            value=self.config,
+            revision=self.revision,
+            updated_at=self.updated_at,
+        )
+
+    async def update_field_strict_async(
+        self,
+        field_name: str,
+        value: object,
+        *,
+        expected_revision: int,
+    ) -> ConfigSnapshot | None:
+        del field_name, value, expected_revision
+        return self.get_cached_versioned_snapshot_or_none()
+
+    async def reload_snapshot_async(self) -> ConfigSnapshot:
+        return ConfigSnapshot(
+            value=self.config,
+            revision=self.revision,
+            updated_at=self.updated_at,
+        )
 
 
-def _write_headers(request_id: str) -> dict[str, str]:
-    return {
+def _write_headers(request_id: str, *, if_match: str | None = None) -> dict[str, str]:
+    headers = {
         "Authorization": "Bearer secret-token-00000000",
         "X-Komari-Change-Reason": "验证配置变更",
         "X-Request-ID": request_id,
     }
+    if if_match is not None:
+        headers["If-Match"] = if_match
+    return headers
 
 
 def _build_app(
@@ -270,12 +336,18 @@ async def test_config_routes_support_detail_reload_and_field_update(app: App) ->
         updated = await client.patch(
             f"{API_PREFIX}/resources/komari_management/fields/api_credentials",
             json={"value": [{"credential_id": "updated-operator"}]},
-            headers=_write_headers("config-credentials-update"),
+            headers=_write_headers(
+                "config-credentials-update",
+                if_match=detail.headers["etag"],
+            ),
         )
         restart_updated = await client.patch(
             f"{API_PREFIX}/resources/komari_management/fields/api_allowed_origins",
             json={"value": ["https://new.example.com"]},
-            headers=_write_headers("config-origin-update"),
+            headers=_write_headers(
+                "config-origin-update",
+                if_match=updated.headers["etag"],
+            ),
         )
         reloaded = await client.post(
             f"{API_PREFIX}/resources/komari_management/reload",
@@ -283,6 +355,8 @@ async def test_config_routes_support_detail_reload_and_field_update(app: App) ->
         )
 
     assert detail.status_code == 200
+    assert detail.headers["etag"] == '"1"'
+    assert detail.json()["revision"] == 1
     assert detail.json()["sections"] == [
         {
             "section_id": "access",
@@ -477,11 +551,13 @@ async def test_config_routes_report_validation_and_not_found(app: App) -> None:
         missing_field = await client.patch(
             f"{API_PREFIX}/resources/komari_management/fields/missing_field",
             json={"value": "anything"},
-            headers=_write_headers("config-missing-field"),
+            headers=_write_headers("config-missing-field", if_match='"1"'),
         )
 
     assert missing_resource.status_code == 404
+    assert missing_resource.json()["detail"]["code"] == "resource_not_found"
     assert missing_field.status_code == 422
+    assert missing_field.json()["detail"]["code"] == "unknown_field"
 
 
 @pytest.mark.asyncio
@@ -495,11 +571,11 @@ async def test_config_route_reports_revision_conflict_as_409(app: App) -> None:
         response = await ctx.get_client().patch(
             f"{API_PREFIX}/resources/komari_management/fields/plugin_enable",
             json={"value": False},
-            headers=_write_headers("config-conflict"),
+            headers=_write_headers("config-conflict", if_match='"1"'),
         )
 
     assert response.status_code == 409
-    assert response.json()["detail"] == "配置已被其他进程连续修改，请重试"
+    assert response.json()["detail"]["code"] == "revision_conflict"
     assert [event.outcome for event in audit_events] == ["started", "failed"]
     assert audit_events[-1].status_code == 409
     assert audit_events[-1].request_id == "config-conflict"
@@ -513,7 +589,10 @@ async def test_config_write_requires_change_reason(app: App) -> None:
         response = await ctx.get_client().patch(
             f"{API_PREFIX}/resources/komari_management/fields/plugin_enable",
             json={"value": False},
-            headers={"Authorization": "Bearer secret-token-00000000"},
+            headers={
+                "Authorization": "Bearer secret-token-00000000",
+                "If-Match": '"1"',
+            },
         )
 
     assert response.status_code == 400

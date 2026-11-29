@@ -281,6 +281,7 @@ Jev 提示词仍使用 PostgreSQL 资源 `komari_decision`。
 - Agent Run 的路由、权限与管理资源已退役。
 - Swagger 与 OpenAPI 入口分别为 `/api/docs` 和 `/api/openapi.json`。
 - `GET /api/v2/komari-search/provider-descriptors` 从 `komari_search` 配置 Schema 动态生成通用字段与 Tavily/EXA 专用字段描述。
+- `/api/v2/komari-management-config` 执行严格修订条件写入契约（ADR-0019 / TSK-211）：`GET /resources` 纯静态无 DB 读取；`GET /resources/{id}` 直读 PG 返回 `revision`、`updated_at`（UTC RFC 3339）与强响应头 `ETag`（共享 `ensure_management_cors` 暴露 `ETag`）；`PATCH` 强制要求正整数强 `If-Match`（缺失 `428`、非法 `422`、空表或版本不一致 `409`），在单事务 `FOR UPDATE` 行锁内核对版本、校验跨字段约束并递增 `revision`（同值与同秘密字段同样递增），`200` 响应严格绑定本次提交快照并在本地缓存滞后时把 `immediate` 字段 `effective_value` 置为 `null`；全部 `TypedConfigModel` 默认开启 `hide_input_in_errors=True`，路由层拦截 `RequestValidationError` 阻断输入回显，错误收敛为 9 个封闭枚举码（`ConfigErrorResponse`），审计只记 `expected_revision`、`new_revision` 与 `result_code`；`POST /reload` 保持无需 `If-Match`。
 
 ### 2. DSH 执行边界 (`komari_agent`)
 
@@ -801,4 +802,4 @@ KOMARI_TEST_POSTGRES_URL=postgresql+asyncpg://user:pass@host:5432/komari_bot_tes
 
 ---
 
-*本文件由 AI 生成于 2026-04-26，最后更新于配置业务开关整合（TSK-210）。发现不一致请以实际代码为准并更新本文档。*
+*本文件由 AI 生成于 2026-04-26，最后更新于通用动态配置严格修订条件写入契约（TSK-211 / ADR-0019）。发现不一致请以实际代码为准并更新本文档。*

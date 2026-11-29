@@ -67,11 +67,12 @@ def manager() -> PersistingDecisionConfigManager:
     )
 
 
-def _write_headers(request_id: str) -> dict[str, str]:
+def _write_headers(request_id: str, *, if_match: str = '"1"') -> dict[str, str]:
     return {
         "Authorization": "Bearer secret-token-00000000",
         "X-Komari-Change-Reason": "验证 Jev 执行配置变更",
         "X-Request-ID": request_id,
+        "If-Match": if_match,
     }
 
 
@@ -178,14 +179,18 @@ async def test_jev_execution_field_writes_persist_through_management_patch(
 
     async with app.test_server(asgi=cast("Any", _build_app(manager))) as ctx:
         client = ctx.get_client()
+        etag = '"1"'
         for field_name, value in written_values.items():
             response = await client.patch(
                 f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/{field_name}",
                 json={"value": value},
-                headers=_write_headers(f"jev-execution-{field_name}"),
+                headers=_write_headers(
+                    f"jev-execution-{field_name}", if_match=etag
+                ),
             )
             assert response.status_code == 200, field_name
             assert response.json()["values"][field_name] == value
+            etag = response.headers["etag"]
 
         detail = await client.get(
             f"{API_PREFIX}/resources/{RESOURCE_ID}", headers=READ_HEADERS
@@ -241,16 +246,22 @@ async def test_jev_execution_field_writes_reject_out_of_range_values(
         accepted = await client.patch(
             f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/{field_name}",
             json={"value": accepted_value},
-            headers=_write_headers(f"jev-execution-accept-{field_name}"),
+            headers=_write_headers(
+                f"jev-execution-accept-{field_name}", if_match='"1"'
+            ),
         )
         assert accepted.status_code == 200, field_name
         persisted = manager.config.model_dump()
         response = await client.patch(
             f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/{field_name}",
             json={"value": rejected_value},
-            headers=_write_headers(f"jev-execution-invalid-{field_name}"),
+            headers=_write_headers(
+                f"jev-execution-invalid-{field_name}",
+                if_match=accepted.headers["etag"],
+            ),
         )
 
     assert response.status_code == 422
-    assert field_name in response.json()["detail"]
+    assert response.json()["detail"]["code"] == "invalid_field_value"
+    assert field_name in response.json()["detail"]["message"]
     assert manager.config.model_dump() == persisted

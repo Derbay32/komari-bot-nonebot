@@ -93,3 +93,17 @@ def test_extensible_config_fields_use_jsonb_columns() -> None:
     ).DynamicConfigSchema
 
     assert isinstance(summary_schema.__table__.c.layout_params.type, JSONB)
+
+
+def test_typed_config_models_hide_input_in_errors_by_default() -> None:
+    from komari_bot.config.typed_config import (
+        TypedConfigModel,
+        public_config_model_field_names,
+    )
+
+    assert TypedConfigModel.model_config.get("hide_input_in_errors") is True
+    for model in _config_models():
+        assert model.model_config.get("hide_input_in_errors") is True, model.__name__
+        public_fields = public_config_model_field_names(model)
+        assert INTERNAL_STORAGE_FIELDS.isdisjoint(public_fields), model.__name__
+        assert public_fields == set(model().model_dump()), model.__name__

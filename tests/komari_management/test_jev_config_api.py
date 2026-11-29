@@ -15,12 +15,14 @@ Schema + 配置管理器测试替身）验证：
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from fastapi import FastAPI
 
 from komari_bot.config.typed_config import ensure_typed_config_model
+from komari_bot.plugins.config_manager import ConfigSnapshot
 from komari_bot.plugins.komari_decision.services.jev_request import (
     configured_jev_request,
 )
@@ -62,13 +64,36 @@ class PersistingDecisionConfigManager:
         self.config = config
         self.config_source = "postgresql:komari_decision_config:komari_decision"
         self.reload_count = 0
+        self.revision = 1
+        self.updated_at = datetime(2026, 11, 29, 0, 0, 0, tzinfo=UTC)
 
-    async def get_async(self) -> KomariDecisionConfigSchema:
-        return self.config
+    @property
+    def config_schema(self) -> type[KomariDecisionConfigSchema]:
+        return type(self.config)
 
-    async def update_field_async(
-        self, field_name: str, value: object
-    ) -> KomariDecisionConfigSchema:
+    def get_cached_versioned_snapshot_or_none(self) -> ConfigSnapshot | None:
+        return ConfigSnapshot(
+            value=self.config,
+            revision=self.revision,
+            updated_at=self.updated_at,
+        )
+
+    async def get_fresh_snapshot_async(self) -> ConfigSnapshot:
+        return ConfigSnapshot(
+            value=self.config,
+            revision=self.revision,
+            updated_at=self.updated_at,
+        )
+
+    async def update_field_strict_async(
+        self,
+        field_name: str,
+        value: object,
+        *,
+        expected_revision: int,
+    ) -> ConfigSnapshot | None:
+        if expected_revision != self.revision:
+            return None
         schema = type(self.config)
         data = self.config.model_dump()
         if field_name not in data:
@@ -76,18 +101,28 @@ class PersistingDecisionConfigManager:
             raise ValueError(msg)
         data[field_name] = value
         self.config = schema(**data)
-        return self.config
+        self.revision += 1
+        return ConfigSnapshot(
+            value=self.config,
+            revision=self.revision,
+            updated_at=self.updated_at,
+        )
 
-    async def reload_async(self) -> KomariDecisionConfigSchema:
+    async def reload_snapshot_async(self) -> ConfigSnapshot:
         self.reload_count += 1
-        return self.config
+        return ConfigSnapshot(
+            value=self.config,
+            revision=self.revision,
+            updated_at=self.updated_at,
+        )
 
 
-def _write_headers(request_id: str) -> dict[str, str]:
+def _write_headers(request_id: str, *, if_match: str = '"1"') -> dict[str, str]:
     return {
         "Authorization": "Bearer secret-token-00000000",
         "X-Komari-Change-Reason": "验证 Jev 请求配置变更",
         "X-Request-ID": request_id,
+        "If-Match": if_match,
     }
 
 
@@ -201,17 +236,21 @@ async def test_jev_field_writes_persist_and_stay_masked(
         written_url = await client.patch(
             f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/jev_base_url",
             json={"value": SAVED_BASE_URL},
-            headers=_write_headers("jev-config-url"),
+            headers=_write_headers("jev-config-url", if_match='"1"'),
         )
         written_key = await client.patch(
             f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/jev_api_key",
             json={"value": DUMMY_API_KEY},
-            headers=_write_headers("jev-config-key"),
+            headers=_write_headers(
+                "jev-config-key", if_match=written_url.headers["etag"]
+            ),
         )
         written_model = await client.patch(
             f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/jev_model",
             json={"value": "jev-1.14.0"},
-            headers=_write_headers("jev-config-model"),
+            headers=_write_headers(
+                "jev-config-model", if_match=written_key.headers["etag"]
+            ),
         )
         detail = await client.get(
             f"{API_PREFIX}/resources/{RESOURCE_ID}", headers=READ_HEADERS
@@ -333,9 +372,10 @@ async def test_jev_field_writes_reject_malformed_connection_values(
 
     assert response.status_code == 422
     rejection = response.json()["detail"]
-    assert field_name in rejection  # 规则信息保留字段名
-    assert canary not in rejection
-    assert "input_value" not in rejection
+    assert rejection["code"] == "invalid_field_value"
+    assert field_name in rejection["message"]  # 规则信息保留字段名
+    assert canary not in rejection["message"]
+    assert "input_value" not in rejection["message"]
     assert canary not in response.text
     assert detail.status_code == 200
     assert canary not in detail.text
@@ -352,6 +392,7 @@ async def test_saved_config_drives_real_sdk_request(
     """AC：保存后的统一配置直接驱动 SDK 请求（地址、模型、凭据、Choice+Noul）。"""
     async with app.test_server(asgi=cast("Any", _build_app(manager))) as ctx:
         client = ctx.get_client()
+        etag = '"1"'
         for field_name, value in (
             ("jev_base_url", SAVED_BASE_URL),
             ("jev_api_key", DUMMY_API_KEY),
@@ -360,9 +401,10 @@ async def test_saved_config_drives_real_sdk_request(
             written = await client.patch(
                 f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/{field_name}",
                 json={"value": value},
-                headers=_write_headers(f"jev-saved-{field_name}"),
+                headers=_write_headers(f"jev-saved-{field_name}", if_match=etag),
             )
             assert written.status_code == 200
+            etag = written.headers["etag"]
 
     transport = ScriptedTypesafeTransport(system_one_payload)
     async with configured_jev_request(

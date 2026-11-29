@@ -1,6 +1,6 @@
 # Komari Management 前端对接说明
 
-> 最后同步：2026-08-09。本文以当前后端代码与 OpenAPI Schema 为准，面向管理后台前端开发。
+> 最后同步：2026-11-29。本文以当前后端代码与 OpenAPI Schema 为准，面向管理后台前端开发。
 
 Komari Management 统一把配置、提示词、维护公告以及各业务插件的管理 API 挂载到 NoneBot2 的 FastAPI 应用。前端不需要对接独立的管理服务，所有接口共用同一后端 Origin、Bearer 鉴权和 CORS 配置。
 
@@ -148,7 +148,7 @@ X-Komari-Change-Reason: update-sentry-pii-setting
 
 对应状态码为 `400`。当前需要该请求头的接口是：
 
-- 配置：字段更新、资源重载；
+- 配置：字段更新（必须携带 `If-Match: "<revision>"`）、资源重载（无需 `If-Match`）；
 - 提示词：整份替换、单字段更新；
 - 维护公告：发送；
 - 用户封禁：封禁、解封；
@@ -222,8 +222,9 @@ type ApiError = {
 | `401` | 清除当前管理凭据并回到登录页 |
 | `403` | 展示权限不足，不要按登录失效处理 |
 | `404` | 刷新列表，目标可能已不存在 |
-| `409` | 处理并发更新、幂等冲突或正在执行状态 |
-| `422` | 展示字段校验信息 |
+| `409` | 处理并发更新、修订冲突、幂等冲突或正在执行状态 |
+| `422` | 展示字段校验信息或修复请求格式 / 非法 `If-Match` |
+| `428` | 缺少必填 `If-Match` 请求头；刷新详情获取当前修订后重试 |
 | `429` | 按 `remaining_seconds` 禁用提交按钮 |
 | `503` | 服务依赖未就绪，可保留页面并允许稍后重试 |
 
@@ -233,13 +234,13 @@ Base path：`/api/v2/komari-management-config`
 
 | 方法 | 路径 | 权限 | 用途 |
 | --- | --- | --- | --- |
-| `GET` | `/resources` | `config:read` | 获取资源摘要及字段元数据 |
-| `GET` | `/resources/{resource_id}` | `config:read` | 获取配置值与生效状态 |
-| `PATCH` | `/resources/{resource_id}/fields/{field_name}` | `config:write` | 更新单个字段 |
-| `POST` | `/resources/{resource_id}/reload` | `config:write` | 从 PostgreSQL 重载资源 |
+| `GET` | `/resources` | `config:read` | 静态获取资源摘要及字段/分区元数据（不读库，不含 `revision`） |
+| `GET` | `/resources/{resource_id}` | `config:read` | 直读 PostgreSQL 获取配置值、生效状态、`revision`、`updated_at` 与 `ETag` |
+| `PATCH` | `/resources/{resource_id}/fields/{field_name}` | `config:write` | 基于强 `If-Match` 单事务原子更新单个字段 |
+| `POST` | `/resources/{resource_id}/reload` | `config:write` | 从 PostgreSQL 重载资源（无需 `If-Match`，返回最新 `revision` 与 `ETag`） |
 
 管理插件自身不在资源列表中。
-访问 `/resources/komari_management` 返回 `404`。
+访问 `/resources/komari_management` 返回 `404`（`resource_not_found`）。
 
 当前资源 ID：
 
@@ -256,9 +257,22 @@ komari_sentry
 sr
 komari_roulette
 user_data
+komari_search
+komari_custom
 ```
 
-字段更新请求体只有一层 `value`：
+### 版本契约与并发控制（ADR-0019 / TSK-211）
+
+- **列表摘要（`GET /resources`）**：纯静态读取已注册 Schema 元数据，不访问数据库、不返回 `revision` 或 `updated_at`，单个资源存储故障不影响目录加载。
+- **详情与 `ETag`**：`GET /resources/{resource_id}` 绕过 1 秒进程内缓存直接读取 PostgreSQL（空表首次读取自动初始化 `revision = 1`；库不可达或数据损坏直接返回 `503 storage_unavailable`，不退回内存缓存）。`ConfigResourceDetail` 必填字段包含 `revision`（正整数，按 `resource_id` 独立递增）与 `updated_at`（UTC RFC 3339），且响应头携带强 `ETag: "<revision>"`（CORS 已通过 `Access-Control-Expose-Headers: ETag` 暴露）。
+- **条件更新（`PATCH /resources/{resource_id}/fields/{field_name}`）**：
+  - 必须携带强 `If-Match: "<revision>"`（去除首尾空白后匹配 `^"[1-9][0-9]*"$`；拒绝空串、`*`、`W/"..."`、无引号数字、`"0"`、前导零与多值）；缺失返回 `428 precondition_required`，格式非法返回 `422 invalid_if_match`。
+  - 服务端在单个 PostgreSQL 事务内对单行加锁核对 `expected_revision`：行不存在或修订不匹配返回 `409 revision_conflict`（不基于新版兄弟字段误报 `422`）；校验通过后写入并使 `revision` 加 `1`（同值与同秘密字段写入同样递增，防止秘密值相等性探测侧信道）。
+  - 成功固定返回 `200`、本次事务实际提交快照对应的 `ConfigResourceDetail` 与响应头 `ETag: "<revision>"`（绝不混入同时发生的更高并发修订）。同一资源多字段连续保存时，前端应依次用上一次成功响应的 `revision`（或 `ETag`）推进下一个 `If-Match`。
+- **生效状态表达**：对于 `apply_mode="immediate"` 的字段，仅当当前进程内存缓存修订已追上本次提交修订时，`effective_value` 才填充脱敏后的保存值；若已落库但本地缓存尚未追上，则 `effective_value` 为 `null`（表示生效状态未知）。`rebuild` 与 `restart` 字段保持 `effective_value = null`。
+- **运维重载（`POST /resources/{resource_id}/reload`）**：无需 `If-Match`，需 `config:write` 与 `X-Komari-Change-Reason`，重载成功返回最新 `ConfigResourceDetail` 与 `ETag`。
+
+字段更新请求体只有一层 `value`（禁止额外字段）：
 
 ```json
 {
@@ -272,11 +286,28 @@ user_data
 PATCH /api/v2/komari-management-config/resources/komari_sentry/fields/send_default_pii
 Authorization: Bearer <management-token>
 Content-Type: application/json
+If-Match: "1"
 X-Komari-Change-Reason: update-sentry-pii-setting
 X-Request-ID: config-komari-sentry-pii-001
 
 {"value":true}
 ```
+
+### 封闭错误模型与零回显
+
+除鉴权 `401`/`403` 与缺失 `X-Komari-Change-Reason` 的 `400` 外，本路由错误响应统一为 `{"detail": {"code": "<ConfigErrorCode>", "message": "<安全文本>"}}`，且全链路禁止回显原始请求输入或秘密值：
+
+| `detail.code` | HTTP 状态码 | 说明 |
+| --- | --- | --- |
+| `resource_not_found` | `404` | 未找到指定 `resource_id` |
+| `precondition_required` | `428` | `PATCH` 缺少 `If-Match` 请求头 |
+| `invalid_if_match` | `422` | `If-Match` 不满足正整数强 ETag 语法 |
+| `revision_conflict` | `409` | 数据库无记录或 `revision` 与 `If-Match` 不一致 |
+| `unknown_field` | `422` | 目标资源不存在指定公开 `field_name` |
+| `invalid_request` | `422` | JSON 解析失败、缺 `value`、含额外键，或审计头格式非法 |
+| `invalid_field_value` | `422` | 字段约束或跨字段模型校验失败（仅安全路径与规则提示） |
+| `storage_unavailable` | `503` | 存储不可达或持久化记录损坏 |
+| `internal_error` | `500` | 未分类内部异常 |
 
 `send_default_pii` 默认关闭且重启后生效。该开关仅控制是否向 Sentry 上报
 user 上下文（用户标识）；其余诊断数据（异常正文、breadcrumb、Sentry Logs
@@ -333,7 +364,7 @@ type ConfigResourceMetadata = {
 字段渲染规则（`secret`、`apply_mode`、`field_states`、`restart_required` 与掩码语义保持不变）：
 
 - 使用 `field_descriptions` 作为字段说明，使用 `field_metadata` 和 `field_states` 展示生效方式；
-- `apply_mode=immediate` 表示接口成功后已可确认即时生效；
+- `apply_mode=immediate` 表示动态热更新字段；通常成功后即时生效，若返回中 `effective_value` 为 `null`，说明新修订已落库但当前进程运行态尚未追上，前端应提示“已保存，生效状态未确认”；
 - `apply_mode=rebuild` 表示需要相关服务重建，`effective_value` 可能为 `null`；
 - `apply_mode=restart` 表示必须重启进程，`restart_required=true`；
 - `secret=true` 的值始终返回 `"******"`，包括 `values`、`configured_value` 和可展示的 `effective_value`；

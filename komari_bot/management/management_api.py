@@ -267,6 +267,7 @@ def ensure_management_cors(app: FastAPI, allowed_origins: Sequence[str]) -> None
         allow_origins=list(origins),
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["ETag"],
     )
     app.state.komari_management_cors_origins = origins
 
