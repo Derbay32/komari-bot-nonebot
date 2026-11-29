@@ -10,6 +10,8 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel
 
+    from komari_bot.plugins.config_manager import ConfigSnapshot
+
 
 class ConfigManagerProtocol(Protocol):
     """管理接口所需的最小配置管理器协议。"""
@@ -17,11 +19,22 @@ class ConfigManagerProtocol(Protocol):
     @property
     def config_source(self) -> str: ...
 
-    async def get_async(self) -> BaseModel: ...
+    @property
+    def config_schema(self) -> type[BaseModel]: ...
 
-    async def update_field_async(self, field_name: str, value: Any) -> BaseModel: ...
+    def get_cached_versioned_snapshot_or_none(self) -> ConfigSnapshot | None: ...
 
-    async def reload_async(self) -> BaseModel: ...
+    async def get_fresh_snapshot_async(self) -> ConfigSnapshot: ...
+
+    async def reload_snapshot_async(self) -> ConfigSnapshot: ...
+
+    async def update_field_strict_async(
+        self,
+        field_name: str,
+        value: Any,
+        *,
+        expected_revision: int,
+    ) -> ConfigSnapshot | None: ...
 
 
 @dataclass(frozen=True, slots=True)
