@@ -157,9 +157,13 @@ def typed_model_config(**kwargs: Any) -> Any:
     子类直接赋值 ``ConfigDict`` 会被 Pyright 判定为类型不兼容。本工厂在
     单点完成类型擦除：返回值运行时就是标准 ``ConfigDict`` 字典，SQLModel
     元类的全部读取 / 写入行为不受影响，配置子类无需逐文件写忽略注释。
+
+    默认启用 ``hide_input_in_errors=True``，确保全部强类型配置表的 Pydantic
+    校验异常剥离原始输入，防止秘密字段或畸形凭据回显到错误响应。
     """
     from pydantic import ConfigDict
 
+    kwargs.setdefault("hide_input_in_errors", True)
     return ConfigDict(**kwargs)
 
 
@@ -233,6 +237,8 @@ class _TypedConfigMetaclass(_TypedConfigMetaBase):
 
 class TypedConfigModel(SQLModel, metaclass=_TypedConfigMetaclass):
     """所有动态配置强类型表的公共基类。"""
+
+    model_config = typed_model_config()
 
     #: 配置资源所属插件名；table 子类必须覆写。
     plugin_name: ClassVar[str] = ""
@@ -422,6 +428,15 @@ def load_all_plugin_orm_models() -> int:
         if _load_schema_module(candidate.name, "orm_models"):
             loaded += 1
     return loaded
+
+
+def public_config_model_field_names(model_cls: type[Any]) -> set[str]:
+    """静态返回配置 Schema 对外的公共字段名集合（不含存储专用 exclude 字段）。"""
+    return {
+        name
+        for name, field_info in model_cls.model_fields.items()
+        if field_info.exclude is not True
+    }
 
 
 def public_config_field_names(config: TypedConfigModel) -> set[str]:
