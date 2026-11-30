@@ -1,6 +1,6 @@
 [project]
 name = "komari-bot"
-version = "2.0.0beta2"
+version = "2.0.0-rc.1"
 description = "komari-bot"
 readme = "README.md"
 requires-python = ">=3.13.18, <4.0"
