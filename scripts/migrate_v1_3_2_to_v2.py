@@ -159,6 +159,22 @@ async def _sync_serial_sequence(
     return int(max_id) + 1
 
 
+async def _insert_rows(
+    dst_conn: asyncpg.Connection,
+    *,
+    apply: bool,
+    sql: str,
+    rows: Sequence[tuple[Any, ...]],
+) -> int:
+    if not apply or not rows:
+        return 0
+    inserted = 0
+    for params in rows:
+        if await dst_conn.fetchval(sql, *params) is not None:
+            inserted += 1
+    return inserted
+
+
 async def _migrate_user_favorability(
     src_conn: asyncpg.Connection,
     dst_conn: asyncpg.Connection,
@@ -182,30 +198,29 @@ async def _migrate_user_favorability(
         str(row["user_id"])
         for row in await dst_conn.fetch(f"SELECT user_id FROM {table}")
     }
-    to_insert = [row for row in rows if str(row["user_id"]) not in existing_ids]
-
-    inserted = 0
-    if apply and to_insert:
-        for row in to_insert:
-            result = await dst_conn.fetchval(
-                "INSERT INTO user_favorability (user_id, favorability, updated_at) "
-                "VALUES ($1, $2, $3) "
-                "ON CONFLICT (user_id) DO NOTHING "
-                "RETURNING user_id",
-                str(row["user_id"]),
-                int(row["favorability"]),
-                _ensure_utc(row["updated_at"]),
-            )
-            if result is not None:
-                inserted += 1
-
+    params = [
+        (str(row["user_id"]), int(row["favorability"]), _ensure_utc(row["updated_at"]))
+        for row in rows
+        if str(row["user_id"]) not in existing_ids
+    ]
+    inserted = await _insert_rows(
+        dst_conn,
+        apply=apply,
+        sql=(
+            "INSERT INTO user_favorability (user_id, favorability, updated_at) "
+            "VALUES ($1, $2, $3) "
+            "ON CONFLICT (user_id) DO NOTHING "
+            "RETURNING user_id"
+        ),
+        rows=params,
+    )
     return TableMigrationSummary(
         status="migrated" if apply else "dry_run_ready",
         source_rows=len(rows),
         eligible_rows=len(rows),
-        planned_insert_rows=len(to_insert),
+        planned_insert_rows=len(params),
         inserted_rows=inserted,
-        skipped_existing_rows=len(rows) - len(to_insert),
+        skipped_existing_rows=len(rows) - len(params),
     )
 
 
@@ -241,36 +256,39 @@ async def _migrate_favorability_ledger(
         str(row["operation_id"])
         for row in await dst_conn.fetch(f"SELECT operation_id FROM {table}")
     }
-    to_insert = [row for row in rows if str(row["operation_id"]) not in existing_ids]
-
-    inserted = 0
-    if apply and to_insert:
-        for row in to_insert:
-            result = await dst_conn.fetchval(
-                "INSERT INTO user_favorability_adjustment_ledger ("
-                "    operation_id, user_id, requested_delta, before_value, "
-                "    after_value, result_updated_at, created_at"
-                ") VALUES ($1, $2, $3, $4, $5, $6, $7) "
-                "ON CONFLICT (operation_id) DO NOTHING "
-                "RETURNING operation_id",
-                str(row["operation_id"]),
-                str(row["user_id"]),
-                int(row["requested_delta"]),
-                row["before_value"],
-                row["after_value"],
-                _ensure_utc(row["result_updated_at"]),
-                _ensure_utc(row["created_at"]),
-            )
-            if result is not None:
-                inserted += 1
-
+    params = [
+        (
+            str(row["operation_id"]),
+            str(row["user_id"]),
+            int(row["requested_delta"]),
+            row["before_value"],
+            row["after_value"],
+            _ensure_utc(row["result_updated_at"]),
+            _ensure_utc(row["created_at"]),
+        )
+        for row in rows
+        if str(row["operation_id"]) not in existing_ids
+    ]
+    inserted = await _insert_rows(
+        dst_conn,
+        apply=apply,
+        sql=(
+            "INSERT INTO user_favorability_adjustment_ledger ("
+            "    operation_id, user_id, requested_delta, before_value, "
+            "    after_value, result_updated_at, created_at"
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7) "
+            "ON CONFLICT (operation_id) DO NOTHING "
+            "RETURNING operation_id"
+        ),
+        rows=params,
+    )
     return TableMigrationSummary(
         status="migrated" if apply else "dry_run_ready",
         source_rows=len(rows),
         eligible_rows=len(rows),
-        planned_insert_rows=len(to_insert),
+        planned_insert_rows=len(params),
         inserted_rows=inserted,
-        skipped_existing_rows=len(rows) - len(to_insert),
+        skipped_existing_rows=len(rows) - len(params),
     )
 
 
@@ -309,8 +327,17 @@ async def _migrate_knowledge(
         if row["source_key"] is not None
     }
 
-    to_insert = [
-        row
+    params = [
+        (
+            int(row["id"]),
+            row["category"],
+            list(row["keywords"]) if row["keywords"] is not None else None,
+            str(row["content"]),
+            _ensure_naive_utc(row["created_at"]),
+            _ensure_naive_utc(row["updated_at"]),
+            row["notes"],
+            row["source_key"],
+        )
         for row in rows
         if int(row["id"]) not in existing_ids
         and (
@@ -318,38 +345,27 @@ async def _migrate_knowledge(
             or str(row["source_key"]) not in existing_source_keys
         )
     ]
-
-    inserted = 0
-    seq_next: int | None = None
-    if apply:
-        for row in to_insert:
-            result = await dst_conn.fetchval(
-                "INSERT INTO komari_knowledge ("
-                "    id, category, keywords, content, embedding, "
-                "    created_at, updated_at, notes, source_key"
-                ") VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, $8) "
-                "ON CONFLICT DO NOTHING "
-                "RETURNING id",
-                int(row["id"]),
-                row["category"],
-                list(row["keywords"]) if row["keywords"] is not None else None,
-                str(row["content"]),
-                _ensure_naive_utc(row["created_at"]),
-                _ensure_naive_utc(row["updated_at"]),
-                row["notes"],
-                row["source_key"],
-            )
-            if result is not None:
-                inserted += 1
-        seq_next = await _sync_serial_sequence(dst_conn, table)
-
+    inserted = await _insert_rows(
+        dst_conn,
+        apply=apply,
+        sql=(
+            "INSERT INTO komari_knowledge ("
+            "    id, category, keywords, content, embedding, "
+            "    created_at, updated_at, notes, source_key"
+            ") VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, $8) "
+            "ON CONFLICT DO NOTHING "
+            "RETURNING id"
+        ),
+        rows=params,
+    )
+    seq_next = await _sync_serial_sequence(dst_conn, table) if apply else None
     return TableMigrationSummary(
         status="migrated" if apply else "dry_run_ready",
         source_rows=len(rows),
         eligible_rows=len(rows),
-        planned_insert_rows=len(to_insert),
+        planned_insert_rows=len(params),
         inserted_rows=inserted,
-        skipped_existing_rows=len(rows) - len(to_insert),
+        skipped_existing_rows=len(rows) - len(params),
         sequence_next_value=seq_next,
     )
 
@@ -359,14 +375,14 @@ async def _migrate_user_bans(
     dst_conn: asyncpg.Connection,
     *,
     apply: bool,
-) -> tuple[TableMigrationSummary, int]:
+) -> TableMigrationSummary:
     table = "komari_user_bans"
     if not await _table_exists(src_conn, table):
-        return TableMigrationSummary(status="skipped_missing_source_table"), 0
+        return TableMigrationSummary(status="skipped_missing_source_table")
 
     cols = await _table_columns(src_conn, table)
     if not {"user_id", "ban_scope", "operator_id"}.issubset(cols):
-        return TableMigrationSummary(status="skipped_incompatible_schema"), 0
+        return TableMigrationSummary(status="skipped_incompatible_schema")
 
     reason_expr = "reason" if "reason" in cols else "NULL::text"
     expires_expr = "expires_at" if "expires_at" in cols else "NULL::timestamptz"
@@ -383,42 +399,40 @@ async def _migrate_user_bans(
         (str(row["user_id"]), str(row["ban_scope"]))
         for row in await dst_conn.fetch(f"SELECT user_id, ban_scope FROM {table}")
     }
-    to_insert = [
-        row
+    params = [
+        (
+            str(row["user_id"]),
+            str(row["ban_scope"]),
+            str(row["operator_id"]),
+            row["reason"],
+            _ensure_utc(row["expires_at"]),
+            _ensure_utc(row["created_at"]),
+            _ensure_utc(row["updated_at"]),
+        )
         for row in rows
         if (str(row["user_id"]), str(row["ban_scope"])) not in existing_keys
     ]
-
-    inserted = 0
-    if apply and to_insert:
-        for row in to_insert:
-            result = await dst_conn.fetchval(
-                "INSERT INTO komari_user_bans ("
-                "    user_id, ban_scope, operator_id, reason, "
-                "    expires_at, created_at, updated_at"
-                ") VALUES ($1, $2, $3, $4, $5, $6, $7) "
-                "ON CONFLICT (user_id, ban_scope) DO NOTHING "
-                "RETURNING user_id",
-                str(row["user_id"]),
-                str(row["ban_scope"]),
-                str(row["operator_id"]),
-                row["reason"],
-                _ensure_utc(row["expires_at"]),
-                _ensure_utc(row["created_at"]),
-                _ensure_utc(row["updated_at"]),
-            )
-            if result is not None:
-                inserted += 1
-
-    summary = TableMigrationSummary(
+    inserted = await _insert_rows(
+        dst_conn,
+        apply=apply,
+        sql=(
+            "INSERT INTO komari_user_bans ("
+            "    user_id, ban_scope, operator_id, reason, "
+            "    expires_at, created_at, updated_at"
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7) "
+            "ON CONFLICT (user_id, ban_scope) DO NOTHING "
+            "RETURNING user_id"
+        ),
+        rows=params,
+    )
+    return TableMigrationSummary(
         status="migrated" if apply else "dry_run_ready",
         source_rows=len(rows),
         eligible_rows=len(rows),
-        planned_insert_rows=len(to_insert),
+        planned_insert_rows=len(params),
         inserted_rows=inserted,
-        skipped_existing_rows=len(rows) - len(to_insert),
+        skipped_existing_rows=len(rows) - len(params),
     )
-    return summary, inserted
 
 
 async def _sync_ban_cache_state(
@@ -426,7 +440,7 @@ async def _sync_ban_cache_state(
     dst_conn: asyncpg.Connection,
     *,
     apply: bool,
-    bans_inserted: int,
+    pending_bans_count: int,
 ) -> TableMigrationSummary:
     table = "komari_user_ban_cache_state"
     has_source = await _table_exists(src_conn, table)
@@ -443,15 +457,16 @@ async def _sync_ban_cache_state(
     )
     dst_rev = int(dst_rev_raw) if dst_rev_raw is not None else 0
 
-    if not has_source and bans_inserted == 0:
+    if not has_source and pending_bans_count == 0:
         return TableMigrationSummary(status="skipped_missing_source_table")
 
     target_rev = max(dst_rev, src_rev or 0)
-    if bans_inserted > 0 and target_rev <= dst_rev:
+    if pending_bans_count > 0 and target_rev <= dst_rev:
         target_rev = dst_rev + 1
 
+    will_update = dst_rev_raw is None or target_rev > dst_rev
     updated = 0
-    if apply and (dst_rev_raw is None or target_rev > dst_rev):
+    if apply and will_update:
         await dst_conn.execute(
             "INSERT INTO komari_user_ban_cache_state (singleton_id, revision, updated_at) "
             "VALUES (1, $1, CURRENT_TIMESTAMP) "
@@ -466,9 +481,9 @@ async def _sync_ban_cache_state(
         status="migrated" if apply else "dry_run_ready",
         source_rows=1 if src_rev is not None else 0,
         eligible_rows=1 if src_rev is not None else 0,
-        planned_insert_rows=1 if target_rev > dst_rev else 0,
+        planned_insert_rows=1 if will_update else 0,
         inserted_rows=updated,
-        skipped_existing_rows=1 if src_rev is not None and target_rev <= dst_rev else 0,
+        skipped_existing_rows=1 if src_rev is not None and not will_update else 0,
     )
 
 
@@ -511,45 +526,46 @@ async def _migrate_ban_outbox(
         str(row["notification_id"])
         for row in await dst_conn.fetch(f"SELECT notification_id FROM {table}")
     }
-    to_insert = [
-        row for row in rows if str(row["notification_id"]) not in existing_ids
+    params = [
+        (
+            str(row["notification_id"]),
+            str(row["user_id"]),
+            str(row["notification_kind"]),
+            row["records_json"],
+            str(row["status"]),
+            row["owner_token"],
+            _ensure_utc(row["lease_expires_at"]),
+            _ensure_utc(row["available_at"]),
+            int(row["attempt_count"]),
+            row["last_error_code"],
+            _ensure_utc(row["created_at"]),
+            _ensure_utc(row["updated_at"]),
+            _ensure_utc(row["sent_at"]),
+        )
+        for row in rows
+        if str(row["notification_id"]) not in existing_ids
     ]
-
-    inserted = 0
-    if apply and to_insert:
-        for row in to_insert:
-            result = await dst_conn.fetchval(
-                "INSERT INTO komari_user_ban_notification_outbox ("
-                "    notification_id, user_id, notification_kind, records, status, "
-                "    owner_token, lease_expires_at, available_at, attempt_count, "
-                "    last_error_code, created_at, updated_at, sent_at"
-                ") VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11, $12, $13) "
-                "ON CONFLICT (notification_id) DO NOTHING "
-                "RETURNING notification_id",
-                str(row["notification_id"]),
-                str(row["user_id"]),
-                str(row["notification_kind"]),
-                row["records_json"],
-                str(row["status"]),
-                row["owner_token"],
-                _ensure_utc(row["lease_expires_at"]),
-                _ensure_utc(row["available_at"]),
-                int(row["attempt_count"]),
-                row["last_error_code"],
-                _ensure_utc(row["created_at"]),
-                _ensure_utc(row["updated_at"]),
-                _ensure_utc(row["sent_at"]),
-            )
-            if result is not None:
-                inserted += 1
-
+    inserted = await _insert_rows(
+        dst_conn,
+        apply=apply,
+        sql=(
+            "INSERT INTO komari_user_ban_notification_outbox ("
+            "    notification_id, user_id, notification_kind, records, status, "
+            "    owner_token, lease_expires_at, available_at, attempt_count, "
+            "    last_error_code, created_at, updated_at, sent_at"
+            ") VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11, $12, $13) "
+            "ON CONFLICT (notification_id) DO NOTHING "
+            "RETURNING notification_id"
+        ),
+        rows=params,
+    )
     return TableMigrationSummary(
         status="migrated" if apply else "dry_run_ready",
         source_rows=len(rows),
         eligible_rows=len(rows),
-        planned_insert_rows=len(to_insert),
+        planned_insert_rows=len(params),
         inserted_rows=inserted,
-        skipped_existing_rows=len(rows) - len(to_insert),
+        skipped_existing_rows=len(rows) - len(params),
     )
 
 
@@ -589,46 +605,44 @@ async def _migrate_help_manual(
         int(row["id"])
         for row in await dst_conn.fetch(f"SELECT id FROM {table}")
     }
-    to_insert = [row for row in manual_rows if int(row["id"]) not in existing_ids]
-
-    inserted = 0
-    seq_next: int | None = None
-    if apply:
-        for row in to_insert:
-            keywords_val = row["keywords"]
-            normalized_keywords = (
-                [str(item) for item in keywords_val]
-                if keywords_val is not None
-                else []
-            )
-            result = await dst_conn.fetchval(
-                "INSERT INTO komari_help ("
-                "    id, category, plugin_name, keywords, title, content, "
-                "    notes, is_auto_generated, embedding, created_at, updated_at"
-                ") VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, NULL, $8, $9) "
-                "ON CONFLICT DO NOTHING "
-                "RETURNING id",
-                int(row["id"]),
-                str(row["category"] or "other"),
-                row["plugin_name"],
-                normalized_keywords,
-                str(row["title"]),
-                str(row["content"]),
-                row["notes"],
-                _ensure_utc(row["created_at"]),
-                _ensure_utc(row["updated_at"]),
-            )
-            if result is not None:
-                inserted += 1
-        seq_next = await _sync_serial_sequence(dst_conn, table)
-
+    params = [
+        (
+            int(row["id"]),
+            str(row["category"] or "other"),
+            row["plugin_name"],
+            [str(item) for item in row["keywords"]]
+            if row["keywords"] is not None
+            else [],
+            str(row["title"]),
+            str(row["content"]),
+            row["notes"],
+            _ensure_utc(row["created_at"]),
+            _ensure_utc(row["updated_at"]),
+        )
+        for row in manual_rows
+        if int(row["id"]) not in existing_ids
+    ]
+    inserted = await _insert_rows(
+        dst_conn,
+        apply=apply,
+        sql=(
+            "INSERT INTO komari_help ("
+            "    id, category, plugin_name, keywords, title, content, "
+            "    notes, is_auto_generated, embedding, created_at, updated_at"
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, NULL, $8, $9) "
+            "ON CONFLICT DO NOTHING "
+            "RETURNING id"
+        ),
+        rows=params,
+    )
+    seq_next = await _sync_serial_sequence(dst_conn, table) if apply else None
     return TableMigrationSummary(
         status="migrated" if apply else "dry_run_ready",
         source_rows=len(rows),
         eligible_rows=len(manual_rows),
-        planned_insert_rows=len(to_insert),
+        planned_insert_rows=len(params),
         inserted_rows=inserted,
-        skipped_existing_rows=len(manual_rows) - len(to_insert),
+        skipped_existing_rows=len(manual_rows) - len(params),
         skipped_auto_rows=skipped_auto,
         sequence_next_value=seq_next,
     )
@@ -702,14 +716,13 @@ async def _execute_table_migrations(
     fav_summary = await _migrate_user_favorability(src_conn, dst_conn, apply=apply)
     ledger_summary = await _migrate_favorability_ledger(src_conn, dst_conn, apply=apply)
     knowledge_summary = await _migrate_knowledge(src_conn, dst_conn, apply=apply)
-    bans_summary, bans_inserted = await _migrate_user_bans(
-        src_conn, dst_conn, apply=apply
-    )
+    bans_summary = await _migrate_user_bans(src_conn, dst_conn, apply=apply)
+    pending_bans = bans_summary.inserted_rows if apply else bans_summary.planned_insert_rows
     ban_cache_summary = await _sync_ban_cache_state(
         src_conn,
         dst_conn,
         apply=apply,
-        bans_inserted=bans_inserted,
+        pending_bans_count=pending_bans,
     )
     ban_outbox_summary = await _migrate_ban_outbox(src_conn, dst_conn, apply=apply)
     help_summary = await _migrate_help_manual(src_conn, dst_conn, apply=apply)

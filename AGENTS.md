@@ -430,11 +430,7 @@ TSK-197 已物理删除旧四层运行代码、专用配置列与记忆总结 Pr
 - 聊天知识检索通过 `embedding_guard` 在实际向量化前检查当前群准入。
 - 不按记忆来源群过滤；工具参数不能选择 bank、地址或凭据。
 - TSK-197 已删除旧总结、画像、互动与忘却 worker，插件启动不加载它们。
-- 旧四层表、向量表与 HNSW 索引仍由历史 Alembic 迁移链保留。
-- `0030` 只删除旧配置列、上下文互动列、聊天死 Prompt 列与记忆总结 Prompt 表。
-- `0030` 不删除正式来源记忆表、向量、来源索引或旧任务表。
-- `0031` 只删除无调用方的 `komari_chat_config.memory_search_limit`。
-- `0031` 拒绝降级。
+- `0001_v2_baseline.py`（ADR-0021）已不再创建旧四层表、旧向量表、旧记忆配置列、上下文互动列或记忆总结 Prompt 表；既有生产来源库在导出完成前仍不得删除已有正式来源存储。
 - 配置故障在新版本上向前修复。
 - 运行时仍不执行任何 DDL。
 
@@ -571,14 +567,11 @@ System One 不提供人为停用开关。
 日志存储不可用返回 503。
 管理接口细节以 `komari_decision/management_api.py` 为准。
 
-旧场景运行代码、管理路由与后台任务已物理删除。
+旧场景运行代码、管理路由与后台任务已物理删除，旧场景四表与 38 个专用配置字段已由 `0001_v2_baseline.py` 彻底移除。
 `/api/v2/komari-decision-scenes` 不再注册。
-迁移 `0025` 永久删除旧场景四表与 38 个专用配置字段。
-`0025` 的 `downgrade` 拒绝回退。
 禁止恢复旧签名适配、双跑或故障回退。
-公共向量生成与重排继续服务知识库与帮助检索。
 
-判定存储与迁移细节见插件 `orm_models.py` 和迁移 `0022` 至 `0025`。
+判定存储与模型细节见插件 `orm_models.py` 和 `migrations/versions/0001_v2_baseline.py`。
 新组合效果验收使用固定模型与事前冻结的样例期望。
 回放分别记录误参与、漏回应与技术失败。
 回放不发送业务回复，也不写入业务记忆。
@@ -728,12 +721,20 @@ import redis.asyncio as aioredis
 redis_client = aioredis.Redis(host=..., port=..., db=..., password=...)
 ```
 
-Alembic 迁移工作流（Schema 变更唯一入口）：
+Alembic 单基线与迁移工作流（Schema 变更唯一入口，详见 [migrations/README.md](migrations/README.md) 与 [ADR-0021](docs/adr/0021-v2-single-baseline-migration.md)）：
 
 ```bash
-# 应用迁移 / 校验迁移链与模型零漂移
+# 全新库应用单基线 0001 / 校验迁移链与模型零漂移
 poetry run python -m komari_bot.db.orm_bootstrap upgrade head
 poetry run python -m komari_bot.db.orm_bootstrap check
+
+# 既有 2.0.0-rc.1 (0036) 内测库核对结构后切标到 0001（切勿重跑 0001 建表）
+poetry run python -m komari_bot.db.orm_bootstrap stamp 0001
+poetry run python -m komari_bot.db.orm_bootstrap check
+
+# v1.3.2 停机大更：先对全新目标库执行 upgrade head，再只读搬运核心业务数据
+poetry run python scripts/migrate_v1_3_2_to_v2.py --source-dsn ... --target-dsn ... --dry-run
+poetry run python scripts/migrate_v1_3_2_to_v2.py --source-dsn ... --target-dsn ... --apply
 
 # 生成新 revision（当前命令默认 autogenerate；审阅生成的迁移）
 poetry run python -m komari_bot.db.orm_bootstrap revision -m "描述"

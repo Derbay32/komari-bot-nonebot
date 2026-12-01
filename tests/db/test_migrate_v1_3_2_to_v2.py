@@ -382,6 +382,15 @@ async def test_dry_run_and_preflight_guards() -> None:
         boot = run_bootstrap(dst_url, "upgrade", "head")
         assert boot.returncode == 0, boot.stdout + boot.stderr
 
+        # Verify dry-run reports ban cache state bump even when source cache revision == 1
+        src_conn = await asyncpg.connect(**src_scratch)
+        try:
+            await src_conn.execute(
+                "UPDATE komari_user_ban_cache_state SET revision = 1 WHERE singleton_id = 1"
+            )
+        finally:
+            await src_conn.close()
+
         dry = _run_cli(
             "--source-dsn",
             src_url,
@@ -397,6 +406,7 @@ async def test_dry_run_and_preflight_guards() -> None:
         assert report["tables"]["user_favorability"]["eligible_rows"] == 2
         assert report["tables"]["komari_knowledge"]["eligible_rows"] == 2
         assert report["tables"]["komari_user_bans"]["eligible_rows"] == 1
+        assert report["tables"]["komari_user_ban_cache_state"]["planned_insert_rows"] == 1
         assert report["tables"]["komari_help"]["eligible_rows"] == 1
         assert report["tables"]["komari_help"]["skipped_auto_rows"] == 1
 

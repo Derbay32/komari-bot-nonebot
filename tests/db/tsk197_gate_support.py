@@ -23,7 +23,6 @@ from urllib.parse import unquote, urlparse
 
 import asyncpg
 import pytest
-import yaml
 from asyncpg.exceptions import InsufficientPrivilegeError
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -36,8 +35,6 @@ SKIP_NO_POSTGRES = pytest.mark.skipif(
     not POSTGRES_URL,
     reason="未设置 KOMARI_TEST_POSTGRES_URL，跳过集成测试",
 )
-
-HEAD_REVISION = "0001"
 
 
 def same_database(left: str, right: str) -> bool:
@@ -152,27 +149,3 @@ async def drop_scratch_database(database: str) -> None:
         await _drop_database_if_exists(connection, name)
     finally:
         await connection.close()
-
-
-def asset_values(resource_id: str) -> dict[str, str]:
-    """从默认 seed 资产读取指定 Prompt 资源的初始值（通用定位，不锁定布局）。"""
-    from komari_bot.db.seed_bootstrap import DEFAULT_DECISION_SEED_FILE
-    from tests.config.prompt_field_contract import find_prompt_mapping
-
-    seed_file = DEFAULT_DECISION_SEED_FILE
-    raw = yaml.safe_load(seed_file.read_text(encoding="utf-8")) or {}
-    mapping = find_prompt_mapping(raw, resource_id)
-    assert mapping is not None, f"默认 seed 资产缺少 {resource_id} Prompt 初始数据块"
-    return {str(field): str(value) for field, value in mapping.items()}
-
-
-async def fetch_prompt_row(
-    connection: asyncpg.Connection,
-    resource_id: str,
-) -> dict[str, Any] | None:
-    """读取指定 Prompt 资源 id=1 单行；无行返回 ``None``。"""
-    from tests.config.prompt_field_contract import prompt_table_name
-
-    table = prompt_table_name(resource_id)
-    row = await connection.fetchrow(f"SELECT * FROM {table} WHERE id = 1")
-    return None if row is None else dict(row)

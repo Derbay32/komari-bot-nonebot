@@ -100,6 +100,6 @@ Hindsight 行为使用 SDK 边界替身验证。
 
 ```bash
 poetry run pytest tests/komari_memory tests/komari_context
-poetry run pytest tests/db/test_migration_0030_hindsight_memory_retirement.py
+poetry run pytest tests/db/test_v2_baseline_migration.py
 poetry run python -m komari_bot.db.orm_bootstrap check
 ```
