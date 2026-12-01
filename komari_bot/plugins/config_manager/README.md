@@ -85,13 +85,3 @@ await config_manager.mutate_field_async("items", append_unique)
 ### `config_source`
 
 返回配置来源描述，例如：`postgresql:komari_memory_config`。
-
-## 旧 JSON 迁移
-
-旧版 `config/config_manager/*_config.json` 不再被运行时读取。需要迁移时执行：
-
-```bash
-poetry run python scripts/migrate_json_config_to_pg.py --config-dir config/config_manager
-```
-
-脚本会把 JSON 内容写入 legacy JSONB 表 `komari_plugin_configs`（v2.0.0 起仅作为存量中转，新表数据由 `scripts/migrate_legacy_config_to_typed_tables.py` 统一搬运），不会删除本地旧 JSON 文件。

@@ -31,13 +31,24 @@ from typing import Any
 import pytest
 
 from komari_bot.admission_policy import canonicalize_policy, policy_fingerprint
-from tests.cutover.support import (
-    CANARY_GROUP_A,
-    CANARY_GROUP_B,
-    CANARY_GROUP_C,
-    MULTIGROUP_CANONICAL_POLICY,
-    MULTIGROUP_RAW_POLICY,
-)
+
+CANARY_GROUP_A = 123456789
+CANARY_GROUP_B = 987654321
+CANARY_GROUP_C = 555000111
+MULTIGROUP_RAW_POLICY: dict[str, Any] = {
+    "mode": "blacklist",
+    "group_ids": [
+        CANARY_GROUP_C,
+        CANARY_GROUP_A,
+        CANARY_GROUP_B,
+        CANARY_GROUP_C,
+        CANARY_GROUP_A,
+    ],
+}
+MULTIGROUP_CANONICAL_POLICY: dict[str, Any] = {
+    "mode": "blacklist",
+    "group_ids": sorted(set(MULTIGROUP_RAW_POLICY["group_ids"])),
+}
 
 pytestmark = pytest.mark.group_admission_acceptance
 

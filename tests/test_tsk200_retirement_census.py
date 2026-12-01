@@ -80,16 +80,6 @@ def test_no_retired_per_plugin_log_mounts_in_docker_compose() -> None:
     assert "./app/data:/app/data" in compose
 
 
-def test_legacy_migration_script_no_longer_targets_retired_table() -> None:
-    script = (SCRIPT_ROOT / "migrate_legacy_config_to_typed_tables.py").read_text(
-        encoding="utf-8"
-    )
-    assert "komari_agent_run_logger_config" not in script
-    assert 'key_value="agent_run_logger"' not in script
-    # The rest of the legacy aid stays intact.
-    assert "komari_embedding_provider_config" in script
-
-
 def test_dockerfile_and_pyproject_have_no_retired_plugin_reference() -> None:
     dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
     pyproject = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
