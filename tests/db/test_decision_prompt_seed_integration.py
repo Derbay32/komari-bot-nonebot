@@ -46,8 +46,8 @@ SENTINEL = "TSK182-DECISION-BODY-SENTINEL-91a4"
 #: 合成“连接归还失败”异常里的哨兵：失败路径不得将它回显给用户。
 RELEASE_SENTINEL = "TSK182-RELEASE-SENTINEL-4c1d"
 
-#: 当前迁移 head（TSK-200 后为 0032）。
-TSK182_HEAD_REVISION = "0036"
+#: 当前迁移 head（TSK-215 单基线后为 0001）。
+TSK182_HEAD_REVISION = "0001"
 
 #: 已退役的 4 张场景表（test-owned 字面量，来自 TSK-190 manifest）。
 RETIRED_SCENE_TABLES: tuple[str, ...] = (
