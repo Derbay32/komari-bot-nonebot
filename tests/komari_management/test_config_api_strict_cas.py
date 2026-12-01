@@ -927,7 +927,6 @@ async def test_multi_plugin_secrets_and_rejected_inputs_never_echo_in_response_l
         ("komari_decision", "jev_api_key", "canary-jev-secret-001", "******"),
         ("komari_search", "search_api_key", "canary-search-secret-002", "******"),
         ("komari_sentry", "dsn", "https://canary-dsn-003@sentry.invalid/1", None),
-        ("embedding_provider", "embedding_api_key", "canary-embed-secret-004", None),
     ]
     bad_jev_key_canary = "canary invalid secret with spaces 005"
     bad_search_dict_canary = "canary-search-dict-key-006"
@@ -1084,3 +1083,60 @@ async def test_reload_compatibility_storage_error_and_internal_error_envelope(
     assert boom_resp.status_code == 500
     assert boom_resp.json()["detail"]["code"] == "internal_error"
     assert "audit-sink-canary-boom" not in boom_resp.text
+
+
+@pytest.mark.asyncio
+async def test_embedding_provider_resource_exposes_only_tuning_fields_and_rejects_retired_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api_app, storage, _ = _build_real_config_app(monkeypatch)
+    storage.seed("embedding_provider", {}, revision=1)
+
+    async with _client(api_app) as client:
+        detail = await client.get(
+            f"{API_PREFIX}/resources/embedding_provider",
+            headers=_auth_headers(token=_READONLY_TOKEN),
+        )
+        assert detail.status_code == 200
+        assert set(detail.json()["values"]) == {
+            "request_connect_timeout_seconds",
+            "request_read_timeout_seconds",
+            "request_total_timeout_seconds",
+            "request_retry_attempts",
+            "request_retry_backoff_seconds",
+            "response_max_bytes",
+        }
+
+        for retired_field, value in (
+            ("embedding_model", "bge-m3"),
+            ("embedding_api_url", "https://example.com/v1/embeddings"),
+            ("embedding_api_key", "secret"),
+            ("embedding_dimension", 1024),
+            ("rerank_enabled", True),
+            ("rerank_model", "rerank"),
+        ):
+            rejected = await client.patch(
+                f"{API_PREFIX}/resources/embedding_provider/fields/{retired_field}",
+                headers=_auth_headers(
+                    reason="reject retired",
+                    request_id=f"reject-{retired_field}",
+                    if_match='"1"',
+                ),
+                json={"value": value},
+            )
+            assert rejected.status_code == 422, retired_field
+            assert rejected.json()["detail"]["code"] == "unknown_field", retired_field
+
+        updated = await client.patch(
+            f"{API_PREFIX}/resources/embedding_provider/fields/request_connect_timeout_seconds",
+            headers=_auth_headers(
+                reason="update tuning",
+                request_id="update-connect-timeout",
+                if_match='"1"',
+            ),
+            json={"value": 7.5},
+        )
+        assert updated.status_code == 200
+        assert updated.json()["revision"] == 2
+        assert updated.json()["values"]["request_connect_timeout_seconds"] == 7.5
+

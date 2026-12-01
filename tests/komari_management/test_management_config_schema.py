@@ -69,8 +69,6 @@ def test_managed_config_schemas_declare_default_apply_mode(
 @pytest.mark.parametrize(
     ("plugin_name", "class_name", "field_name"),
     [
-        ("embedding_provider", "DynamicConfigSchema", "embedding_api_key"),
-        ("embedding_provider", "DynamicConfigSchema", "rerank_api_key"),
         ("komari_memory", "KomariMemoryConfigSchema", "hindsight_api_key"),
         ("komari_search", "DynamicConfigSchema", "search_api_key"),
         ("komari_sentry", "KomariSentryConfigSchema", "dsn"),
@@ -86,6 +84,18 @@ def test_managed_secret_fields_use_explicit_schema_metadata(
 
     assert isinstance(field_extra, dict)
     assert field_extra["secret"] is True
+
+
+def test_embedding_provider_dynamic_schema_only_exposes_network_tuning_fields() -> None:
+    schema = _load_schema_class("embedding_provider", "DynamicConfigSchema")
+    assert set(schema().model_dump()) == {
+        "request_connect_timeout_seconds",
+        "request_read_timeout_seconds",
+        "request_total_timeout_seconds",
+        "request_retry_attempts",
+        "request_retry_backoff_seconds",
+        "response_max_bytes",
+    }
 
 
 def test_komari_custom_only_redis_db_overrides_restart_apply_mode() -> None:

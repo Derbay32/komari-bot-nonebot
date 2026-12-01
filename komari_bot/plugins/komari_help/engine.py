@@ -145,31 +145,13 @@ class HelpEngine:
             if state.nonebot_mode:
                 state.logger.info("[Komari Help] 使用全局 EmbeddingProvider 服务")
             elif getattr(self, "_embedding_service", None) is None:
-                from komari_bot.plugins.embedding_provider.config_schema import (
-                    DynamicConfigSchema as EmbedConfigSchema,
-                )
-                from komari_bot.plugins.embedding_provider.embedding_service import (
-                    EmbeddingService,
+                from komari_bot.plugins.embedding_provider import (
+                    create_standalone_embedding_service,
                 )
 
-                try:
-                    from komari_bot.plugins.config_manager.storage import (
-                        get_config_storage,
-                    )
-
-                    stored = get_config_storage().fetch("embedding_provider")
-                except Exception as exc:
-                    state.logger.warning(
-                        f"[Komari Help] embedding PG 配置读取失败: {exc}，使用默认配置"
-                    )
-                    stored = None
-                embed_config = (
-                    EmbedConfigSchema(**stored.config_data)
-                    if stored is not None
-                    else EmbedConfigSchema()
+                self._embedding_service = await create_standalone_embedding_service(
+                    "Komari Help"
                 )
-
-                self._embedding_service = EmbeddingService(embed_config)
                 state.logger.info("[Komari Help] 独立嵌入服务初始化完成")
 
             if self._pool is None:

@@ -1,13 +1,25 @@
-"""EmbeddingProvider 远程协议、超时、重试与日志边界测试。"""
+"""EmbeddingProvider 启动配置、远程协议、超时、重试与日志边界测试。"""
 
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import aiohttp
+import nonebot.plugin
 import pytest
+from nonebot.config import Config
+from pydantic import ValidationError
 
+from komari_bot.config.embedding_config import (
+    EMBEDDING_DIMENSION_MAX,
+    EMBEDDING_DIMENSION_MIN,
+    EmbeddingStartupConfig,
+    ResolvedEmbeddingConfig,
+    load_embedding_startup_config,
+    merge_embedding_config,
+)
 from komari_bot.plugins.embedding_provider.config_schema import DynamicConfigSchema
 from komari_bot.plugins.embedding_provider.embedding_service import (
     EmbeddingResponseValidationError,
@@ -21,13 +33,10 @@ from komari_bot.plugins.embedding_provider.request_safety import (
     read_bounded_json_response,
     request_with_retry,
 )
-from komari_bot.plugins.embedding_provider.rerank_service import (
-    RerankResponseValidationError,
-    RerankService,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from pathlib import Path
 
 
 class _Session:
@@ -73,18 +82,34 @@ class _LogCapture:
         return repr(self.records)
 
 
-def _config(**overrides: Any) -> DynamicConfigSchema:
+def _startup_config(**overrides: Any) -> EmbeddingStartupConfig:
     values: dict[str, Any] = {
+        "embedding_model": "BAAI/bge-small-zh-v1.5",
         "embedding_api_url": "https://embedding.invalid/v1/embeddings",
         "embedding_dimension": 3,
-        "rerank_enabled": True,
-        "rerank_model": "rerank-test",
-        "rerank_api_url": "https://rerank.invalid/v1/rerank",
-        "request_retry_attempts": 2,
-        "request_retry_backoff_seconds": 0,
+        "embedding_api_key": "",
     }
     values.update(overrides)
-    return DynamicConfigSchema(**values)
+    return EmbeddingStartupConfig(**values)
+
+
+def _config(**overrides: Any) -> ResolvedEmbeddingConfig:
+    startup_keys = {
+        "embedding_model",
+        "embedding_api_url",
+        "embedding_dimension",
+        "embedding_api_key",
+    }
+    startup_overrides = {k: v for k, v in overrides.items() if k in startup_keys}
+    tuning_overrides = {
+        "request_retry_attempts": 2,
+        "request_retry_backoff_seconds": 0,
+        **{k: v for k, v in overrides.items() if k not in startup_keys},
+    }
+    return merge_embedding_config(
+        _startup_config(**startup_overrides),
+        DynamicConfigSchema(**tuning_overrides),
+    )
 
 
 def _install_post_json(
@@ -94,6 +119,146 @@ def _install_post_json(
 ) -> None:
     monkeypatch.setattr(service, "_post_json", operation)
     monkeypatch.setattr(service, "_http_session", cast("Any", _Session()))
+
+
+def test_dynamic_config_schema_only_exposes_six_network_tuning_fields() -> None:
+    expected = {
+        "request_connect_timeout_seconds",
+        "request_read_timeout_seconds",
+        "request_total_timeout_seconds",
+        "request_retry_attempts",
+        "request_retry_backoff_seconds",
+        "response_max_bytes",
+    }
+    assert set(DynamicConfigSchema().model_dump()) == expected
+
+
+def test_rerank_symbols_and_module_are_retired() -> None:
+    import komari_bot.plugins.embedding_provider as plugin_module
+
+    for symbol in (
+        "RerankService",
+        "RerankResult",
+        "RerankConfigurationError",
+        "RerankResponseValidationError",
+        "rerank",
+        "is_rerank_enabled",
+        "get_rerank_provider_fingerprint",
+    ):
+        assert not hasattr(plugin_module, symbol), symbol
+        assert symbol not in plugin_module.__all__
+
+    with pytest.raises(ModuleNotFoundError):
+        __import__("komari_bot.plugins.embedding_provider.rerank_service")
+
+
+def test_startup_config_loads_dotenv_and_env_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dotenv = tmp_path / ".env"
+    secret = "sk-embed-secret-0123456789"
+    dotenv.write_text(
+        "EMBEDDING_MODEL=text-embedding-from-dotenv\n"
+        "EMBEDDING_API_URL=https://api.example.com/v1/embeddings\n"
+        "EMBEDDING_DIMENSION=1024\n"
+        f"EMBEDDING_API_KEY={secret}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("EMBEDDING_MODEL", "text-embedding-from-env")
+    driver = SimpleNamespace(config=Config(_env_file=dotenv))
+    monkeypatch.setattr(nonebot.plugin, "get_driver", lambda: driver)
+
+    config = load_embedding_startup_config()
+
+    assert config.embedding_model == "text-embedding-from-env"
+    assert config.embedding_api_url == "https://api.example.com/v1/embeddings"
+    assert config.embedding_dimension == 1024
+    assert config.embedding_api_key == secret
+    assert secret not in repr(config)
+    assert secret not in repr(merge_embedding_config(config, DynamicConfigSchema()))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "secret_canary"),
+    [
+        ({"embedding_model": ""}, None),
+        ({"embedding_model": "   "}, None),
+        ({"embedding_api_url": ""}, None),
+        ({"embedding_api_url": "ftp://embedding.invalid/v1/embeddings"}, None),
+        ({"embedding_api_url": "https:///v1/embeddings"}, None),
+        ({"embedding_api_url": "https://embedding.invalid/v1/emb eddings"}, None),
+        ({"embedding_dimension": EMBEDDING_DIMENSION_MIN - 1}, None),
+        ({"embedding_dimension": -1}, None),
+        ({"embedding_dimension": EMBEDDING_DIMENSION_MAX + 1}, None),
+        ({"embedding_dimension": True}, None),
+        ({"embedding_dimension": ""}, None),
+        (
+            {
+                "embedding_dimension": 0,
+                "embedding_api_key": "canary-secret-never-echo",
+            },
+            "canary-secret-never-echo",
+        ),
+    ],
+)
+def test_startup_config_rejects_invalid_values(
+    overrides: dict[str, Any],
+    secret_canary: str | None,
+) -> None:
+    base: dict[str, Any] = {
+        "embedding_model": "bge-m3",
+        "embedding_api_url": "https://embedding.invalid/v1/embeddings",
+        "embedding_dimension": 1024,
+    }
+    base.update(overrides)
+    with pytest.raises(ValidationError) as exc_info:
+        EmbeddingStartupConfig.model_validate(base)
+    if secret_canary is not None:
+        assert secret_canary not in str(exc_info.value)
+
+
+def test_startup_config_requires_mandatory_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "EMBEDDING_MODEL",
+        "EMBEDDING_API_URL",
+        "EMBEDDING_DIMENSION",
+        "EMBEDDING_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    empty_dotenv = tmp_path / ".env"
+    empty_dotenv.write_text("", encoding="utf-8")
+
+    with pytest.raises(ValidationError):
+        load_embedding_startup_config(env_file=empty_dotenv)
+
+
+def test_startup_config_allows_empty_api_key_in_standalone_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "EMBEDDING_MODEL",
+        "EMBEDDING_API_URL",
+        "EMBEDDING_DIMENSION",
+        "EMBEDDING_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        "EMBEDDING_MODEL=nomic-embed-text\n"
+        "EMBEDDING_API_URL=http://127.0.0.1:11434/v1/embeddings\n"
+        "EMBEDDING_DIMENSION=768\n",
+        encoding="utf-8",
+    )
+
+    config = load_embedding_startup_config(env_file=dotenv)
+    assert config.embedding_model == "nomic-embed-text"
+    assert config.embedding_dimension == 768
+    assert config.embedding_api_key == ""
 
 
 def test_request_timeout_limits_connect_read_and_total() -> None:
@@ -112,7 +277,7 @@ def test_request_timeout_limits_connect_read_and_total() -> None:
 
 
 @pytest.mark.asyncio
-async def test_plugin_startup_uses_async_config_initialization(
+async def test_plugin_startup_uses_dotenv_and_pg_tuning_initialization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import komari_bot.plugins.embedding_provider as plugin_module
@@ -126,13 +291,12 @@ async def test_plugin_startup_uses_async_config_initialization(
 
         async def get_async(self) -> DynamicConfigSchema:
             self.async_calls += 1
-            return _config()
+            return DynamicConfigSchema(request_connect_timeout_seconds=7.5)
 
     services: list[object] = []
 
     class _Service:
-
-        def __init__(self, config: DynamicConfigSchema) -> None:
+        def __init__(self, config: ResolvedEmbeddingConfig) -> None:
             self.config = config
             self.cleaned = False
             services.append(self)
@@ -143,19 +307,53 @@ async def test_plugin_startup_uses_async_config_initialization(
     manager = _Manager()
     monkeypatch.setattr(plugin_module, "config_manager", manager)
     monkeypatch.setattr(plugin_module, "EmbeddingService", _Service)
-    monkeypatch.setattr(plugin_module, "RerankService", _Service)
+    monkeypatch.setattr(
+        plugin_module,
+        "load_embedding_startup_config",
+        lambda: _startup_config(
+            embedding_model="bge-m3",
+            embedding_dimension=1024,
+            embedding_api_key="sk-secret",
+        ),
+    )
     plugin_module.state.embedding_service = None
-    plugin_module.state.rerank_service = None
+    plugin_module.state.startup_config = None
 
     try:
         await plugin_module._startup()
 
         assert manager.async_calls == 1
-        assert len(services) == 2
+        assert len(services) == 1
+        assert plugin_module.get_embedding_model() == "bge-m3"
+        assert plugin_module.get_embedding_dimension() == 1024
+        assert cast("Any", services[0]).config.request_connect_timeout_seconds == 7.5
     finally:
         await plugin_module._shutdown()
 
-    assert all(cast("Any", service).cleaned for service in services)
+    assert cast("Any", services[0]).cleaned is True
+    assert plugin_module.state.startup_config is None
+
+
+@pytest.mark.asyncio
+async def test_plugin_startup_fails_fast_when_dotenv_config_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import komari_bot.plugins.embedding_provider as plugin_module
+
+    class _NeverCalledManager:
+        async def get_async(self) -> DynamicConfigSchema:
+            raise AssertionError("静态校验失败前不应读取数据库配置")
+
+    for var in ("EMBEDDING_MODEL", "EMBEDDING_API_URL", "EMBEDDING_DIMENSION"):
+        monkeypatch.delenv(var, raising=False)
+    driver = SimpleNamespace(config=Config(_env_file=None))
+    monkeypatch.setattr(nonebot.plugin, "get_driver", lambda: driver)
+    monkeypatch.setattr(plugin_module, "config_manager", _NeverCalledManager())
+
+    plugin_module.state.embedding_service = None
+    plugin_module.state.startup_config = None
+    with pytest.raises(ValidationError):
+        await plugin_module._startup()
 
 
 @pytest.mark.asyncio
@@ -272,6 +470,25 @@ def test_embedding_response_rejects_protocol_mismatches(
 
 
 @pytest.mark.asyncio
+async def test_embedding_omits_authorization_header_when_api_key_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = EmbeddingService(_config(embedding_api_key=""))
+    captured_headers: list[dict[str, str]] = []
+
+    async def _post_json(*_args: object, **kwargs: object) -> object:
+        captured_headers.append(cast("dict[str, str]", kwargs["headers"]))
+        return {"data": [{"index": 0, "embedding": [0.1, 0.2, 0.3]}]}
+
+    _install_post_json(monkeypatch, service, _post_json)
+
+    result = await service.embed("测试输入")
+
+    assert result == [0.1, 0.2, 0.3]
+    assert captured_headers == [{}]
+
+
+@pytest.mark.asyncio
 async def test_embedding_retries_transient_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -341,55 +558,6 @@ async def test_embedding_instruction_fallback_is_validated(
     assert "instruction" not in payloads[1]
 
 
-def test_rerank_response_validates_indices_and_finite_scores() -> None:
-    results = RerankService._validate_rerank_response(
-        {
-            "results": [
-                {"index": 1, "relevance_score": 0.5},
-                {"index": 0, "relevance_score": 0.9},
-            ]
-        },
-        document_count=2,
-        top_n=2,
-    )
-
-    assert [(item.index, item.relevance_score) for item in results] == [
-        (0, 0.9),
-        (1, 0.5),
-    ]
-
-
-@pytest.mark.parametrize(
-    ("payload", "reason"),
-    [
-        (
-            {
-                "results": [
-                    {"index": 0, "relevance_score": 0.9},
-                    {"index": 0, "relevance_score": 0.8},
-                ]
-            },
-            "重复",
-        ),
-        ({"results": [{"index": 2, "relevance_score": 0.9}]}, "越界"),
-        (
-            {"results": [{"index": 0, "relevance_score": float("nan")}]},
-            "有限数",
-        ),
-    ],
-)
-def test_rerank_response_rejects_protocol_mismatches(
-    payload: object,
-    reason: str,
-) -> None:
-    with pytest.raises(RerankResponseValidationError, match=reason):
-        RerankService._validate_rerank_response(
-            payload,
-            document_count=2,
-            top_n=2,
-        )
-
-
 @pytest.mark.asyncio
 async def test_failure_logs_do_not_contain_embedding_input(
     monkeypatch: pytest.MonkeyPatch,
@@ -413,26 +581,4 @@ async def test_failure_logs_do_not_contain_embedding_input(
         await service.embed(canary)
 
     assert canary not in str(exc_info.value)
-    assert canary not in logs.joined()
-
-
-@pytest.mark.asyncio
-async def test_rerank_logs_only_query_metadata(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import komari_bot.plugins.embedding_provider.rerank_service as service_module
-
-    canary = "RERANK-QUERY-CANARY-DO-NOT-LOG"
-    service = RerankService(_config())
-    logs = _LogCapture()
-
-    async def _post_json(*_args: object, **_kwargs: object) -> object:
-        return {"results": [{"index": 0, "relevance_score": 0.9}]}
-
-    _install_post_json(monkeypatch, service, _post_json)
-    monkeypatch.setattr(service_module, "logger", logs)
-
-    result = await service.rerank(canary, ["候选文档"], top_n=1)
-
-    assert result[0].index == 0
     assert canary not in logs.joined()

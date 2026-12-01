@@ -108,13 +108,9 @@ async def test_0034_upgrade_preserves_other_tables_and_has_zero_drift(
         finally:
             await connection.close()
 
-        # 0035 之后：业务行继续保留，结构与当前模型零漂移。
-        result = run_bootstrap(url, "upgrade", "head")
+        # 0035 边界：验证 0035 不可逆，再升级到 head 并校验模型零漂移。
+        result = run_bootstrap(url, "upgrade", "0035")
         assert result.returncode == 0, "business capability switch migration failed"
-        check = run_bootstrap(url, "check")
-        assert check.returncode == 0, (
-            "ORM drift after management configuration retirement"
-        )
         connection = await asyncpg.connect(**scratch)
         try:
             assert (
@@ -141,6 +137,21 @@ async def test_0034_upgrade_preserves_other_tables_and_has_zero_drift(
             assert (
                 await connection.fetchval("SELECT version_num FROM alembic_version")
                 == "0035"
+            )
+        finally:
+            await connection.close()
+
+        result = run_bootstrap(url, "upgrade", "head")
+        assert result.returncode == 0, "head migration failed"
+        check = run_bootstrap(url, "check")
+        assert check.returncode == 0, (
+            "ORM drift after management configuration retirement"
+        )
+        connection = await asyncpg.connect(**scratch)
+        try:
+            assert (
+                await connection.fetchval("SELECT version_num FROM alembic_version")
+                == "0036"
             )
         finally:
             await connection.close()
