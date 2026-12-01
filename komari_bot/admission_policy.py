@@ -1,8 +1,8 @@
 """统一群聊准入策略的共享 canonical 真值（纯函数，无 I/O、无插件依赖）。
 
-TSK-232 轮 B 新建的 cutover 共享真源：CLI（``komari_bot.cutover``）、迁移
-链与运行时插件（``komari_bot.plugins.group_admission.policy``，经本模块
-re-export/薄封装复用）对同一载荷必须产出一致的 canonical 形态与指纹。
+运行时插件（``komari_bot.plugins.group_admission.policy``，经本模块
+re-export/薄封装复用）与策略管理入口对同一载荷必须产出一致的 canonical
+形态与指纹。
 
 策略载荷必须恰好是 ``{"mode": blacklist | whitelist, "group_ids": [正整数]}``：
 
@@ -14,9 +14,8 @@ re-export/薄封装复用）对同一载荷必须产出一致的 canonical 形�
 非法输入抛出 :class:`PolicyCanonicalizationError`；异常消息携带 closed
 code ``POLICY_FILE_INVALID`` 且绝不回显任何输入值。canonical 形态要求
 group_ids 升序去重；策略指纹直接对 canonical 升序存储形态取紧凑 JSON
-（``sort_keys`` + ``separators=(",", ":")``）的 SHA-256 hex，与 0013 迁移
-对存储 JSONB 文本重算 digest 的字节面逐字一致（序列约定由验收基线
-锁定，详见 :func:`policy_fingerprint`）。
+（``sort_keys`` + ``separators=(",", ":")``）的 SHA-256 hex，详见
+:func:`policy_fingerprint`。
 """
 
 from __future__ import annotations
