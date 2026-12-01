@@ -40,17 +40,20 @@
 
 ### 2. 配置 embedding_provider
 
-向量维度来自 `embedding_provider` 的动态配置（强类型表 `komari_embedding_provider_config`）。
-
-默认配置对应 512 维向量；如果切换模型或 API 端点，请保持知识库和记忆库使用同一 provider 配置。
+嵌入模型的身份与连接配置通过 dotenv / 环境变量提供（`EMBEDDING_MODEL`、`EMBEDDING_API_URL`、`EMBEDDING_DIMENSION` 必填，`EMBEDDING_API_KEY` 选填）；`komari_embedding_provider_config` 仅保留 6 项网络传输调优参数。
 
 ### 3. 启动插件
+
+Bot 启动前（容器 `prestart` 或插件启动兜底）会自动执行 `vector_sync` 核对并同步 `komari_knowledge` 与 `komari_help` 的向量列和索引：
+
+- `1..2000` 维维护 pgvector 原生 HNSW 索引
+- `2001..16000` 维在数据库可用 `vectorscale` 时创建 DiskANN 索引，否则记录告警并跳过索引
 
 Bot 启动后：
 
 - 会初始化 `KnowledgeEngine`
-- 表结构由 Alembic 迁移统一管理，无需运行时补齐
-- 会校验 `komari_knowledge.embedding` 与当前 provider 维度是否一致
+- 表结构由 Alembic 迁移与 `vector_sync` 统一管理，无需运行时手工改表
+- 会校验 `komari_knowledge.embedding` 与当前 dotenv 维度是否一致
 - `komari_management` 启用且具名凭据有效时，会统一挂载管理 REST API
 
 ## 手工初始化与迁移
@@ -67,26 +70,18 @@ psql -h localhost -U your_username -d komari_bot \
 
 如果不显式传入 `embedding_dimension`，脚本默认使用当前 provider 默认值 `512`。
 
-### 旧库切换 embedding 维度
+### 切换 embedding 模型或维度
 
-切换 embedding 模型后，如果库里已有历史向量，请先执行迁移脚本：
+修改 dotenv 中的 `EMBEDDING_MODEL` / `EMBEDDING_DIMENSION` 后，可使用统一同步入口预览改动：
 
 ```bash
-poetry run python scripts/migrate_embeddings.py
+poetry run python -m komari_bot.db.vector_sync --dry-run
 ```
 
-上面命令是 dry-run，只打印目标维度、表状态和预计改动。
-
-执行真实迁移：
+执行同步（容器 `prestart` 与 `embedding_provider` 启动也会自动执行）：
 
 ```bash
-poetry run python scripts/migrate_embeddings.py --apply --target knowledge
-```
-
-如果记忆库也要一起迁移：
-
-```bash
-poetry run python scripts/migrate_embeddings.py --apply --target knowledge --target memory
+poetry run python -m komari_bot.db.vector_sync
 ```
 
 ## REST API
@@ -272,18 +267,18 @@ for item in results:
 
 ### 向量维度不匹配
 
-现象：启动时报知识库向量列维度与当前 embedding provider 不一致。
+现象：启动时报知识库向量列维度与当前 dotenv 配置不一致。
 
-处理：先执行 dry-run：
+处理：先执行 `--dry-run` 预览状态：
 
 ```bash
-poetry run python scripts/migrate_embeddings.py --target knowledge
+poetry run python -m komari_bot.db.vector_sync --dry-run
 ```
 
-确认无误后执行：
+确认无误后执行同步（或重启触发启动自动同步）：
 
 ```bash
-poetry run python scripts/migrate_embeddings.py --apply --target knowledge
+poetry run python -m komari_bot.db.vector_sync
 ```
 
 ### 外部 WebUI 跨域失败

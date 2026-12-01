@@ -1,8 +1,7 @@
 """
 Komari Bot Embedding Provider。
 
-提供统一的向量嵌入服务和重排服务。
-支持在线 API 兼容格式。
+提供统一的向量嵌入服务，支持 OpenAI 兼容在线 API 格式。
 """
 
 from typing import Any
@@ -10,22 +9,31 @@ from typing import Any
 from nonebot import get_driver, logger
 from nonebot.plugin import require
 
-# 这些导入需要放在 require 之上或者按需加载以防止循环依赖
-from .config_schema import DynamicConfigSchema
-from .embedding_service import EmbeddingResponseValidationError, EmbeddingService
-from .request_safety import (
+from komari_bot.config.embedding_config import (
+    EmbeddingStartupConfig,
+    EmbeddingTuningConfig,
+    ResolvedEmbeddingConfig,
+    load_embedding_startup_config,
+    load_embedding_tuning_from_pool,
+    merge_embedding_config,
+)
+from komari_bot.db.orm_config import is_orm_database_url_configured
+from komari_bot.db.orm_connection import get_shared_orm_connection_pool
+from komari_bot.db.vector_sync import sync_managed_vector_tables
+from komari_bot.llm.embedding_service import (
+    EmbeddingResponseValidationError,
+    EmbeddingService,
+)
+from komari_bot.llm.request_safety import (
     RemoteResponseDecodeError,
     RemoteResponseTooLargeError,
     RemoteServiceFailureKind,
     RemoteServiceRequestError,
     content_fingerprint,
 )
-from .rerank_service import (
-    RerankConfigurationError,
-    RerankResponseValidationError,
-    RerankResult,
-    RerankService,
-)
+
+# 这些导入需要放在 require 之上或者按需加载以防止循环依赖
+from .config_schema import DynamicConfigSchema
 
 try:
     driver = get_driver()
@@ -35,6 +43,7 @@ except ValueError:
 else:
     require("config_manager")
     from komari_bot.plugins import config_manager as config_manager_plugin
+
     config_manager = config_manager_plugin.get_config_manager(
         "embedding_provider", DynamicConfigSchema
     )
@@ -42,8 +51,8 @@ else:
 
 class ProviderState:
     def __init__(self) -> None:
+        self.startup_config: EmbeddingStartupConfig | None = None
         self.embedding_service: EmbeddingService | None = None
-        self.rerank_service: RerankService | None = None
 
 
 # 全局状态实例
@@ -55,16 +64,33 @@ async def _startup() -> None:
     if config_manager is None:
         msg = "EmbeddingProvider 只能在 NoneBot 环境中自动初始化"
         raise RuntimeError(msg)
-    config = await config_manager.get_async()
 
-    # base URL 未标记 secret（管理 API 需明文展示），显式登记为 Sentry 敏感值
+    startup_config = load_embedding_startup_config()
+    tuning_config = await config_manager.get_async()
+
+    # base URL 未标记 secret，与 api key 一并显式登记为 Sentry 敏感值
     from komari_bot.core.sentry_support import register_sensitive_value
 
-    register_sensitive_value(config.embedding_api_url)
-    register_sensitive_value(config.rerank_api_url)
+    register_sensitive_value(startup_config.embedding_api_url)
+    if startup_config.embedding_api_key:
+        register_sensitive_value(startup_config.embedding_api_key)
 
-    state.embedding_service = EmbeddingService(config)
-    state.rerank_service = RerankService(config)
+    resolved = merge_embedding_config(startup_config, tuning_config)
+    service = EmbeddingService(resolved)
+    if is_orm_database_url_configured():
+        try:
+            await sync_managed_vector_tables(
+                pool=get_shared_orm_connection_pool(),
+                startup_config=startup_config,
+                embedding_service=service,
+                dry_run=False,
+            )
+        except Exception:
+            await service.cleanup()
+            raise
+
+    state.startup_config = startup_config
+    state.embedding_service = service
 
     logger.info("[EmbeddingProvider] 插件启动完成")
 
@@ -74,10 +100,7 @@ async def _shutdown() -> None:
     if state.embedding_service:
         await state.embedding_service.cleanup()
         state.embedding_service = None
-
-    if state.rerank_service:
-        await state.rerank_service.cleanup()
-        state.rerank_service = None
+    state.startup_config = None
 
     logger.info("[EmbeddingProvider] 插件已关闭")
 
@@ -110,25 +133,15 @@ async def embed_batch(texts: list[str], instruction: str = "") -> list[list[floa
     return await state.embedding_service.embed_batch(texts, instruction=instruction)
 
 
-async def rerank(
-    query: str,
-    documents: list[str],
-    top_n: int | None = None,
-    instruction: str = "",
-) -> list[RerankResult]:
-    """对文档集进行重排。"""
-    if state.rerank_service is None:
-        raise RuntimeError("EmbeddingProvider 尚未初始化")  # noqa: TRY003
-    return await state.rerank_service.rerank(
-        query, documents, top_n, instruction=instruction
-    )
-
-
-def is_rerank_enabled() -> bool:
-    """检查是否启用了 Rerank。"""
-    if state.rerank_service is None:
-        return False
-    return state.rerank_service.enabled
+async def create_standalone_embedding_service(
+    label: str,
+    *,
+    pool: Any | None = None,
+) -> EmbeddingService:
+    """为独立运行模式构造 EmbeddingService（dotenv 连接 + PG/默认调优参数）。"""
+    startup_config = load_embedding_startup_config()
+    tuning_config = await load_embedding_tuning_from_pool(pool, label=label)
+    return EmbeddingService(merge_embedding_config(startup_config, tuning_config))
 
 
 def is_embedding_ready() -> bool:
@@ -140,54 +153,38 @@ def get_embedding_model() -> str:
     """获取当前生效的 embedding 模型名。"""
     if state.embedding_service is not None:
         return state.embedding_service.config.embedding_model
-    if config_manager is not None:
-        return config_manager.get().embedding_model
-    return DynamicConfigSchema().embedding_model
+    if state.startup_config is not None:
+        return state.startup_config.embedding_model
+    return load_embedding_startup_config().embedding_model
 
 
-def get_embedding_dimension() -> int | None:
+def get_embedding_dimension() -> int:
     """获取当前生效的 embedding 维度配置。"""
     if state.embedding_service is not None:
         return int(state.embedding_service.config.embedding_dimension)
-    if config_manager is not None:
-        return int(config_manager.get().embedding_dimension)
-    return int(DynamicConfigSchema().embedding_dimension)
-
-
-def get_rerank_provider_fingerprint() -> str:
-    """对 rerank 供应方（endpoint + model）生成稳定安全指纹。
-
-    长度分隔 SHA-256 短摘要，绝不包含 API Key 或任何凭据；
-    用于失败预算按提供方全局隔离。未就绪/未配置时返回稳定占位指纹。
-    """
-    service = state.rerank_service
-    if service is None:
-        return content_fingerprint(["rerank_unavailable"])
-    config = getattr(service, "config", None)
-    if config is None:
-        return content_fingerprint(["rerank_unavailable"])
-    url = str(getattr(config, "rerank_api_url", "") or "")
-    model = str(getattr(config, "rerank_model", "") or "")
-    return content_fingerprint([url, model])
+    if state.startup_config is not None:
+        return int(state.startup_config.embedding_dimension)
+    return int(load_embedding_startup_config().embedding_dimension)
 
 
 __all__ = [
+    "DynamicConfigSchema",
     "EmbeddingResponseValidationError",
     "EmbeddingService",
+    "EmbeddingStartupConfig",
+    "EmbeddingTuningConfig",
     "RemoteResponseDecodeError",
     "RemoteResponseTooLargeError",
     "RemoteServiceFailureKind",
     "RemoteServiceRequestError",
-    "RerankConfigurationError",
-    "RerankResponseValidationError",
-    "RerankResult",
-    "RerankService",
+    "ResolvedEmbeddingConfig",
+    "content_fingerprint",
+    "create_standalone_embedding_service",
     "embed",
     "embed_batch",
     "get_embedding_dimension",
     "get_embedding_model",
-    "get_rerank_provider_fingerprint",
     "is_embedding_ready",
-    "is_rerank_enabled",
-    "rerank",
+    "load_embedding_startup_config",
+    "merge_embedding_config",
 ]
