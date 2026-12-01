@@ -45,12 +45,50 @@ poetry run python -m komari_bot.db.vector_sync
 
 ## `v1.3.2` 停机大更至 `v2.0.0`（离线业务数据搬运）
 
-`v1.3.2` 未引入 Alembic，且与 `v2.0.0` 结构差异较大，不支持对旧库原地 `ALTER TABLE` 或直接 `upgrade head`。升级采用「新建目标库执行 `0001` + 只读搬运源库核心业务数据」的离线方案（源库保持只读并保留作回滚备份）：
+`v1.3.2` 未引入 Alembic，且与 `v2.0.0` 结构差异较大，不支持对旧库原地 `ALTER TABLE` 或直接 `upgrade head`。升级采用「新建目标库执行 `0001` + 只读搬运源库核心业务数据」的离线方案，旧源库全程保持只读并保留作回滚备份：
 
-- 核心业务数据（好感度、知识库条目、全局封禁记录、手工帮助条目）使用独立离线搬运脚本 `scripts/migrate_v1_3_2_to_v2.py` 迁入新库。
-- 旧长期记忆表使用既有 `scripts/migrate_memory_to_hindsight.py` 迁入 Hindsight。
-- 旧角色名绑定 JSON 按需使用既有 `scripts/migrate_character_binding_to_pg.py` 导入。
-- 旧 JSONB 插件配置与旧 Prompt 不自动搬运，请在 `v2.0.0` 启动后通过 dotenv、DSH 管理 API 与 v2 动态配置接口重新配置。
+1. **停止全部 `v1.3.2` 进程并新建目标空库**：准备全新目标 PostgreSQL 库，并在 `.env` / 环境变量中配置 `SQLALCHEMY_DATABASE_URL`（指向目标库）以及 `EMBEDDING_MODEL`、`EMBEDDING_API_URL`、`EMBEDDING_DIMENSION`（按需配置 `EMBEDDING_API_KEY`）。
+2. **目标库执行单基线建表**：
+
+   ```bash
+   poetry run python -m komari_bot.db.orm_bootstrap upgrade head
+   ```
+
+3. **预演离线业务数据搬运（默认 `--dry-run`，对源库严格只读、目标库零写入）**：
+
+   ```bash
+   poetry run python scripts/migrate_v1_3_2_to_v2.py \
+       --source-dsn "postgresql://user:pass@host:5432/komari_bot_v132" \
+       --target-dsn "postgresql://user:pass@host:5432/komari_bot_v2" \
+       --dry-run
+   ```
+
+4. **确认预览计数无误后正式执行幂等搬运（`--apply`）**：
+
+   ```bash
+   poetry run python scripts/migrate_v1_3_2_to_v2.py \
+       --source-dsn "postgresql://user:pass@host:5432/komari_bot_v132" \
+       --target-dsn "postgresql://user:pass@host:5432/komari_bot_v2" \
+       --apply
+   ```
+
+   说明：
+   - 搬运范围覆盖 `user_favorability`（及兼容的 `user_favorability_adjustment_ledger`）、`komari_knowledge`（向量置空并推进序列）、`komari_user_bans`（及封禁缓存状态与通知 outbox）以及源库存在 `komari_help` 时的手工帮助条目（自动生成条目由启动扫描重建；源库缺少 `komari_help` 时平滑跳过）。
+   - 脚本内置同库校验、目标 `0001` 前置检查与主键/唯一约束幂等写入，可安全重跑且不输出凭据。
+   - 旧 JSONB 插件配置（`komari_plugin_configs`）与旧 Prompt（`komari_prompt_configs`）**不自动搬运**；请在 `v2.0.0` 启动后通过 dotenv、DSH 管理 API（`/api/v2/komari-agent/...`）与动态配置接口（`/api/v2/komari-management-config/...`）重新配置。
+
+5. **按需迁入旧长期记忆与旧角色名绑定**：
+   - 旧数据库长期记忆（从 `v1.3.2` 源库导出并导入 Hindsight）继续使用独立脚本 `scripts/migrate_memory_to_hindsight.py`。
+   - 若存有独立导出的旧版角色名绑定 JSON，可按需使用 `scripts/migrate_character_binding_to_pg.py` 导入新库。
+
+6. **执行启动前初始化与向量同步**：
+
+   ```bash
+   poetry run python -m komari_bot.db.seed_bootstrap
+   poetry run python -m komari_bot.db.vector_sync
+   ```
+
+   `vector_sync` 会自动按新 dotenv 嵌入模型与维度为迁入的知识条目与手工帮助条目补算全部向量并重建索引；完成后即可启动 `v2.0.0` 服务。
 
 ## 开发校验
 
