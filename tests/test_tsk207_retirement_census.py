@@ -213,35 +213,19 @@ def test_pyproject_and_lockfile_do_not_carry_direct_openai_dependency() -> None:
     # must not force removal of a still-required transitive package.
 
 
-def test_migration_0033_declares_exact_retirement_allowlist() -> None:
-    migration = MIGRATIONS_ROOT / "versions" / "0033_dsh_execution_retirement.py"
-    assert migration.is_file(), "0033 retirement migration is missing"
-    source = migration.read_text(encoding="utf-8")
-    assert 'revision: str = "0033"' in source
-    assert 'down_revision: str | Sequence[str] | None = "0032"' in source
-    assert "0033_TSK207_IS_IRREVERSIBLE" in source
+def test_v2_baseline_excludes_retired_tables_and_columns() -> None:
+    """Single v2.0 baseline must not recreate any DSH-retired table or column."""
+    versions = sorted(
+        path.name for path in (MIGRATIONS_ROOT / "versions").glob("*.py")
+    )
+    assert versions == ["0001_v2_baseline.py"]
+    source = (MIGRATIONS_ROOT / "versions" / "0001_v2_baseline.py").read_text(
+        encoding="utf-8"
+    )
     for table in RETIRED_TABLES:
-        assert table in source
+        assert table not in source
     for column in CHAT_RETIRED_COLUMNS | SUMMARY_RETIRED_COLUMNS:
-        assert column in source
-
-
-def test_historical_migrations_are_not_rewritten() -> None:
-    """The census only retires the current runtime, never the frozen chain."""
-    historical = [
-        path
-        for path in sorted((MIGRATIONS_ROOT / "versions").glob("*.py"))
-        if path.name < "0033_"
-    ]
-    assert historical, "historical migration chain must remain present"
-    assert any(
-        "komari_prompt_komari_chat" in path.read_text(encoding="utf-8")
-        for path in historical
-    )
-    assert any(
-        "komari_llm_provider_config" in path.read_text(encoding="utf-8")
-        for path in historical
-    )
+        assert column not in source
 
 
 def test_retired_model_fields_have_no_runtime_reader() -> None:

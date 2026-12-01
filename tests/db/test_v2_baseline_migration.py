@@ -1,0 +1,316 @@
+"""v2.0 单基线 Alembic 迁移（0001）验收测试。"""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+from uuid import uuid4
+
+import asyncpg
+import pytest
+
+from tests.db.tsk197_gate_support import (
+    SKIP_NO_POSTGRES,
+    drop_scratch_database,
+    recreate_scratch_database,
+    run_bootstrap,
+    scratch_url,
+)
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+VERSIONS_DIR = PROJECT_ROOT / "migrations" / "versions"
+BASELINE_FILE = VERSIONS_DIR / "0001_v2_baseline.py"
+
+EXPECTED_ACTIVE_TABLES = frozenset(
+    {
+        "alembic_version",
+        "komari_announcement_dispatches",
+        "komari_character_binding_groups",
+        "komari_character_binding_members",
+        "komari_character_bindings",
+        "komari_chat_config",
+        "komari_chat_reply_fulfillment_commitments",
+        "komari_chat_reply_fulfillments",
+        "komari_context_config",
+        "komari_custom_config",
+        "komari_custom_proposals",
+        "komari_decision_config",
+        "komari_decision_dispatches",
+        "komari_decision_groups",
+        "komari_decision_logs",
+        "komari_decision_processes",
+        "komari_decision_scheduler",
+        "komari_embedding_provider_config",
+        "komari_group_admission_config",
+        "komari_group_history_summary_config",
+        "komari_help",
+        "komari_help_config",
+        "komari_help_scan_leases",
+        "komari_knowledge",
+        "komari_knowledge_config",
+        "komari_memory_config",
+        "komari_prompt_komari_decision",
+        "komari_roulette_command_receipts",
+        "komari_roulette_config",
+        "komari_roulette_fulfillments",
+        "komari_roulette_games",
+        "komari_roulette_leaderboard",
+        "komari_roulette_players",
+        "komari_roulette_result_players",
+        "komari_roulette_results",
+        "komari_search_config",
+        "komari_search_index_versions",
+        "komari_sentry_config",
+        "komari_sr_config",
+        "komari_user_ban_cache_state",
+        "komari_user_ban_notification_outbox",
+        "komari_user_bans",
+        "komari_user_data_config",
+        "komari_vector_index_state",
+        "user_favorability",
+        "user_favorability_adjustment_ledger",
+    }
+)
+
+RETIRED_TABLES = frozenset(
+    {
+        "komari_plugin_configs",
+        "komari_prompt_configs",
+        "komari_memory_scene_set",
+        "komari_decision_scenes",
+        "komari_memory_scene_item",
+        "komari_memory_scene_runtime",
+        "komari_memory_conversations",
+        "komari_memory_conversation_embeddings",
+        "komari_memory_jobs",
+        "komari_memory_user_profile",
+        "komari_memory_interaction_history",
+        "komari_memory_interaction_embeddings",
+        "komari_agent_run_log_index",
+        "komari_agent_run_logger_config",
+        "komari_llm_provider_config",
+        "komari_prompt_komari_chat",
+        "komari_prompt_group_history_summary",
+        "komari_prompt_memory_summary",
+        "komari_management_config",
+        "komari_group_admission_gate",
+        "komari_reply_reservation_cleanup_ledger",
+        "komari_admission_quarantine_ledger",
+        "komari_chat_reply_commit_outbox",
+    }
+)
+
+EXPECTED_EMBEDDING_CONFIG_COLUMNS = frozenset(
+    {
+        "id",
+        "revision",
+        "updated_at",
+        "request_connect_timeout_seconds",
+        "request_read_timeout_seconds",
+        "request_total_timeout_seconds",
+        "request_retry_attempts",
+        "request_retry_backoff_seconds",
+        "response_max_bytes",
+    }
+)
+
+
+def test_only_single_baseline_migration_exists_and_is_self_contained() -> None:
+    migration_files = sorted(
+        path.name
+        for path in VERSIONS_DIR.glob("*.py")
+        if path.name != "__init__.py"
+    )
+    assert migration_files == ["0001_v2_baseline.py"]
+
+    source = BASELINE_FILE.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    imported_modules: set[str] = set()
+    assignments: dict[str, object] = {}
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.value is not None and isinstance(node.value, ast.Constant):
+                assignments[node.target.id] = node.value.value
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and isinstance(node.value, ast.Constant):
+                    assignments[target.id] = node.value.value
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_modules.add(node.module)
+        elif isinstance(node, ast.Import):
+            imported_modules.update(alias.name for alias in node.names)
+
+    assert assignments.get("revision") == "0001"
+    assert assignments.get("down_revision") is None
+    forbidden = [
+        module
+        for module in sorted(imported_modules)
+        if module == "komari_bot" or module.startswith("komari_bot.")
+    ]
+    assert forbidden == []
+
+
+@SKIP_NO_POSTGRES
+@pytest.mark.asyncio
+async def test_single_baseline_upgrade_check_downgrade_and_rebuild() -> None:
+    suffix = f"_tsk217_{uuid4().hex[:8]}"
+    scratch = await recreate_scratch_database(suffix)
+    database = str(scratch["database"])
+    url = scratch_url(database)
+
+    try:
+        heads = run_bootstrap(url, "heads")
+        assert heads.returncode == 0, heads.stderr + heads.stdout
+        assert "0001 (head)" in heads.stdout
+
+        upgrade = run_bootstrap(url, "upgrade", "head")
+        assert upgrade.returncode == 0, upgrade.stderr + upgrade.stdout
+
+        check = run_bootstrap(url, "check")
+        assert check.returncode == 0, check.stderr + check.stdout
+
+        conn = await asyncpg.connect(**scratch)
+        try:
+            tables = {
+                str(row["tablename"])
+                for row in await conn.fetch(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+                )
+            }
+            assert tables == EXPECTED_ACTIVE_TABLES
+            assert tables.isdisjoint(RETIRED_TABLES)
+
+            embedding_cols = {
+                str(row["column_name"])
+                for row in await conn.fetch(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' "
+                    "  AND table_name = 'komari_embedding_provider_config'"
+                )
+            }
+            assert embedding_cols == EXPECTED_EMBEDDING_CONFIG_COLUMNS
+
+            indexes = {
+                str(row["indexname"])
+                for row in await conn.fetch(
+                    "SELECT indexname FROM pg_indexes WHERE schemaname = 'public'"
+                )
+            }
+            for expected_idx in (
+                "idx_komari_knowledge_keywords",
+                "idx_komari_knowledge_embedding",
+                "idx_komari_knowledge_source_key",
+                "idx_komari_help_keywords",
+                "idx_komari_help_embedding",
+                "uq_komari_help_auto_plugin",
+                "uq_komari_roulette_games_active_slot",
+            ):
+                assert expected_idx in indexes
+
+            triggers = {
+                str(row["tgname"])
+                for row in await conn.fetch(
+                    "SELECT tgname FROM pg_trigger t "
+                    "JOIN pg_class c ON c.oid = t.tgrelid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = 'public' AND NOT t.tgisinternal"
+                )
+            }
+            assert triggers == {
+                "trigger_komari_knowledge_updated_at",
+                "trigger_komari_help_updated_at",
+                "trigger_komari_knowledge_index_version",
+                "trigger_komari_help_index_version",
+            }
+
+            constraints = {
+                str(row["conname"])
+                for row in await conn.fetch(
+                    "SELECT con.conname FROM pg_constraint con "
+                    "JOIN pg_class c ON c.oid = con.conrelid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = 'public'"
+                )
+            }
+            for expected_con in (
+                "ck_komari_chat_config_agent_budget",
+                "ck_komari_chat_config_image_budget_bytes",
+                "ck_komari_chat_config_image_budget_timeout",
+                "ck_komari_chat_config_reply_fulfillment_freshness",
+                "user_favorability_favorability_check",
+                "komari_vector_index_state_embedding_dimension_check",
+                "komari_vector_index_state_index_kind_check",
+            ):
+                assert expected_con in constraints
+
+            policy_raw = await conn.fetchval(
+                "SELECT policy::text FROM komari_group_admission_config WHERE id = 1"
+            )
+            assert policy_raw is not None
+            assert json.loads(str(policy_raw)) == {
+                "mode": "blacklist",
+                "group_ids": [],
+            }
+            assert (
+                await conn.fetchval(
+                    "SELECT revision FROM komari_user_ban_cache_state WHERE singleton_id = 1"
+                )
+                == 1
+            )
+            version_rows = {
+                str(row["index_name"]): int(row["version"])
+                for row in await conn.fetch(
+                    "SELECT index_name, version FROM komari_search_index_versions"
+                )
+            }
+            assert version_rows == {"komari_knowledge": 0, "komari_help": 0}
+            vector_state_rows = {
+                str(row["table_name"]): (
+                    str(row["embedding_model"]),
+                    int(row["embedding_dimension"]),
+                    str(row["index_kind"]),
+                )
+                for row in await conn.fetch(
+                    "SELECT table_name, embedding_model, embedding_dimension, index_kind "
+                    "FROM komari_vector_index_state"
+                )
+            }
+            assert vector_state_rows == {
+                "komari_knowledge": ("", 512, "hnsw"),
+                "komari_help": ("", 512, "hnsw"),
+            }
+        finally:
+            await conn.close()
+
+        downgrade = run_bootstrap(url, "downgrade", "base")
+        assert downgrade.returncode == 0, downgrade.stderr + downgrade.stdout
+
+        conn = await asyncpg.connect(**scratch)
+        try:
+            leftover_tables = {
+                str(row["tablename"])
+                for row in await conn.fetch(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+                )
+            }
+            assert leftover_tables == {"alembic_version"}
+
+            leftover_funcs = await conn.fetchval(
+                "SELECT COUNT(*) FROM pg_proc p "
+                "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                "WHERE n.nspname = 'public'"
+            )
+            assert leftover_funcs == 0
+        finally:
+            await conn.close()
+
+        reupgrade = run_bootstrap(url, "upgrade", "head")
+        assert reupgrade.returncode == 0, reupgrade.stderr + reupgrade.stdout
+
+        recheck = run_bootstrap(url, "check")
+        assert recheck.returncode == 0, recheck.stderr + recheck.stdout
+    finally:
+        await drop_scratch_database(database)

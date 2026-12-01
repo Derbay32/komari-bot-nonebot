@@ -36,7 +36,6 @@ from komari_bot.plugins.embedding_provider import (
     EmbeddingService,
     RemoteServiceRequestError,
 )
-from tests.db.test_migration_0033_dsh_execution_retirement import _populate_singleton
 from tests.db.tsk197_gate_support import (
     PROJECT_ROOT,
     SKIP_NO_POSTGRES,
@@ -45,6 +44,33 @@ from tests.db.tsk197_gate_support import (
     run_bootstrap,
     scratch_url,
 )
+
+
+async def _populate_singleton(conn: asyncpg.Connection, table: str) -> None:
+    exists = await conn.fetchval(f'SELECT EXISTS (SELECT 1 FROM "{table}")')
+    if exists:
+        await conn.execute(f'UPDATE "{table}" SET revision = 207')
+        return
+    columns = await conn.fetch(
+        "SELECT column_name, data_type FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND table_name = $1 "
+        "AND column_default IS NULL AND is_nullable = 'NO' ORDER BY ordinal_position",
+        table,
+    )
+    expressions = {
+        "integer": "1",
+        "bigint": "1",
+        "boolean": "false",
+        "double precision": "1.0",
+        "real": "1.0",
+        "jsonb": "'{}'::jsonb",
+        "timestamp with time zone": "'2026-01-02T03:04:05Z'::timestamptz",
+        "character varying": "'vector-sync-test'",
+        "text": "'vector-sync-test'",
+    }
+    names = ", ".join(f'"{row["column_name"]}"' for row in columns)
+    values = ", ".join(expressions[row["data_type"]] for row in columns)
+    await conn.execute(f'INSERT INTO "{table}" ({names}) VALUES ({values})')
 
 
 async def _run_vector_sync_cli(

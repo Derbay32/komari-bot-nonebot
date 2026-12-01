@@ -637,7 +637,7 @@ Base path：`/api/v2/komari-search`
 
 ## 11. 后端运行说明
 
-- 动态配置存储于 PostgreSQL 强类型单行表 `komari_<插件>_config`（14 张，迁移 0002 建表），旧 JSONB KV 表 `komari_plugin_configs` 仅保留存量数据、运行时不读写；
+- 动态配置存储于 PostgreSQL 强类型单行表 `komari_<插件>_config`（由 Alembic 单基线 `0001_v2_baseline.py` 建表）；
 - Jev Prompt 存储于 `komari_prompt_komari_decision`。
 - 聊天与总结 Prompt 统一存储于 DSH。
 - 初始数据文件不是运行时回退来源。

@@ -49,10 +49,10 @@ def include_object(
 ) -> bool:
     """禁止 autogenerate 为 metadata 之外的表生成 drop。
 
-    基线迁移 0001 以原生 SQL 创建的表（含保留的 legacy 配置表）不进入
-    任何 ORM metadata；nonebot-plugin-orm 自带的 no_drop_table 只在
-    check 命令下过滤，revision 命令仍会把它们误判为待删除。这里对所有
-    命令统一过滤：删除表必须手写迁移，绝不依赖 autogenerate。
+    基线迁移 0001 以原生 SQL 创建的向量与履约表不进入 SQLModel
+    metadata；nonebot-plugin-orm 自带的 no_drop_table 只在 check 命令下
+    过滤，revision 命令仍会把它们误判为待删除。这里对所有命令统一过滤：
+    删除表必须手写迁移，绝不依赖 autogenerate。
     """
     return not (type_ == "table" and reflected and compare_to is None)
 
