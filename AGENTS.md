@@ -21,7 +21,7 @@ komari-bot 是基于 [NoneBot2](https://github.com/nonebot/nonebot2) 构建的 Q
 | 缓存 | Redis >=7.1.0 | `redis.asyncio`（**禁止**使用 `aioredis`） |
 | Agent 执行 | DeepSeek Harness（DSH）+ Node.js | 聊天与总结独立预设，官方模型协议与内置重试 |
 | 判定 | 官方 TypeSafe Python SDK | Jev / System One；独立于 DSH 生成任务 |
-| Embedding | OpenAI 兼容 API（远程） | 默认 `BAAI/bge-small-zh-v1.5` |
+| Embedding | OpenAI 兼容 API（远程/本地） | 身份连接配置来自 dotenv（`EMBEDDING_*`），网络调优在 PG，启动自动同步向量列与索引 |
 | 部署 | Docker + Docker Compose | 同容器运行 Python Bot 与长期存活的 Node 进程 |
 | CI/CD | GitHub Actions → GitHub Container Registry | 所有 PR 执行静态、无服务、PostgreSQL/Redis 集成与迁移验收；发布 tag 自动构建镜像 |
 | Lint | Ruff (py313) + Pyright `standard` | 零容忍类型错误 |
@@ -51,7 +51,8 @@ komari-bot/
 │       ├── 0032_agent_run_retirement.py     # Agent Run 存储退役
 │       ├── 0033_dsh_execution_retirement.py # 网关与旧提示词存储退役
 │       ├── 0034_management_dotenv_config.py # 管理配置转为环境配置
-│       └── 0035_business_capability_switches.py # 业务开关改名与依赖停用项删除
+│       ├── 0035_business_capability_switches.py # 业务开关改名与依赖停用项删除
+│       └── 0036_embedding_dotenv_and_vector_state.py # 嵌入身份迁 dotenv、Rerank 退役与向量状态表
 │
 ├── komari_bot/                           # ★ 核心代码
 │   ├── core/                             # 核心启动与平台基础件（依赖 NoneBot 运行时）
@@ -65,6 +66,7 @@ komari-bot/
 │   │   ├── orm_connection.py             #   共享引擎的 asyncpg 兼容 raw 连接适配
 │   │   ├── pgvector_schema.py            #   向量列维度校验等辅助
 │   │   ├── vector_storage_schema.py      #   pgvector DDL 离线渲染（运行时不执行 DDL）
+│   │   ├── vector_sync.py                #   托管向量表（knowledge/help）启动前自动同步与 CLI
 │   │   ├── sql_like_utils.py             #   LIKE 模式转义等 SQL 工具
 │   │   └── versioned_keyword_index.py    #   版本化关键词索引
 │   ├── decision/                         # 判定纯契约（无 NoneBot / SDK 依赖）
@@ -80,6 +82,7 @@ komari-bot/
 │   │   ├── redis_keys.py                 #   共享近期上下文/履约证据键
 │   │   └── redis_store.py                #   RecentContextStore + MessageSchema
 │   ├── config/                           # 强类型配置与 Prompt 存储共享件（加载器依赖 NoneBot 运行时）
+│   │   ├── embedding_config.py           #   Embedding dotenv 启动配置与调优参数合并
 │   │   ├── typed_config.py               #   强类型配置/Prompt 表基类、注册表、安全加载器
 │   │   ├── prompt_storage.py             #   Prompt 强类型表与运行时加载
 │   │   └── redis_config.py               #   Redis 共享配置 Schema
@@ -93,7 +96,8 @@ komari-bot/
 │       ├── <插件>/config_schema.py       #   动态配置强类型表（SQLModel）
 │       ├── <插件>/prompt_schema.py       #   Prompt 强类型表（仅 Jev 判定资源）
 │       └── <插件>/orm_models.py          #   业务关系表 ORM 模型（user_ban/character_binding/
-│                                          #   user_data/komari_custom/komari_management/komari_decision）
+│                                          #   user_data/komari_custom/komari_management/komari_decision/
+│                                          #   embedding_provider）
 │
 ├── docs/
 │   ├── adr/                              #   架构决策记录
@@ -117,7 +121,7 @@ komari-bot/
   komari_context ───────────── 近期上下文 Redis 客户端唯一所有者
   group_admission ──────────── 统一群准入裁决与逐效果检查
   user_ban ─────────────────── 全局 QQ 用户封禁（chat / command；ORM 表 + revision 缓存）
-  embedding_provider ───────── 向量化 + Rerank 服务
+  embedding_provider ───────── 向量化服务（dotenv 身份连接 + PG 网络调优 + 启动兜底向量同步）
   komari_agent ─────────────── DSH 进程、任务桥接与受鉴权管理入口
   komari_search ────────────── 联网搜索与网页抓取服务（Tavily / EXA 双提供者）
   user_data ────────────────── 当前好感度 PostgreSQL 服务（ORM 表）
@@ -324,11 +328,16 @@ DSH 不提供替代执行日志或会话持久化。
 debug 只返回安全结果，不保留逐轮明细或用量聚合。
 历史 JSONL 的处置需要单独授权。
 
-### 2.2 Embedding / Rerank 远程协议
+### 2.2 Embedding 远程协议、dotenv 启动配置与向量同步
 
+修改嵌入配置所有权、Rerank 退役或向量同步策略前，读取 [ADR-0020](<docs/adr/0020-embedding-dotenv-and-vector-sync.md>)。
+
+- 身份与连接配置仅读取 NoneBot 原生 dotenv／进程环境变量：`EMBEDDING_MODEL`（必填非空）、`EMBEDDING_API_URL`（必填 HTTP/HTTPS 地址）、`EMBEDDING_DIMENSION`（必填 `1..16000` 正整数）、`EMBEDDING_API_KEY`（选填，留空不发送 `Authorization` 头）。缺失或非法直接在 prestart 与插件启动阶段静态抛错中止，不联网探测、不回退数据库。
+- `komari_embedding_provider_config` 仅保留 6 项网络传输调优参数（`request_connect_timeout_seconds`、`request_read_timeout_seconds`、`request_total_timeout_seconds`、`request_retry_attempts`、`request_retry_backoff_seconds`、`response_max_bytes`），Rerank 能力与全部 5 项 `rerank_*` 字段已在迁移 `0036` 整体退役。
+- `komari_knowledge` 与 `komari_help` 独立（非 NoneBot）运行模式直接通过 `embedding_config` 加载 dotenv 身份配置并与数据库/默认调优参数合并。
+- `python -m komari_bot.db.vector_sync`（支持 `--dry-run`）与 `embedding_provider` 启动兜底（受 PostgreSQL advisory lock 保护）无条件同步 `komari_knowledge`（`content`）与 `komari_help`（`f"{title}\n{content}"`），不受 `knowledge_enabled` / `help_enabled` 开关影响；`1..2000` 维维护 pgvector HNSW 索引，`2001..16000` 维在 `vectorscale` 可用时启用扩展并创建 DiskANN 索引，不可用时记录告警并跳过索引。
 - HTTP 客户端必须同时配置连接、读取和总超时；只对网络中断、超时、限流及 5xx 做有限重试。
 - Embedding 响应必须与输入数量一致，`index` 唯一且保持输入顺序，向量维度等于配置值，所有元素均为有限数。
-- Rerank 响应的索引必须唯一且在候选范围内，分数必须为有限数，返回条数不得超过 `top_n`。
 - 日志只允许模型、数量、字符数、内容哈希、尝试次数、错误类型和状态码；禁止记录输入正文、query、payload、响应正文或 API Key。
 
 ### 3. 统一群准入 (`group_admission`)
@@ -707,7 +716,7 @@ state = PluginState()
 
 ### 9. 数据库操作模式
 
-数据库连接唯一权威是 nonebot-plugin-orm 的 `SQLALCHEMY_DATABASE_URL`（旧 `PG_*` 环境变量已删除）；Schema 唯一权威是 `migrations/` Alembic 版本链，运行时禁止任何 `CREATE TABLE` / `ALTER` DDL。
+数据库连接唯一权威是 nonebot-plugin-orm 的 `SQLALCHEMY_DATABASE_URL`（旧 `PG_*` 环境变量已删除）；Schema 唯一权威是 `migrations/` Alembic 版本链，运行时除 `vector_sync` 对托管向量列与向量索引的限定受控同步外（ADR-0020），禁止任何 `CREATE TABLE` / `ALTER` DDL。
 
 ```python
 # 常规 ORM 访问（nonebot-plugin-orm AsyncSession，业务关系表走这里）
@@ -750,7 +759,7 @@ poetry run python -m komari_bot.db.orm_bootstrap revision -m "描述"
 - 特殊 DDL 包括向量、触发器、`UNLOGGED` 与 advisory lock。
 - 特殊 DDL 不依赖 autogenerate。
 - `migrations/env.py` 合并 SQLModel.metadata，`include_object` 统一禁止 autogenerate 为 metadata 之外的表生成 drop；删除表必须手写迁移，绝不依赖 autogenerate。
-- 容器 `docker/prestart.sh` 在启动 Gunicorn 前自动 `upgrade head`，失败 fail fast；本地升级新代码前先跑一次 `upgrade head`。
+- 容器 `docker/prestart.sh` 在启动 Gunicorn 前按 `upgrade head` → `seed_bootstrap` → `vector_sync` 严格顺序执行，`upgrade head` 或 `vector_sync` 失败即 fail fast；本地升级新代码前先跑一次 `upgrade head`。
 
 ## 开发流程
 
@@ -802,4 +811,4 @@ KOMARI_TEST_POSTGRES_URL=postgresql+asyncpg://user:pass@host:5432/komari_bot_tes
 
 ---
 
-*本文件由 AI 生成于 2026-04-26，最后更新于通用动态配置严格修订条件写入契约（TSK-211 / ADR-0019）。发现不一致请以实际代码为准并更新本文档。*
+*本文件由 AI 生成于 2026-04-26，最后更新于 Embedding dotenv 启动配置与向量自动同步（TSK-212 / ADR-0020）。发现不一致请以实际代码为准并更新本文档。*

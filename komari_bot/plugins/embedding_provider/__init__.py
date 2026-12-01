@@ -15,6 +15,8 @@ from komari_bot.config.embedding_config import (
     load_embedding_startup_config,
     merge_embedding_config,
 )
+from komari_bot.db.orm_config import is_orm_database_url_configured
+from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 
 # 这些导入需要放在 require 之上或者按需加载以防止循环依赖
 from .config_schema import DynamicConfigSchema
@@ -33,12 +35,15 @@ except ValueError:
     driver = None
     config_manager: Any | None = None
 else:
-    require("config_manager")
-    from komari_bot.plugins import config_manager as config_manager_plugin
+    try:
+        require("config_manager")
+        from komari_bot.plugins import config_manager as config_manager_plugin
 
-    config_manager = config_manager_plugin.get_config_manager(
-        "embedding_provider", DynamicConfigSchema
-    )
+        config_manager = config_manager_plugin.get_config_manager(
+            "embedding_provider", DynamicConfigSchema
+        )
+    except (ImportError, RuntimeError):
+        config_manager = None
 
 
 class ProviderState:
@@ -68,8 +73,23 @@ async def _startup() -> None:
         register_sensitive_value(startup_config.embedding_api_key)
 
     resolved = merge_embedding_config(startup_config, tuning_config)
+    service = EmbeddingService(resolved)
+    if is_orm_database_url_configured():
+        from komari_bot.db.vector_sync import sync_managed_vector_tables
+
+        try:
+            await sync_managed_vector_tables(
+                pool=get_shared_orm_connection_pool(),
+                startup_config=startup_config,
+                embedding_service=service,
+                dry_run=False,
+            )
+        except Exception:
+            await service.cleanup()
+            raise
+
     state.startup_config = startup_config
-    state.embedding_service = EmbeddingService(resolved)
+    state.embedding_service = service
 
     logger.info("[EmbeddingProvider] 插件启动完成")
 
@@ -84,7 +104,7 @@ async def _shutdown() -> None:
     logger.info("[EmbeddingProvider] 插件已关闭")
 
 
-if driver is not None:
+if driver is not None and config_manager is not None:
 
     @driver.on_startup
     async def on_startup() -> None:
