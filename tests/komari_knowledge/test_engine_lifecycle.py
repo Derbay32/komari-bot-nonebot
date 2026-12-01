@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import pytest
+from pydantic import ValidationError
+
 from komari_bot.plugins.komari_knowledge import engine as engine_module
 from komari_bot.plugins.komari_knowledge.engine import KnowledgeEngine, state
 
@@ -76,3 +79,71 @@ def test_engine_instance_initialize_is_single_flight(monkeypatch: Any) -> None:
     asyncio.run(_run_concurrently())
 
     assert initialize_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_standalone_initialize_uses_dotenv_embedding_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_nonebot_mode = state.nonebot_mode
+    original_standalone = state.standalone_config
+    state.nonebot_mode = False
+    state.standalone_config = engine_module.DynamicConfigSchema()
+
+    class _FakePool:
+        async def close(self) -> None:
+            return None
+
+    async def _noop_async(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setenv("EMBEDDING_MODEL", "bge-m3-standalone")
+    monkeypatch.setenv("EMBEDDING_API_URL", "https://embed.invalid/v1/embeddings")
+    monkeypatch.setenv("EMBEDDING_DIMENSION", "1024")
+    monkeypatch.setenv("EMBEDDING_API_KEY", "")
+    monkeypatch.setattr(
+        engine_module, "get_shared_orm_connection_pool", lambda: _FakePool()
+    )
+    monkeypatch.setattr(
+        engine_module, "ensure_vector_column_dimension", _noop_async
+    )
+    monkeypatch.setattr(KnowledgeEngine, "_build_keyword_index", _noop_async)
+
+    engine = KnowledgeEngine()
+    try:
+        await engine.initialize()
+        assert engine._embedding_service is not None
+        assert engine._embedding_service.config.embedding_model == "bge-m3-standalone"
+        assert engine._embedding_service.config.embedding_dimension == 1024
+        assert engine._resolve_expected_embedding_dimension() == 1024
+    finally:
+        await engine.close()
+        state.nonebot_mode = original_nonebot_mode
+        state.standalone_config = original_standalone
+
+
+@pytest.mark.asyncio
+async def test_standalone_initialize_fails_fast_without_embedding_env(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_nonebot_mode = state.nonebot_mode
+    original_standalone = state.standalone_config
+    state.nonebot_mode = False
+    state.standalone_config = engine_module.DynamicConfigSchema()
+    monkeypatch.chdir(tmp_path)
+    for var in ("EMBEDDING_MODEL", "EMBEDDING_API_URL", "EMBEDDING_DIMENSION"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(
+        "nonebot.plugin.get_driver",
+        lambda: (_ for _ in ()).throw(ValueError("no driver")),
+    )
+
+    engine = KnowledgeEngine()
+    try:
+        with pytest.raises(ValidationError):
+            await engine.initialize()
+    finally:
+        await engine.close()
+        state.nonebot_mode = original_nonebot_mode
+        state.standalone_config = original_standalone

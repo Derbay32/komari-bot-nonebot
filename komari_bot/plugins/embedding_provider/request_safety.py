@@ -1,4 +1,4 @@
-"""Embedding/Rerank 远程请求的超时、重试与脱敏元数据。"""
+"""Embedding 远程请求的超时、重试与脱敏元数据。"""
 
 from __future__ import annotations
 
