@@ -11,8 +11,7 @@ TSK-190 之后这里只保留 Jev 判定链的存储模型：判定进程、调�
 ``komari_memory_scene_item`` / ``komari_memory_scene_runtime``）已由
 0025 退役，本模块不再声明它们。
 
-列定义与 ``migrations/versions/0002_typed_schema.py`` /
-``0023_jev_decision_storage.py`` / ``0024_jev_recent_settlement.py`` 的既有 DDL
+列定义与 ``migrations/versions/0001_v2_baseline.py`` 的既有 DDL
 精确对齐（列名/类型/可空/默认/约束/索引），目标是 ``orm_bootstrap check``
 零 diff：
 

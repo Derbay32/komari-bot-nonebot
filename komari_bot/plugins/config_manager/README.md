@@ -4,7 +4,7 @@
 
 ## 功能特性
 
-- **PostgreSQL 持久化**：每个配置资源一张强类型单行表 `komari_<插件>_config`（SQLModel，主键 `id=1`、CAS 修订号 `revision`、写入时间 `updated_at`），表结构由 Alembic 迁移链管理（`migrations/versions/0002` 建 14 张表），运行时无 DDL。
+- **PostgreSQL 持久化**：每个配置资源一张强类型单行表 `komari_<插件>_config`（SQLModel，主键 `id=1`、CAS 修订号 `revision`、写入时间 `updated_at`），表结构由 Alembic 单基线 `migrations/versions/0001_v2_baseline.py` 管理，运行时无 DDL。
 - **dotenv 初始化**：PG 中缺少配置时，从 NoneBot 已加载的 `.env` / schema 默认值初始化。
 - **运行时更新**：`update_field()` 会校验字段并写回 PostgreSQL（revision CAS，冲突重载重试）。
 - **跨进程刷新**：应用事件循环上轮询各表 `revision`（亚秒级）检测外部变更；已移除 asyncpg LISTEN/NOTIFY。
@@ -14,14 +14,14 @@
 
 ## 配置表
 
-配置存储源是各插件 `config_schema.py` 中的 SQLModel 强类型表（如 `komari_memory_config` / `komari_knowledge_config`），由 Alembic 迁移 0002 建表：
+配置存储源是各插件 `config_schema.py` 中的 SQLModel 强类型表（如 `komari_memory_config` / `komari_knowledge_config`），由 Alembic 单基线 `0001_v2_baseline.py` 建表：
 
 - 单行使用，主键 `id` 恒为 1；
 - `revision` 为跨进程 CAS 修订号，写操作原子自增；
 - `updated_at` 为最后写入时间（带时区），由存储层显式赋值；
 - 列表/字典/嵌套配置使用 JSONB 列。
 
-旧版 JSONB KV 表 `komari_plugin_configs` 在 v2.0.0 保留（仅存量数据，不再读写），`DROP` 由后续版本的 autogenerate revision 执行。数据库连接不进入配置表：连接唯一权威是 nonebot-plugin-orm 的 `SQLALCHEMY_DATABASE_URL`，Redis 引导配置来自 `.env` / 进程环境变量（`komari_bot/config/redis_config.py`）。
+数据库连接不进入配置表：连接唯一权威是 nonebot-plugin-orm 的 `SQLALCHEMY_DATABASE_URL`，Redis 引导配置来自 `.env` / 进程环境变量（`komari_bot/config/redis_config.py`）。
 
 ## 使用方法
 
@@ -85,13 +85,3 @@ await config_manager.mutate_field_async("items", append_unique)
 ### `config_source`
 
 返回配置来源描述，例如：`postgresql:komari_memory_config`。
-
-## 旧 JSON 迁移
-
-旧版 `config/config_manager/*_config.json` 不再被运行时读取。需要迁移时执行：
-
-```bash
-poetry run python scripts/migrate_json_config_to_pg.py --config-dir config/config_manager
-```
-
-脚本会把 JSON 内容写入 legacy JSONB 表 `komari_plugin_configs`（v2.0.0 起仅作为存量中转，新表数据由 `scripts/migrate_legacy_config_to_typed_tables.py` 统一搬运），不会删除本地旧 JSON 文件。

@@ -234,24 +234,15 @@ def test_core_komari_bot_has_no_group_admission_deep_imports() -> None:
 
 
 def test_phase_a_does_not_introduce_config_schema_or_migration() -> None:
-    """TSK-232 已正式解除阶段 A 限制：config_schema 与群准入迁移就位。
-
-    阶段 A 曾要求 group_admission 不建 config_schema.py / 不引入群准入迁移；
-    TSK-232 破坏性 cutover 后两者均为正式契约（强类型单行表 + 0010-0013
-    admission 迁移锚点），本用例改为断言它们确实存在并注册。
-    """
+    """group_admission 持有强类型 config_schema 与 v2 单基线迁移表定义。"""
     assert (PACKAGE_DIR / "config_schema.py").exists(), (
-        "TSK-232 后 group_admission 必须持有强类型 config_schema"
+        "group_admission 必须持有强类型 config_schema"
     )
     migrations_dir = PROJECT_ROOT / "migrations" / "versions"
     assert migrations_dir.is_dir(), "迁移版本目录缺失"
-    anchors = [
-        "0010_group_admission_expand.py",
-        "0012_group_admission_backfill.py",
-        "0013_group_admission_cutover.py",
-    ]
-    for anchor in anchors:
-        assert (migrations_dir / anchor).exists(), f"缺少 admission 迁移锚点 {anchor}"
+    baseline = migrations_dir / "0001_v2_baseline.py"
+    assert baseline.exists(), "缺少 v2 单基线迁移 0001_v2_baseline.py"
+    assert "komari_group_admission_config" in baseline.read_text(encoding="utf-8")
 
 
 def test_phase_a_komari_management_plugin_does_not_mount_group_admission() -> None:

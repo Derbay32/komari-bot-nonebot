@@ -35,24 +35,11 @@ komari-bot/
 ├── Dockerfile / docker-compose.yml       # 容器化部署
 ├── .env / .env.dev / .env.prod           # 环境变量（SUPERUSERS, SENTRY_DSN 等）
 │
-├── migrations/                           # ★ Schema 唯一权威（Alembic 版本链）
+├── migrations/                           # ★ Schema 唯一权威（Alembic 单基线版本链）
 │   ├── env.py                            #   合并 SQLModel.metadata + include_object 守卫
+│   ├── README.md                         #   单基线部署、0036 切标与 v1.3.2 离线搬运说明
 │   └── versions/
-│       ├── 0001_fresh_marker.py         #   全新库身份 marker
-│       ├── 0002_typed_schema.py          #   强类型配置表与 Prompt 表
-│       ├── 0003_komari_chat_config.py    #   komari_chat 配置表（承接 memory 迁出字段）
-│       ├── ...                         #   其余历史迁移
-│       ├── 0022_jev_request_config.py  #   Jev 请求配置
-│       ├── 0023_jev_decision_storage.py #  判定调度、去重、日志与 Prompt
-│       ├── 0024_jev_recent_settlement.py # 判定近期上下文结算
-│       ├── 0025_scene_storage_retirement.py # 不可逆删除旧场景存储
-│       ├── 0030_hindsight_memory_retirement.py # 旧记忆配置/Prompt 退役（不可逆）
-│       ├── 0031_unused_memory_search_limit.py # 删除无调用方的召回数量配置（不可逆）
-│       ├── 0032_agent_run_retirement.py     # Agent Run 存储退役
-│       ├── 0033_dsh_execution_retirement.py # 网关与旧提示词存储退役
-│       ├── 0034_management_dotenv_config.py # 管理配置转为环境配置
-│       ├── 0035_business_capability_switches.py # 业务开关改名与依赖停用项删除
-│       └── 0036_embedding_dotenv_and_vector_state.py # 嵌入身份迁 dotenv、Rerank 退役与向量状态表
+│       └── 0001_v2_baseline.py           #   v2.0 最终态单基线（含全部现役表/索引/触发器/种子行）
 │
 ├── komari_bot/                           # ★ 核心代码
 │   ├── core/                             # 核心启动与平台基础件（依赖 NoneBot 运行时）
@@ -199,7 +186,7 @@ SUPERUSER 消息 → komari_debug（命令处理器）
 网页能力总开关合并到搜索与抓取开关。
 新安装的搜索与抓取均默认关闭。
 
-- **存储源**：业务插件动态配置统一存储在 PostgreSQL 强类型单行表 `komari_<插件>_config`（迁移 0002 建表、0004 为 komari_chat 补充、0026 新增 komari_context、0027 完成 chat/context 字段所有权迁移）；每张表固定主键 `id=1`、CAS 修订号 `revision`（写操作原子自增）、写入时间 `updated_at`（存储层显式赋值）；可扩展字段（列表/字典/嵌套配置）保留 JSONB 列
+- **存储源**：业务插件动态配置统一存储在 PostgreSQL 强类型单行表 `komari_<插件>_config`（由 `0001_v2_baseline.py` 建表）；每张表固定主键 `id=1`、CAS 修订号 `revision`（写操作原子自增）、写入时间 `updated_at`（存储层显式赋值）；可扩展字段（列表/字典/嵌套配置）保留 JSONB 列
 - **聊天配置**：`komari_chat_config` 保存主动回复频控与回复履约策略。
 - 回复履约策略包括租约、批次、重试、新鲜度和墓碑保留。
 - `komari_chat_config` 保存回复 Agent 预算（`agent_max_rounds` / `agent_max_tool_calls_per_round` / `agent_max_total_tool_calls`）。
@@ -217,7 +204,7 @@ SUPERUSER 消息 → komari_debug（命令处理器）
 - 配置迁移不保留旧别名、双读或故障回退。
 - 聊天插件禁止导入 `komari_memory.services.config_interface`。
 - **结构真源**：各插件 `config_schema.py` 中的 SQLModel 元数据（`TypedConfigModel` 基类，见 `config/typed_config.py`）；Alembic 迁移环境只按源文件加载 schema（`load_all_typed_config_models()`），不执行插件包 `__init__`、不访问数据库
-- **旧 JSONB 表**：迁移 `0013` 已显式删除 `komari_plugin_configs`。运行时只使用强类型配置表。删除表必须使用手写迁移。
+- **旧 JSONB 表**：`komari_plugin_configs` 已退役且不进入 `0001` 单基线。运行时只使用强类型配置表。删除表必须使用手写迁移。
 - **Prompt 配置**：Jev 使用独立强类型表，聊天与总结使用 DSH（见 1.1 节）。
 - **初始化**：PG 中缺失配置时，从 `.env` 环境变量 / Pydantic 默认值生成并写入 PG
 - **持久化**：`update_field()` → Pydantic 校验 → 写回 PostgreSQL（revision CAS，冲突时重载重试）
@@ -443,11 +430,7 @@ TSK-197 已物理删除旧四层运行代码、专用配置列与记忆总结 Pr
 - 聊天知识检索通过 `embedding_guard` 在实际向量化前检查当前群准入。
 - 不按记忆来源群过滤；工具参数不能选择 bank、地址或凭据。
 - TSK-197 已删除旧总结、画像、互动与忘却 worker，插件启动不加载它们。
-- 旧四层表、向量表与 HNSW 索引仍由历史 Alembic 迁移链保留。
-- `0030` 只删除旧配置列、上下文互动列、聊天死 Prompt 列与记忆总结 Prompt 表。
-- `0030` 不删除正式来源记忆表、向量、来源索引或旧任务表。
-- `0031` 只删除无调用方的 `komari_chat_config.memory_search_limit`。
-- `0031` 拒绝降级。
+- `0001_v2_baseline.py`（ADR-0021）已不再创建旧四层表、旧向量表、旧记忆配置列、上下文互动列或记忆总结 Prompt 表；既有生产来源库在导出完成前仍不得删除已有正式来源存储。
 - 配置故障在新版本上向前修复。
 - 运行时仍不执行任何 DDL。
 
@@ -584,14 +567,11 @@ System One 不提供人为停用开关。
 日志存储不可用返回 503。
 管理接口细节以 `komari_decision/management_api.py` 为准。
 
-旧场景运行代码、管理路由与后台任务已物理删除。
+旧场景运行代码、管理路由与后台任务已物理删除，旧场景四表与 38 个专用配置字段已由 `0001_v2_baseline.py` 彻底移除。
 `/api/v2/komari-decision-scenes` 不再注册。
-迁移 `0025` 永久删除旧场景四表与 38 个专用配置字段。
-`0025` 的 `downgrade` 拒绝回退。
 禁止恢复旧签名适配、双跑或故障回退。
-公共向量生成与重排继续服务知识库与帮助检索。
 
-判定存储与迁移细节见插件 `orm_models.py` 和迁移 `0022` 至 `0025`。
+判定存储与模型细节见插件 `orm_models.py` 和 `migrations/versions/0001_v2_baseline.py`。
 新组合效果验收使用固定模型与事前冻结的样例期望。
 回放分别记录误参与、漏回应与技术失败。
 回放不发送业务回复，也不写入业务记忆。
@@ -741,12 +721,20 @@ import redis.asyncio as aioredis
 redis_client = aioredis.Redis(host=..., port=..., db=..., password=...)
 ```
 
-Alembic 迁移工作流（Schema 变更唯一入口）：
+Alembic 单基线与迁移工作流（Schema 变更唯一入口，详见 [migrations/README.md](migrations/README.md) 与 [ADR-0021](docs/adr/0021-v2-single-baseline-migration.md)）：
 
 ```bash
-# 应用迁移 / 校验迁移链与模型零漂移
+# 全新库应用单基线 0001 / 校验迁移链与模型零漂移
 poetry run python -m komari_bot.db.orm_bootstrap upgrade head
 poetry run python -m komari_bot.db.orm_bootstrap check
+
+# 既有 2.0.0-rc.1 (0036) 内测库核对结构后切标到 0001（切勿重跑 0001 建表）
+poetry run python -m komari_bot.db.orm_bootstrap stamp 0001
+poetry run python -m komari_bot.db.orm_bootstrap check
+
+# v1.3.2 停机大更：先对全新目标库执行 upgrade head，再只读搬运核心业务数据
+poetry run python scripts/migrate_v1_3_2_to_v2.py --source-dsn ... --target-dsn ... --dry-run
+poetry run python scripts/migrate_v1_3_2_to_v2.py --source-dsn ... --target-dsn ... --apply
 
 # 生成新 revision（当前命令默认 autogenerate；审阅生成的迁移）
 poetry run python -m komari_bot.db.orm_bootstrap revision -m "描述"
@@ -781,10 +769,9 @@ poetry run python -m komari_bot.db.orm_bootstrap upgrade head
 poetry run python -m komari_bot.db.orm_bootstrap check   # 必须零 diff
 
 # 真实库集成测试（KOMARI_TEST_POSTGRES_URL 门控；两变量必须同库，否则守卫 skip）
-# 共享门控库必须先 upgrade head 且始终保持 head；迁移链驱动验收
-# （tests/db 的 0004/0010/0011 迁移测试与 legacy 配置脚本集成测试）在
-# 门控库派生的一次性隔离库（库名 = 门控库名 + 文件专属后缀）内重建迁移链，
-# 用例结束即 DROP，门控用户需要 CREATEDB 权限
+# 共享门控库必须先 upgrade head 且始终保持 head；单基线验收与独立脚本
+# 集成测试在门控库派生的一次性隔离库（库名 = 门控库名 + 文件专属后缀）
+# 内重建基线，用例结束即 DROP，门控用户需要 CREATEDB 权限
 SQLALCHEMY_DATABASE_URL=postgresql+asyncpg://user:pass@host:5432/komari_bot_test \
 KOMARI_TEST_POSTGRES_URL=postgresql+asyncpg://user:pass@host:5432/komari_bot_test \
   poetry run pytest tests/ -v
@@ -811,4 +798,4 @@ KOMARI_TEST_POSTGRES_URL=postgresql+asyncpg://user:pass@host:5432/komari_bot_tes
 
 ---
 
-*本文件由 AI 生成于 2026-04-26，最后更新于 Embedding dotenv 启动配置与向量自动同步（TSK-212 / ADR-0020）。发现不一致请以实际代码为准并更新本文档。*
+*本文件由 AI 生成于 2026-04-26，最后更新于 v2.0 单基线迁移整合（TSK-215 / ADR-0021）。发现不一致请以实际代码为准并更新本文档。*

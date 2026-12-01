@@ -31,13 +31,24 @@ from typing import Any
 import pytest
 
 from komari_bot.admission_policy import canonicalize_policy, policy_fingerprint
-from tests.cutover.support import (
-    CANARY_GROUP_A,
-    CANARY_GROUP_B,
-    CANARY_GROUP_C,
-    MULTIGROUP_CANONICAL_POLICY,
-    MULTIGROUP_RAW_POLICY,
-)
+
+CANARY_GROUP_A = 123456789
+CANARY_GROUP_B = 987654321
+CANARY_GROUP_C = 555000111
+MULTIGROUP_RAW_POLICY: dict[str, Any] = {
+    "mode": "blacklist",
+    "group_ids": [
+        CANARY_GROUP_C,
+        CANARY_GROUP_A,
+        CANARY_GROUP_B,
+        CANARY_GROUP_C,
+        CANARY_GROUP_A,
+    ],
+}
+MULTIGROUP_CANONICAL_POLICY: dict[str, Any] = {
+    "mode": "blacklist",
+    "group_ids": sorted(set(MULTIGROUP_RAW_POLICY["group_ids"])),
+}
 
 pytestmark = pytest.mark.group_admission_acceptance
 
@@ -186,17 +197,16 @@ def test_runtime_compile_reuses_shared_canonical_truth() -> None:
 
 
 # ---------------------------------------------------------------------------
-# AC7：0013 迁移自包含（架构/AST 合同，不锁实现行号）
+# AC7：0001 基线迁移自包含（架构/AST 合同，不锁实现行号）
 # ---------------------------------------------------------------------------
 
 
-def test_migration_0013_is_self_contained_without_app_imports() -> None:
-    """0013 迁移不得 import 任何 ``komari_bot`` 可变应用模块。
+def test_migration_0001_is_self_contained_without_app_imports() -> None:
+    """0001 基线迁移不得 import 任何 ``komari_bot`` 可变应用模块。
 
-    迁移自包含（内联 digest/检查逻辑），禁止把运行时验证真源引入迁移链；
-    只断言 import 依赖边界。
+    迁移自包含，禁止把运行时模块引入迁移链；只断言 import 依赖边界。
     """
-    source = _module_source("migrations/versions/0013_group_admission_cutover.py")
+    source = _module_source("migrations/versions/0001_v2_baseline.py")
     tree = ast.parse(source)
 
     imported_modules: set[str] = set()
@@ -213,4 +223,4 @@ def test_migration_0013_is_self_contained_without_app_imports() -> None:
         for module in imported_modules
         if module == "komari_bot" or module.startswith("komari_bot.")
     )
-    assert forbidden == [], f"0013 迁移不得 import 应用模块: {forbidden}"
+    assert forbidden == [], f"0001 基线迁移不得 import 应用模块: {forbidden}"
