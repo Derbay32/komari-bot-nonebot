@@ -114,6 +114,23 @@ class EmbeddingStartupConfig(BaseModel):
         return value
 
 
+class EmbeddingTuningConfig(BaseModel):
+    """Embedding 远程请求网络传输调优参数默认值与强校验快照。"""
+
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+
+    request_connect_timeout_seconds: float = Field(default=5.0, ge=0.1, le=60.0)
+    request_read_timeout_seconds: float = Field(default=30.0, ge=0.1, le=300.0)
+    request_total_timeout_seconds: float = Field(default=45.0, ge=0.1, le=600.0)
+    request_retry_attempts: int = Field(default=2, ge=1, le=3)
+    request_retry_backoff_seconds: float = Field(default=0.25, ge=0.0, le=5.0)
+    response_max_bytes: int = Field(
+        default=16 * 1024 * 1024,
+        ge=1024,
+        le=64 * 1024 * 1024,
+    )
+
+
 class ResolvedEmbeddingConfig(BaseModel):
     """合并 dotenv 连接身份与 PostgreSQL 网络调优参数后的运行时配置。"""
 
@@ -212,11 +229,63 @@ def load_embedding_startup_config(
     return EmbeddingStartupConfig.model_validate(values)
 
 
+async def load_embedding_tuning_from_connection(conn: Any) -> EmbeddingTuningConfig:
+    """从既有数据库连接读取 6 项 Embedding 网络调优参数，缺失时回退默认值。"""
+    table_exists = bool(
+        await conn.fetchval(
+            "SELECT to_regclass('komari_embedding_provider_config') IS NOT NULL"
+        )
+    )
+    if not table_exists:
+        return EmbeddingTuningConfig()
+    row = await conn.fetchrow(
+        """
+        SELECT
+            request_connect_timeout_seconds,
+            request_read_timeout_seconds,
+            request_total_timeout_seconds,
+            request_retry_attempts,
+            request_retry_backoff_seconds,
+            response_max_bytes
+        FROM komari_embedding_provider_config
+        WHERE id = 1
+        """
+    )
+    if row is None:
+        return EmbeddingTuningConfig()
+    return EmbeddingTuningConfig.model_validate(dict(row))
+
+
+async def load_embedding_tuning_from_pool(
+    pool: Any | None,
+    *,
+    label: str = "EmbeddingConfig",
+) -> EmbeddingTuningConfig:
+    """通过连接池异步读取 6 项网络调优参数；池不可用或查询失败时回退默认值。"""
+    if pool is None:
+        return EmbeddingTuningConfig()
+    try:
+        async with pool.acquire() as conn:
+            return await load_embedding_tuning_from_connection(conn)
+    except Exception as exc:
+        from nonebot import logger
+
+        logger.warning(
+            "[{}] embedding PG 调优配置读取失败: {}，使用默认网络参数",
+            label,
+            exc,
+        )
+        return EmbeddingTuningConfig()
+
+
 __all__ = [
     "EMBEDDING_DIMENSION_MAX",
     "EMBEDDING_DIMENSION_MIN",
     "EmbeddingStartupConfig",
+    "EmbeddingTuningConfig",
     "ResolvedEmbeddingConfig",
     "load_embedding_startup_config",
+    "load_embedding_tuning_from_connection",
+    "load_embedding_tuning_from_pool",
     "merge_embedding_config",
 ]

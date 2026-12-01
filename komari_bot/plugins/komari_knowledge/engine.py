@@ -172,8 +172,14 @@ class KnowledgeEngine:
                     create_standalone_embedding_service,
                 )
 
+                pool_for_tuning = (
+                    self._pool
+                    if self._pool is not None
+                    else get_shared_orm_connection_pool()
+                )
                 self._embedding_service = await create_standalone_embedding_service(
-                    "Komari Knowledge"
+                    "Komari Knowledge",
+                    pool=pool_for_tuning,
                 )
                 state.logger.info("[Komari Knowledge] 独立嵌入服务初始化完成")
 

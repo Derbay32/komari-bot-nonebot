@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
-def _bootstrap_nonebot() -> None:
+def bootstrap_nonebot() -> None:
     """初始化 NoneBot 并只加载迁移所需的 ORM 插件。"""
     from komari_bot.core.nonebot_compat import (
         install_nonebot_forwardref_compatibility,
@@ -39,6 +39,9 @@ def _bootstrap_nonebot() -> None:
         raise RuntimeError(msg)
 
 
+_bootstrap_nonebot = bootstrap_nonebot
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """初始化应用上下文后转发到 nonebot-plugin-orm CLI。
 
@@ -48,7 +51,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     Args:
         argv: 转发给迁移 CLI 的参数；缺省使用进程命令行参数。
     """
-    _bootstrap_nonebot()
+    bootstrap_nonebot()
 
     from nonebot_plugin_orm.__main__ import main as orm_cli_main
 

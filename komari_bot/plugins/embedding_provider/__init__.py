@@ -11,17 +11,20 @@ from nonebot.plugin import require
 
 from komari_bot.config.embedding_config import (
     EmbeddingStartupConfig,
+    EmbeddingTuningConfig,
     ResolvedEmbeddingConfig,
     load_embedding_startup_config,
+    load_embedding_tuning_from_pool,
     merge_embedding_config,
 )
 from komari_bot.db.orm_config import is_orm_database_url_configured
 from komari_bot.db.orm_connection import get_shared_orm_connection_pool
-
-# 这些导入需要放在 require 之上或者按需加载以防止循环依赖
-from .config_schema import DynamicConfigSchema
-from .embedding_service import EmbeddingResponseValidationError, EmbeddingService
-from .request_safety import (
+from komari_bot.db.vector_sync import sync_managed_vector_tables
+from komari_bot.llm.embedding_service import (
+    EmbeddingResponseValidationError,
+    EmbeddingService,
+)
+from komari_bot.llm.request_safety import (
     RemoteResponseDecodeError,
     RemoteResponseTooLargeError,
     RemoteServiceFailureKind,
@@ -29,21 +32,21 @@ from .request_safety import (
     content_fingerprint,
 )
 
+# 这些导入需要放在 require 之上或者按需加载以防止循环依赖
+from .config_schema import DynamicConfigSchema
+
 try:
     driver = get_driver()
 except ValueError:
     driver = None
     config_manager: Any | None = None
 else:
-    try:
-        require("config_manager")
-        from komari_bot.plugins import config_manager as config_manager_plugin
+    require("config_manager")
+    from komari_bot.plugins import config_manager as config_manager_plugin
 
-        config_manager = config_manager_plugin.get_config_manager(
-            "embedding_provider", DynamicConfigSchema
-        )
-    except (ImportError, RuntimeError):
-        config_manager = None
+    config_manager = config_manager_plugin.get_config_manager(
+        "embedding_provider", DynamicConfigSchema
+    )
 
 
 class ProviderState:
@@ -75,8 +78,6 @@ async def _startup() -> None:
     resolved = merge_embedding_config(startup_config, tuning_config)
     service = EmbeddingService(resolved)
     if is_orm_database_url_configured():
-        from komari_bot.db.vector_sync import sync_managed_vector_tables
-
         try:
             await sync_managed_vector_tables(
                 pool=get_shared_orm_connection_pool(),
@@ -104,7 +105,7 @@ async def _shutdown() -> None:
     logger.info("[EmbeddingProvider] 插件已关闭")
 
 
-if driver is not None and config_manager is not None:
+if driver is not None:
 
     @driver.on_startup
     async def on_startup() -> None:
@@ -132,22 +133,14 @@ async def embed_batch(texts: list[str], instruction: str = "") -> list[list[floa
     return await state.embedding_service.embed_batch(texts, instruction=instruction)
 
 
-async def create_standalone_embedding_service(label: str) -> EmbeddingService:
+async def create_standalone_embedding_service(
+    label: str,
+    *,
+    pool: Any | None = None,
+) -> EmbeddingService:
     """为独立运行模式构造 EmbeddingService（dotenv 连接 + PG/默认调优参数）。"""
     startup_config = load_embedding_startup_config()
-    tuning_config = DynamicConfigSchema()
-    try:
-        from komari_bot.plugins.config_manager.storage import get_config_storage
-
-        stored = await get_config_storage().fetch_async("embedding_provider")
-        if stored is not None:
-            tuning_config = DynamicConfigSchema.model_validate(stored.config_data)
-    except Exception as exc:
-        logger.warning(
-            "[{}] embedding PG 调优配置读取失败: {}，使用默认网络参数",
-            label,
-            exc,
-        )
+    tuning_config = await load_embedding_tuning_from_pool(pool, label=label)
     return EmbeddingService(merge_embedding_config(startup_config, tuning_config))
 
 
@@ -179,6 +172,7 @@ __all__ = [
     "EmbeddingResponseValidationError",
     "EmbeddingService",
     "EmbeddingStartupConfig",
+    "EmbeddingTuningConfig",
     "RemoteResponseDecodeError",
     "RemoteResponseTooLargeError",
     "RemoteServiceFailureKind",

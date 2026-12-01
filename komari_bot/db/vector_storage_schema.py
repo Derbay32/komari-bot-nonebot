@@ -103,6 +103,22 @@ def build_knowledge_schema_statements(embedding_dimension: int) -> tuple[str, ..
     return tuple(statements)
 
 
+def build_hnsw_index_statement(
+    *,
+    table_name: str,
+    index_name: str,
+    if_not_exists: bool = True,
+) -> str:
+    """生成 pgvector HNSW 余弦相似度向量索引 DDL。"""
+    clause = "IF NOT EXISTS " if if_not_exists else ""
+    return f"""
+        CREATE INDEX {clause}{index_name}
+        ON {table_name}
+        USING hnsw (embedding vector_cosine_ops)
+        WITH (m = 16, ef_construction = 64)
+        """
+
+
 def build_knowledge_embedding_index_statement(
     embedding_dimension: int,
 ) -> str | None:
@@ -110,12 +126,10 @@ def build_knowledge_embedding_index_statement(
     dimension = _normalize_dimension(embedding_dimension)
     if dimension > PGVECTOR_VECTOR_HNSW_MAX_DIMENSIONS:
         return None
-    return """
-        CREATE INDEX IF NOT EXISTS idx_komari_knowledge_embedding
-        ON komari_knowledge
-        USING hnsw (embedding vector_cosine_ops)
-        WITH (m = 16, ef_construction = 64)
-        """
+    return build_hnsw_index_statement(
+        table_name="komari_knowledge",
+        index_name="idx_komari_knowledge_embedding",
+    )
 
 
 def build_help_schema_statements(embedding_dimension: int) -> tuple[str, ...]:
@@ -234,12 +248,10 @@ def build_help_embedding_index_statement(
     dimension = _normalize_dimension(embedding_dimension)
     if dimension > PGVECTOR_VECTOR_HNSW_MAX_DIMENSIONS:
         return None
-    return """
-        CREATE INDEX IF NOT EXISTS idx_komari_help_embedding
-        ON komari_help
-        USING hnsw (embedding vector_cosine_ops)
-        WITH (m = 16, ef_construction = 64)
-        """
+    return build_hnsw_index_statement(
+        table_name="komari_help",
+        index_name="idx_komari_help_embedding",
+    )
 
 
 def _build_search_index_version_statements(

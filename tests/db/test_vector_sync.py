@@ -640,6 +640,20 @@ async def test_e2e_populated_recompute_4096_with_disabled_switches_and_engines(
                 "UPDATE komari_help_config SET help_enabled = FALSE WHERE id = 1"
             )
             await conn.execute(
+                """
+                INSERT INTO komari_embedding_provider_config (
+                    id, revision, updated_at,
+                    request_connect_timeout_seconds, request_read_timeout_seconds,
+                    request_total_timeout_seconds, request_retry_attempts,
+                    request_retry_backoff_seconds, response_max_bytes
+                )
+                VALUES (1, 1, CURRENT_TIMESTAMP, 11.5, 30.0, 45.0, 2, 0.25, 16777216)
+                ON CONFLICT (id) DO UPDATE
+                SET request_connect_timeout_seconds = EXCLUDED.request_connect_timeout_seconds,
+                    response_max_bytes = EXCLUDED.response_max_bytes
+                """
+            )
+            await conn.execute(
                 "INSERT INTO komari_knowledge (content, keywords, category, embedding) "
                 "VALUES ('小鞠喜欢焦糖布丁', ARRAY['布丁'], 'character', $1::vector), "
                 "('文艺部活动室在旧校舍', ARRAY['文艺部'], 'general', $1::vector)",
@@ -766,6 +780,15 @@ async def test_e2e_populated_recompute_4096_with_disabled_switches_and_engines(
             try:
                 await k_engine.initialize()
                 await h_engine.initialize()
+
+                assert (
+                    k_engine._embedding_service.config.request_connect_timeout_seconds
+                    == 11.5
+                )
+                assert (
+                    h_engine._embedding_service.config.request_connect_timeout_seconds
+                    == 11.5
+                )
 
                 k_results = await k_engine.search("小鞠喜欢焦糖布丁", limit=5)
                 assert any("小鞠喜欢焦糖布丁" in r.content for r in k_results)

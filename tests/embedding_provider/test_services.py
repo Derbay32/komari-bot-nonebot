@@ -563,8 +563,8 @@ async def test_embedding_instruction_fallback_is_validated(
 async def test_failure_logs_do_not_contain_embedding_input(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import komari_bot.plugins.embedding_provider.embedding_service as service_module
-    import komari_bot.plugins.embedding_provider.request_safety as safety_module
+    import komari_bot.llm.embedding_service as service_module
+    import komari_bot.llm.request_safety as safety_module
 
     canary = "EMBEDDING-CANARY-DO-NOT-LOG"
     service = EmbeddingService(_config(request_retry_attempts=1))

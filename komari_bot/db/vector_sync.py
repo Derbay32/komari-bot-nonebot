@@ -29,18 +29,22 @@ from komari_bot.config.embedding_config import (
     EMBEDDING_DIMENSION_MIN,
     EmbeddingStartupConfig,
     load_embedding_startup_config,
+    load_embedding_tuning_from_connection,
     merge_embedding_config,
 )
 from komari_bot.db.pgvector_schema import (
     get_vector_column_dimension_from_connection,
 )
+from komari_bot.db.vector_storage_schema import (
+    PGVECTOR_VECTOR_HNSW_MAX_DIMENSIONS,
+    build_hnsw_index_statement,
+)
+from komari_bot.llm.embedding_service import EmbeddingService
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from komari_bot.plugins.embedding_provider.config_schema import DynamicConfigSchema
-
-PGVECTOR_HNSW_MAX_DIMENSIONS = 2000
+PGVECTOR_HNSW_MAX_DIMENSIONS = PGVECTOR_VECTOR_HNSW_MAX_DIMENSIONS
 DEFAULT_EMBED_BATCH_SIZE = 32
 VECTOR_SYNC_ADVISORY_LOCK_KEY = 0x4B4F4D4152495653
 PROBE_INPUT_TEXT = "komari_vector_sync_probe"
@@ -164,10 +168,11 @@ def build_vector_index_statements(
     match index_kind:
         case "hnsw":
             return (
-                f"CREATE INDEX {spec.index_name} "
-                f"ON {spec.table_name} "
-                "USING hnsw (embedding vector_cosine_ops) "
-                "WITH (m = 16, ef_construction = 64)",
+                build_hnsw_index_statement(
+                    table_name=spec.table_name,
+                    index_name=spec.index_name,
+                    if_not_exists=False,
+                ).strip(),
             )
         case "diskann":
             return (
@@ -569,34 +574,6 @@ async def sync_managed_vector_tables(
                 )
 
 
-async def _load_tuning_config_from_connection(conn: Any) -> DynamicConfigSchema:
-    from komari_bot.plugins.embedding_provider.config_schema import DynamicConfigSchema
-
-    table_exists = bool(
-        await conn.fetchval(
-            "SELECT to_regclass('komari_embedding_provider_config') IS NOT NULL"
-        )
-    )
-    if not table_exists:
-        return DynamicConfigSchema()
-    row = await conn.fetchrow(
-        """
-        SELECT
-            request_connect_timeout_seconds,
-            request_read_timeout_seconds,
-            request_total_timeout_seconds,
-            request_retry_attempts,
-            request_retry_backoff_seconds,
-            response_max_bytes
-        FROM komari_embedding_provider_config
-        WHERE id = 1
-        """
-    )
-    if row is None:
-        return DynamicConfigSchema()
-    return DynamicConfigSchema.model_validate(dict(row))
-
-
 async def _dispose_shared_orm_engine_if_created() -> None:
     try:
         from nonebot_plugin_orm import get_session
@@ -616,12 +593,11 @@ async def _dispose_shared_orm_engine_if_created() -> None:
 
 async def _run_cli_sync(*, dry_run: bool) -> list[VectorSyncTableResult]:
     from komari_bot.db.orm_connection import get_shared_orm_connection_pool
-    from komari_bot.plugins.embedding_provider.embedding_service import EmbeddingService
 
     startup_config = load_embedding_startup_config()
     pool = get_shared_orm_connection_pool()
     async with pool.acquire() as conn:
-        tuning_config = await _load_tuning_config_from_connection(conn)
+        tuning_config = await load_embedding_tuning_from_connection(conn)
 
     resolved_config = merge_embedding_config(startup_config, tuning_config)
     service = EmbeddingService(resolved_config)
@@ -654,9 +630,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     """CLI 入口：初始化 ORM 与配置后执行托管向量同步。"""
     args = _parse_args(argv)
 
-    from komari_bot.db.orm_bootstrap import _bootstrap_nonebot
+    from komari_bot.db.orm_bootstrap import bootstrap_nonebot
 
-    _bootstrap_nonebot()
+    bootstrap_nonebot()
     results = asyncio.run(_run_cli_sync(dry_run=bool(args.dry_run)))
     for result in results:
         print(  # noqa: T201
