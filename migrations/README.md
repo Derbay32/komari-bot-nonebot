@@ -4,13 +4,14 @@
 
 ## 全新数据库
 
-配置 `SQLALCHEMY_DATABASE_URL` 与实际使用的 `EMBEDDING_DIMENSION` 后执行：
+配置 `SQLALCHEMY_DATABASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_API_URL`、`EMBEDDING_DIMENSION`（以及按需配置 `EMBEDDING_API_KEY`）后执行：
 
 ```bash
 poetry run python -m komari_bot.db.orm_bootstrap upgrade head
+poetry run python -m komari_bot.db.vector_sync
 ```
 
-容器会在 Gunicorn 启动前自动执行同一命令；迁移失败时容器拒绝启动。
+容器会在 Gunicorn 启动前按 `upgrade head` → `seed_bootstrap` → `vector_sync` 顺序自动执行；迁移或向量同步失败时容器拒绝启动。
 
 ## 已有数据库升级到基线
 
@@ -137,6 +138,7 @@ Schema、管理 API 与数据库中一并消失。
 - **0029** 回复履约送达记忆承诺与旧输出协议退役（不可逆）。
 - **0030** 旧记忆运行面、专用配置列与记忆总结 Prompt 退役（不可逆）。
 - **0031** 删除无调用方的 `komari_chat_config.memory_search_limit`（不可逆）。
+- **0036** 创建向量同步状态表 `komari_vector_index_state`，按实际列维度与旧配置一致情况回填状态表，从 `komari_embedding_provider_config` 删除已迁入 dotenv 的 4 个嵌入连接列及已退役的 5 个 Rerank 列（不可逆；升级前需在 dotenv 配齐 `EMBEDDING_*`）。
 
 0012–0015 只做结构迁移，不写入 Prompt 或场景正文：新增/删除列并搬运旧配置值
 （0012 删除旧输出协议列，0015 把旧图片配置值迁入 chat 并删除 memory 旧列）。

@@ -10,7 +10,7 @@
 - 一个支持 OneBot V11 协议的 QQ 机器人
 - 一个支持 OpenAI Chat Completions / Responses 协议的 API 端点及 key
 - 一个支持 TypeSafe System One 协议的决策模型 API 端点及 key
-- 一个支持 Embedding / Jira-Reranker 协议的向量重排模型 API 端点及 key
+- 一个支持 OpenAI 兼容 Embeddings 协议的嵌入模型 API 端点（通过 dotenv 配置；本地无鉴权服务可不填 key）
 - 使用群绑定与轮盘时，另需 QQ 官方机器人账号及对应的可信数字 QQ 号
 
 ## 部署方式

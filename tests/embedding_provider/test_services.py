@@ -307,6 +307,7 @@ async def test_plugin_startup_uses_dotenv_and_pg_tuning_initialization(
     manager = _Manager()
     monkeypatch.setattr(plugin_module, "config_manager", manager)
     monkeypatch.setattr(plugin_module, "EmbeddingService", _Service)
+    monkeypatch.setattr(plugin_module, "is_orm_database_url_configured", lambda: False)
     monkeypatch.setattr(
         plugin_module,
         "load_embedding_startup_config",
