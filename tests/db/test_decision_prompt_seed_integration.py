@@ -197,8 +197,11 @@ def _run_seed_cli(
     env = os.environ.copy()
     env["SQLALCHEMY_DATABASE_URL"] = url
     env["PYTHONPATH"] = str(PROJECT_ROOT)
+    cli_args = list(args)
+    if "--agent-seed-file" not in cli_args:
+        cli_args.extend(["--agent-seed-file", str(PROJECT_ROOT / ".nonexistent-agent-seed.yaml")])
     return subprocess.run(
-        [sys.executable, "-m", CLI_MODULE, *args],
+        [sys.executable, "-m", CLI_MODULE, *cli_args],
         cwd=PROJECT_ROOT,
         env=env,
         capture_output=True,
@@ -218,8 +221,11 @@ def _run_release_probe_cli(
     env["SQLALCHEMY_DATABASE_URL"] = url
     env["PYTHONPATH"] = str(PROJECT_ROOT)
     env["TSK182_RELEASE_SENTINEL"] = RELEASE_SENTINEL
+    cli_args = list(args)
+    if "--agent-seed-file" not in cli_args:
+        cli_args.extend(["--agent-seed-file", str(PROJECT_ROOT / ".nonexistent-agent-seed.yaml")])
     return subprocess.run(
-        [sys.executable, str(driver), *args],
+        [sys.executable, str(driver), *cli_args],
         cwd=PROJECT_ROOT,
         env=env,
         capture_output=True,
