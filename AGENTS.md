@@ -225,7 +225,7 @@ SUPERUSER 消息 → komari_debug（命令处理器）
 
 ### 1.1 提示词所有权与初始化
 
-修改提示词所有权或切换流程前，读取 ADR-0016。
+修改提示词所有权或切换流程前，读取 ADR-0016 与 ADR-0023。
 修改 Jev 初始化前，同时读取 ADR-0011 的保留范围。
 
 DSH 是聊天与群总结系统提示词的唯一生效来源。
@@ -235,11 +235,10 @@ Python 不拼接系统提示词，也不保存回退文案。
 
 Jev 提示词仍使用 PostgreSQL 资源 `komari_decision`。
 通用 `PromptStorage` 保留修订校验与缓存失效语义。
-`seed_bootstrap` 只初始化可选的 Jev 资源。
-默认资产是 `initial_data/decision_prompt.yaml`。
-初始化只插入缺失行或补齐空字段。
+`seed_bootstrap` 各自独立初始化可选的 Jev 判定资产与 DSH 预设资产（`initial_data/decision_prompt.yaml` 与 `initial_data/agent_prompts.yaml`）。
+DSH 预设初始化通过短生命周期 `AgentHost` 经官方控制面只补缺、不覆盖非空管理员文案，Jev 初始化只插入缺失行或补齐空字段。
 
-缺失、畸形或数据库失败只输出固定安全诊断。
+两路初始化互不连坐：缺失、畸形或存储失败只输出对应固定安全诊断。
 初始化未确认时不能报告成功。
 取消继续传播，Alembic 失败仍中止 prestart。
 运行时不读取初始资产作为提示词回退。
