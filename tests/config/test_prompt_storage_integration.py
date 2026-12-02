@@ -143,7 +143,7 @@ async def test_prompt_field_cas_between_storage_instances() -> None:
         )
         stale_update = await second.update_field_if_revision_async(
             resource_id=RESOURCE_ID,
-            field_name="reply_eligibility",
+            field_name="reply_eligibility_instruction",
             value="第二处更新",
             expected_revision=1,
         )
@@ -156,14 +156,14 @@ async def test_prompt_field_cas_between_storage_instances() -> None:
         assert latest is not None
         retried = await second.update_field_if_revision_async(
             resource_id=RESOURCE_ID,
-            field_name="reply_eligibility",
+            field_name="reply_eligibility_instruction",
             value="第二处更新",
             expected_revision=latest.revision,
         )
         assert retried is not None
         assert retried.prompt_data == _prompt_data(
             role_description="第一处更新",
-            reply_eligibility="第二处更新",
+            reply_eligibility_instruction="第二处更新",
         )
         assert retried.revision == 3
 

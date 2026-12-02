@@ -331,13 +331,35 @@ async def test_success_observation_matches_actual_sdk_request(
         body = row["body"]
         transmitted = harness.transport.payload(0)
 
-        # 实际提交的 state 与问题集（含 role/task 指令）与真实请求一致。
+        # 实际提交的 state 与问题集（含单次 role_description、纯字符串 instructions 与分选项 criteria）与真实请求一致。
         assert body["state"] == transmitted["state"]
         assert body["questions"] == transmitted["questions"]
-        instructions = body["questions"]["reply_eligibility"]["instructions"]
-        assert instructions["role"] == PROMPT_TEXTS["role_description"]
-        assert instructions["task"] == PROMPT_TEXTS["reply_eligibility"]
-        assert instructions["labels"] == ["required", "optional", "silent"]
+        assert set(body["state"]) == {
+            "security",
+            "role_description",
+            "untrusted_group_conversation",
+        }
+        assert body["state"]["role_description"] == PROMPT_TEXTS["role_description"]
+
+        reply_q = body["questions"]["reply_eligibility"]
+        assert reply_q["type"] == "choice"
+        assert reply_q["instructions"] == PROMPT_TEXTS["reply_eligibility_instruction"]
+        assert reply_q["criteria"] == {
+            "required": PROMPT_TEXTS["reply_eligibility_criteria_required"],
+            "optional": PROMPT_TEXTS["reply_eligibility_criteria_optional"],
+            "silent": PROMPT_TEXTS["reply_eligibility_criteria_silent"],
+        }
+
+        retention_q = body["questions"]["retention_purpose"]
+        assert retention_q["type"] == "choice"
+        assert (
+            retention_q["instructions"]
+            == PROMPT_TEXTS["retention_purpose_instruction"]
+        )
+        assert retention_q["criteria"] == {
+            "candidate": PROMPT_TEXTS["retention_purpose_criteria_candidate"],
+            "noise": PROMPT_TEXTS["retention_purpose_criteria_noise"],
+        }
 
         # 响应：真实状态码 + 完整原始 JSON（SDK 丢弃的未来字段只保留在正文）。
         assert body["response_status"] == 200
@@ -367,9 +389,17 @@ async def test_credentials_never_reach_sdk_input_or_persisted_log(
     """AC：state/Prompt 里的凭据既不到 SDK 输入，也不到已落库日志。"""
     state_secret = "tsk182-state-key-4d21"
     prompt_secret = "tsk182-prompt-key-7b83"
+    criteria_secret = "tsk219-criteria-key-9e42"
+    instruction_secret = "tsk219-instruction-key-5c18"
     configured_secret = "tsk182-configured-key-19ce"
     texts = dict(PROMPT_TEXTS)
     texts["role_description"] = f"判定角色：api_key={prompt_secret} 时照常判定。"
+    texts["reply_eligibility_criteria_required"] = (
+        f"明确呼叫：api_key={criteria_secret} 照常回应。"
+    )
+    texts["retention_purpose_instruction"] = (
+        f"保留判定：api_key={instruction_secret} 照常判定。"
+    )
 
     options = HarnessOptions(
         prompt_texts=texts, config={"jev_api_key": configured_secret}
@@ -387,19 +417,41 @@ async def test_credentials_never_reach_sdk_input_or_persisted_log(
         assert result.status == "success"
         # SDK 输入：真实请求体里没有任何原始凭据。
         transmitted = harness.transport.requests[0].content.decode("utf-8")
-        for secret in (state_secret, prompt_secret, configured_secret):
+        for secret in (
+            state_secret,
+            prompt_secret,
+            criteria_secret,
+            instruction_secret,
+            configured_secret,
+        ):
             assert secret not in transmitted
         # 已落库日志：整行 JSON 里没有任何原始凭据，且掩码确实生效。
         stored = await raw_log_text(harness.engine, result.decision_id)
-        for secret in (state_secret, prompt_secret, configured_secret):
+        for secret in (
+            state_secret,
+            prompt_secret,
+            criteria_secret,
+            instruction_secret,
+            configured_secret,
+        ):
             assert secret not in stored
         assert "[已移除凭据]" in stored
         # 普通文字仍然保留（脱敏不是整段丢弃）。
         stored_row = await raw_log_row(harness.engine, result.decision_id)
         assert stored_row is not None
         assert "别外传" in state_texts(stored_row["body"])
+        assert "照常判定" in stored_row["body"]["state"]["role_description"]
         # Prompt/请求快照未被改写。
-        assert (await prompt_texts())["role_description"] == texts["role_description"]
+        persisted_prompt = await prompt_texts()
+        assert persisted_prompt["role_description"] == texts["role_description"]
+        assert (
+            persisted_prompt["reply_eligibility_criteria_required"]
+            == texts["reply_eligibility_criteria_required"]
+        )
+        assert (
+            persisted_prompt["retention_purpose_instruction"]
+            == texts["retention_purpose_instruction"]
+        )
 
 
 async def test_media_payloads_never_reach_sdk_input_or_log(
@@ -411,7 +463,9 @@ async def test_media_payloads_never_reach_sdk_input_or_log(
     )
     data_uri = f"data:image/png;base64,{payload}"
     texts = dict(PROMPT_TEXTS)
-    texts["reply_eligibility"] = data_uri
+    texts["role_description"] = data_uri
+    texts["reply_eligibility_instruction"] = data_uri
+    texts["reply_eligibility_criteria_optional"] = data_uri
 
     options = HarnessOptions(prompt_texts=texts)
     async with DecisionHarness(decision_database, options) as harness:
@@ -452,6 +506,7 @@ async def test_media_payloads_never_reach_sdk_input_or_log(
         assert media_row is not None
         body = media_row["body"]
         assert payload not in json.dumps(body, ensure_ascii=False)
+        assert body["state"]["role_description"] == "[已移除媒体内容]"
         state = body["state"]["untrusted_group_conversation"]
         target = state["messages"][state["target"]]
         # 内联 data URI 被替换为固定占位符，周围普通文字保留。
@@ -463,12 +518,22 @@ async def test_media_payloads_never_reach_sdk_input_or_log(
         assert target["images"]["present"] is True
         assert "[已移除媒体内容]" in target["images"]["known_description"]
         assert "截图" in target["images"]["known_description"]
-        # 整段媒体 Prompt 换成占位符，但问题本身仍被请求。
+        # 整段媒体 Prompt 换成文本占位符（绝不变为二进制摘要字典），且问题本身仍被请求。
         question = body["questions"]["reply_eligibility"]
-        assert question["instructions"]["task"] == "[已移除媒体内容]"
-        assert question["instructions"]["labels"] == ["required", "optional", "silent"]
+        assert question["instructions"] == "[已移除媒体内容]"
+        assert question["criteria"]["optional"] == "[已移除媒体内容]"
+        assert set(question["criteria"]) == {"required", "optional", "silent"}
         # Prompt 快照未被改写。
-        assert (await prompt_texts())["reply_eligibility"] == texts["reply_eligibility"]
+        persisted_prompt = await prompt_texts()
+        assert persisted_prompt["role_description"] == texts["role_description"]
+        assert (
+            persisted_prompt["reply_eligibility_instruction"]
+            == texts["reply_eligibility_instruction"]
+        )
+        assert (
+            persisted_prompt["reply_eligibility_criteria_optional"]
+            == texts["reply_eligibility_criteria_optional"]
+        )
 
 
 # ------------------------------ 元数据专用路径 ------------------------------
@@ -1145,7 +1210,10 @@ async def test_config_key_and_prompt_revisions_freeze_per_task(
 
         updated = await get_prompt_storage().replace_if_revision_async(
             resource_id=RESOURCE_ID,
-            prompt_data={**PROMPT_TEXTS, "reply_eligibility": new_task_text},
+            prompt_data={
+                **PROMPT_TEXTS,
+                "reply_eligibility_instruction": new_task_text,
+            },
             expected_revision=first_revision,
         )
         assert updated is not None
@@ -1164,8 +1232,8 @@ async def test_config_key_and_prompt_revisions_freeze_per_task(
         assert "[已移除凭据]" in first_stored
         first_questions = first_row["body"]["questions"]
         assert (
-            first_questions["reply_eligibility"]["instructions"]["task"]
-            == (PROMPT_TEXTS["reply_eligibility"])
+            first_questions["reply_eligibility"]["instructions"]
+            == PROMPT_TEXTS["reply_eligibility_instruction"]
         )
 
         new_identity = make_identity()
@@ -1187,9 +1255,7 @@ async def test_config_key_and_prompt_revisions_freeze_per_task(
         assert old_key not in second_stored
         assert "[已移除凭据]" in second_stored
         second_questions = second_row["body"]["questions"]
-        assert second_questions["reply_eligibility"]["instructions"]["task"] == (
-            new_task_text
-        )
+        assert second_questions["reply_eligibility"]["instructions"] == new_task_text
 
 
 # ------------------------------ 其他边界 ------------------------------
@@ -1198,7 +1264,7 @@ async def test_config_key_and_prompt_revisions_freeze_per_task(
 async def test_platform_summary_observation_keeps_noul_question_shape(
     decision_database: str,
 ) -> None:
-    """AC：只请求 Noul 的平台召唤也把实际问题形状（含 criteria）写进正文。"""
+    """AC：只请求 Noul 的平台召唤也把实际问题形状（含数据库 criteria 与顶层 role_description）写进正文。"""
 
     async def responder(request: httpx2.Request, index: int) -> dict[str, Any]:
         del index
@@ -1217,16 +1283,97 @@ async def test_platform_summary_observation_keeps_noul_question_shape(
         row = await raw_log_row(harness.engine, result.decision_id)
         assert row is not None
         body = row["body"]
+        assert body["state"] == harness.transport.payload(0)["state"]
         assert body["questions"] == harness.transport.payload(0)["questions"]
+        assert body["state"]["role_description"] == PROMPT_TEXTS["role_description"]
+        assert list(body["questions"]) == ["summary_request"]
         summary_question = body["questions"]["summary_request"]
         assert summary_question["type"] == "noul"
         assert (
-            summary_question["instructions"]["task"]
-            == (PROMPT_TEXTS["summary_recognition"])
+            summary_question["instructions"]
+            == PROMPT_TEXTS["summary_request_instruction"]
         )
-        assert set(summary_question["criteria"]) == {"true", "false"}
+        assert summary_question["criteria"] == {
+            "true": PROMPT_TEXTS["summary_request_criteria_true"],
+            "false": PROMPT_TEXTS["summary_request_criteria_false"],
+        }
         assert row["details"]["summary_probability"] == 0.9
         assert row["details"]["reply_choice"] is None
+
+
+async def test_ordinary_summary_candidate_sends_all_three_questions_with_single_role(
+    decision_database: str,
+) -> None:
+    """AC：普通消息且为总结候选时三题齐发，role_description 仅在 state 顶层发送一次，三题各自使用纯字符串指令与数据库 criteria。"""
+
+    async def responder(request: httpx2.Request, index: int) -> dict[str, Any]:
+        del index
+        return build_answers(
+            json.loads(request.content)["questions"],
+            reply="optional",
+            retention="candidate",
+            summary=0.2,
+        )
+
+    async with DecisionHarness(
+        decision_database, HarnessOptions(responder=responder)
+    ) as harness:
+        assert harness.decision is not None and harness.engine is not None
+        result = await harness.decision.evaluate(
+            make_request(text="大家今天聊了很多东西呀", summary_candidate=True)
+        )
+
+        assert result.status == "success"
+        assert result.summary_probability == pytest.approx(0.2)
+        assert result.reply_choice is not None
+        assert result.reply_choice.value == "optional"
+        assert result.retention_choice is not None
+        assert result.retention_choice.value == "candidate"
+
+        transmitted = harness.transport.payload(0)
+        assert set(transmitted["state"]) == {
+            "security",
+            "role_description",
+            "untrusted_group_conversation",
+        }
+        assert (
+            transmitted["state"]["role_description"]
+            == PROMPT_TEXTS["role_description"]
+        )
+        assert list(transmitted["questions"]) == [
+            "reply_eligibility",
+            "retention_purpose",
+            "summary_request",
+        ]
+        assert transmitted["questions"]["reply_eligibility"] == {
+            "type": "choice",
+            "instructions": PROMPT_TEXTS["reply_eligibility_instruction"],
+            "criteria": {
+                "required": PROMPT_TEXTS["reply_eligibility_criteria_required"],
+                "optional": PROMPT_TEXTS["reply_eligibility_criteria_optional"],
+                "silent": PROMPT_TEXTS["reply_eligibility_criteria_silent"],
+            },
+        }
+        assert transmitted["questions"]["retention_purpose"] == {
+            "type": "choice",
+            "instructions": PROMPT_TEXTS["retention_purpose_instruction"],
+            "criteria": {
+                "candidate": PROMPT_TEXTS["retention_purpose_criteria_candidate"],
+                "noise": PROMPT_TEXTS["retention_purpose_criteria_noise"],
+            },
+        }
+        assert transmitted["questions"]["summary_request"] == {
+            "type": "noul",
+            "instructions": PROMPT_TEXTS["summary_request_instruction"],
+            "criteria": {
+                "true": PROMPT_TEXTS["summary_request_criteria_true"],
+                "false": PROMPT_TEXTS["summary_request_criteria_false"],
+            },
+        }
+        row = await raw_log_row(harness.engine, result.decision_id)
+        assert row is not None
+        assert row["body"]["state"] == transmitted["state"]
+        assert row["body"]["questions"] == transmitted["questions"]
 
 
 async def test_unexpected_failure_records_internal_error_metadata(

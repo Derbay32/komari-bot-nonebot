@@ -195,7 +195,7 @@ def _build_app(
 def _decision_store() -> _PromptStore:
     values = prompt_marker_values("komari_decision")
     values["role_description"] = "你好"
-    values["reply_eligibility"] = "收到"
+    values["reply_eligibility_instruction"] = "收到"
     return _PromptStore(values=values)
 
 
@@ -246,11 +246,11 @@ async def test_prompt_routes_support_detail_replace_and_field_update(
             f"{API_PREFIX}/resources/komari_decision",
             json={
                 "role_description": "完整替换",
-                "reply_eligibility": "也替换",
+                "reply_eligibility_instruction": "也替换",
                 **{
                     field: f"填充-{field}"
                     for field in sorted(prompt_resource_field_names("komari_decision"))
-                    if field not in {"role_description", "reply_eligibility"}
+                    if field not in {"role_description", "reply_eligibility_instruction"}
                 },
             },
             headers=_write_headers("prompt-replace", 2),
@@ -266,7 +266,7 @@ async def test_prompt_routes_support_detail_replace_and_field_update(
     assert updated.status_code == 200
     assert updated.json()["values"]["role_description"] == "新的系统提示词"
     assert replaced.status_code == 200
-    assert replaced.json()["values"]["reply_eligibility"] == "也替换"
+    assert replaced.json()["values"]["reply_eligibility_instruction"] == "也替换"
 
 
 @pytest.mark.asyncio
@@ -334,7 +334,7 @@ async def test_prompt_routes_expose_chat_behavior_fields_and_hide_removed_field(
 ) -> None:
     """AC8：管理 API 暴露新增行为字段，不再暴露已删除的 output_instruction。"""
     removed_field = "system_prompt"
-    required_exact_fields = ("role_description", "retention_purpose")
+    required_exact_fields = ("role_description", "retention_purpose_instruction")
 
     store = _decision_store()
 
@@ -354,7 +354,7 @@ async def test_prompt_routes_expose_chat_behavior_fields_and_hide_removed_field(
         assert field in fields, f"管理 API 必须暴露新字段 {field}"
     assert detail.status_code == 200
     assert removed_field not in detail.json()["values"]
-    assert "retention_purpose" in detail.json()["values"]
+    assert "retention_purpose_instruction" in detail.json()["values"]
 
 
 @pytest.mark.asyncio
@@ -372,7 +372,7 @@ async def test_prompt_routes_update_new_field_and_reject_removed_field(
     ) as ctx:
         client = ctx.get_client()
         updated = await client.patch(
-            f"{API_PREFIX}/resources/komari_decision/fields/retention_purpose",
+            f"{API_PREFIX}/resources/komari_decision/fields/retention_purpose_instruction",
             json={"value": "新的工具调用行为指引"},
             headers=_write_headers("prompt-tool-call-update", store.revision),
         )
@@ -383,9 +383,12 @@ async def test_prompt_routes_update_new_field_and_reject_removed_field(
         )
 
     assert updated.status_code == 200
-    assert updated.json()["values"]["retention_purpose"] == "新的工具调用行为指引"
+    assert (
+        updated.json()["values"]["retention_purpose_instruction"]
+        == "新的工具调用行为指引"
+    )
     assert removed.status_code == 404
-    assert store.values["retention_purpose"] == "新的工具调用行为指引"
+    assert store.values["retention_purpose_instruction"] == "新的工具调用行为指引"
 
 
 def _all_resource_stores() -> dict[str, _PromptStore]:

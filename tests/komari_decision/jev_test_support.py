@@ -62,10 +62,17 @@ CONFIGURED_API_KEY = "tsk-182-dummy-api-key"
 CONFIGURED_MODEL = "jev-1.14.0"
 
 PROMPT_TEXTS = {
-    "role_description": "判定角色：你是群里的角色，需要判断是否参与对话。",
-    "reply_eligibility": "回应资格：明确呼叫必须回应，随意参与可选，其他情况沉默。",
-    "retention_purpose": "保留用途：有交流作用的闲聊可以成为记忆候选。",
-    "summary_recognition": "总结识别：只有当消息要求总结本群聊天时才算总结请求。",
+    "role_description": "判定角色：你是群里的角色，需要基于当前目标做独立判定。",
+    "reply_eligibility_instruction": "回应资格：判断当前目标是否需要回应。",
+    "reply_eligibility_criteria_required": "回应 required：明确呼叫或追问必须回应。",
+    "reply_eligibility_criteria_optional": "回应 optional：自然相关且不打断时可选参与。",
+    "reply_eligibility_criteria_silent": "回应 silent：非对己说话或缺少依据时保持沉默。",
+    "retention_purpose_instruction": "保留用途：判断当前目标是否具备记忆整理候选价值。",
+    "retention_purpose_criteria_candidate": "保留 candidate：有交流作用的事实或闲聊可作候选。",
+    "retention_purpose_criteria_noise": "保留 noise：无有效交流内容或证据不足时归为噪声。",
+    "summary_request_instruction": "总结请求：判断当前目标是否要求总结本群聊天。",
+    "summary_request_criteria_true": "总结 true：明确要求回顾或概括本群聊天。",
+    "summary_request_criteria_false": "总结 false：仅谈论总结或要求总结外部材料。",
 }
 
 

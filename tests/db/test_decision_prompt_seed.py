@@ -4,7 +4,7 @@
 
 - 打包资产 ``komari_bot/db/initial_data/decision_prompt.yaml``
   （``seed_bootstrap.DEFAULT_DECISION_SEED_FILE``）固定形状为
-  ``{version: 非空字符串, decision_prompt: {四个正文字段}}``，四个字段
+  ``{version: 非空字符串, decision_prompt: {十一个正文字段}}``，十一个字段
   一一对应 ``komari_decision`` 强类型 Schema 的正文列、全部非空并通过
   共享内容预算（用真实 Schema 与真实预算校验，不复制字段名或正文）；
 - 该固定形状是**严格**的：``version`` 必须是非空字符串（整数、布尔、
@@ -59,6 +59,28 @@ OPTIONAL_UNAVAILABLE_MESSAGE = "判定 Prompt 初始化未能确认完成。"
 
 #: Prompt 强类型表继承自 ``TypedPromptModel`` 的存储专用字段（非正文）。
 PROMPT_STORAGE_FIELDS = frozenset({"id", "revision", "updated_at"})
+
+#: ADR-0022 / TSK-219 契约规定的十一个正文字段（测试自有字面量，避免同义反复）。
+CONTRACT_FIELDS = (
+    "role_description",
+    "reply_eligibility_instruction",
+    "reply_eligibility_criteria_required",
+    "reply_eligibility_criteria_optional",
+    "reply_eligibility_criteria_silent",
+    "retention_purpose_instruction",
+    "retention_purpose_criteria_candidate",
+    "retention_purpose_criteria_noise",
+    "summary_request_instruction",
+    "summary_request_criteria_true",
+    "summary_request_criteria_false",
+)
+
+#: TSK-219 已退役的旧列名，种子校验必须拒绝。
+RETIRED_FIELDS = (
+    "reply_eligibility",
+    "retention_purpose",
+    "summary_recognition",
+)
 
 #: 放进可选资产内容里的哨兵：新诊断与回溯绝不能回显它。
 SENTINEL = "TSK182-OPTIONAL-SENTINEL-7f3c"
@@ -157,7 +179,7 @@ def _sentinel_values() -> dict[str, str]:
     """测试自有的完整正文 marker（含哨兵，不复制生产正文）。"""
     return {
         field: f"marker-{field}-{SENTINEL}"
-        for field in sorted(_decision_schema_fields())
+        for field in CONTRACT_FIELDS
     }
 
 
@@ -199,6 +221,13 @@ def _invalid_asset_bodies(values: dict[str, str]) -> dict[str, str]:
             values,
             raw_overrides={f"unexpected_{SENTINEL}": '"x"'},
         ),
+        **{
+            f"retired-{field.replace('_', '-')}": _decision_text(
+                values,
+                raw_overrides={field: f'"legacy-{SENTINEL}"'},
+            )
+            for field in RETIRED_FIELDS
+        },
         "overbudget-field": _decision_text(
             values,
             raw_overrides={fields[0]: json.dumps("x" * (12_000 + 1))},
@@ -224,18 +253,22 @@ INVALID_ASSET_CASES = (
     "blank-field",
     "non-string-field",
     "extra-field",
+    *(f"retired-{field.replace('_', '-')}" for field in RETIRED_FIELDS),
     "overbudget-field",
 )
 
 
 def test_bundled_decision_asset_is_complete_and_budget_valid() -> None:
-    """资产契约：非空 version + 与 Schema 一一对应的四个非空预算内正文。"""
+    """资产契约：非空 version + 与 Schema 一一对应的十一个非空预算内正文。"""
     raw = _load_asset_document()
     assert str(raw.get("version") or "").strip(), (
         "判定初始数据必须携带非空 version 标记"
     )
 
     values = _asset_values()
+    assert set(values) == set(CONTRACT_FIELDS), (
+        "decision_prompt 字段集必须符合十一个契约列"
+    )
     assert set(values) == _decision_schema_fields(), (
         "decision_prompt 字段集必须与 komari_decision 强类型 Schema 一一对应"
     )
@@ -251,8 +284,9 @@ def test_bundled_decision_asset_is_complete_and_budget_valid() -> None:
 
 
 def test_load_decision_prompt_seed_accepts_valid_asset() -> None:
-    """公开辅助：打包资产校验通过并返回四个正文字段。"""
+    """公开辅助：打包资产校验通过并返回十一个正文字段。"""
     values = load_decision_prompt_seed(DEFAULT_DECISION_SEED_FILE)
+    assert set(values) == set(CONTRACT_FIELDS)
     assert set(values) == _decision_schema_fields()
     assert values == _asset_values()
 

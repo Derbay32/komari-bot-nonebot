@@ -115,6 +115,25 @@ EXPECTED_EMBEDDING_CONFIG_COLUMNS = frozenset(
     }
 )
 
+EXPECTED_DECISION_PROMPT_COLUMNS = frozenset(
+    {
+        "id",
+        "revision",
+        "updated_at",
+        "role_description",
+        "reply_eligibility_instruction",
+        "reply_eligibility_criteria_required",
+        "reply_eligibility_criteria_optional",
+        "reply_eligibility_criteria_silent",
+        "retention_purpose_instruction",
+        "retention_purpose_criteria_candidate",
+        "retention_purpose_criteria_noise",
+        "summary_request_instruction",
+        "summary_request_criteria_true",
+        "summary_request_criteria_false",
+    }
+)
+
 
 def test_only_single_baseline_migration_exists_and_is_self_contained() -> None:
     migration_files = sorted(
@@ -192,6 +211,16 @@ async def test_single_baseline_upgrade_check_downgrade_and_rebuild() -> None:
                 )
             }
             assert embedding_cols == EXPECTED_EMBEDDING_CONFIG_COLUMNS
+
+            decision_prompt_cols = {
+                str(row["column_name"])
+                for row in await conn.fetch(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' "
+                    "  AND table_name = 'komari_prompt_komari_decision'"
+                )
+            }
+            assert decision_prompt_cols == EXPECTED_DECISION_PROMPT_COLUMNS
 
             indexes = {
                 str(row["indexname"])

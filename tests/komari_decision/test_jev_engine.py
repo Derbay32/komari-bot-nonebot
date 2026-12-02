@@ -792,19 +792,30 @@ async def test_prompt_revision_is_frozen_for_in_flight_task(
         await write_prompt(
             {
                 "role_description": "新的角色描述",
-                "reply_eligibility": "新的回应资格",
-                "retention_purpose": "新的保留用途",
-                "summary_recognition": "新的总结识别",
+                "reply_eligibility_instruction": "新的回应资格指令",
+                "reply_eligibility_criteria_required": "新的回应 required",
+                "reply_eligibility_criteria_optional": "新的回应 optional",
+                "reply_eligibility_criteria_silent": "新的回应 silent",
+                "retention_purpose_instruction": "新的保留用途指令",
+                "retention_purpose_criteria_candidate": "新的保留 candidate",
+                "retention_purpose_criteria_noise": "新的保留 noise",
+                "summary_request_instruction": "新的总结请求指令",
+                "summary_request_criteria_true": "新的总结 true",
+                "summary_request_criteria_false": "新的总结 false",
             }
         )
         release.set()
         result = await pending
         assert result.status == "success"
 
-        questions = harness.transport.payload(0)["questions"]
-        encoded = json.dumps(questions, ensure_ascii=False)
+        payload = harness.transport.payload(0)
+        encoded = json.dumps(
+            {"state": payload["state"], "questions": payload["questions"]},
+            ensure_ascii=False,
+        )
         assert "判定角色" in encoded
         assert "新的角色描述" not in encoded
+        assert "新的回应资格指令" not in encoded
         assert result.prompt_revision == 1
 
 

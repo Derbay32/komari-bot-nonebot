@@ -34,10 +34,17 @@ POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
 
 #: 与 Schema 字段集一致的手写字面量顺序（不读取生产默认值当期望答案）。
 DECISION_FIELDS = (
-    "retention_purpose",
-    "reply_eligibility",
     "role_description",
-    "summary_recognition",
+    "reply_eligibility_instruction",
+    "reply_eligibility_criteria_required",
+    "reply_eligibility_criteria_optional",
+    "reply_eligibility_criteria_silent",
+    "retention_purpose_instruction",
+    "retention_purpose_criteria_candidate",
+    "retention_purpose_criteria_noise",
+    "summary_request_instruction",
+    "summary_request_criteria_true",
+    "summary_request_criteria_false",
 )
 
 
@@ -81,12 +88,19 @@ async def _reset_shared_orm_engine() -> None:
 
 
 def _prompt_data(revision_marker: str) -> dict[str, str]:
-    """手写四字段正文：每段都携带同一个修订标记，便于检测正文/修订错配。"""
+    """手写十一字段正文：每段都携带同一个修订标记，便于检测正文/修订错配。"""
     return {
-        "role_description": f"{revision_marker} 角色描述",
-        "reply_eligibility": f"{revision_marker} 回应资格",
-        "retention_purpose": f"{revision_marker} 保留用途",
-        "summary_recognition": f"{revision_marker} 总结识别",
+        "role_description": f"{revision_marker} 共享角色背景",
+        "reply_eligibility_instruction": f"{revision_marker} 回应资格指令",
+        "reply_eligibility_criteria_required": f"{revision_marker} 回应资格 required",
+        "reply_eligibility_criteria_optional": f"{revision_marker} 回应资格 optional",
+        "reply_eligibility_criteria_silent": f"{revision_marker} 回应资格 silent",
+        "retention_purpose_instruction": f"{revision_marker} 保留用途指令",
+        "retention_purpose_criteria_candidate": f"{revision_marker} 保留用途 candidate",
+        "retention_purpose_criteria_noise": f"{revision_marker} 保留用途 noise",
+        "summary_request_instruction": f"{revision_marker} 总结请求指令",
+        "summary_request_criteria_true": f"{revision_marker} 总结请求 true",
+        "summary_request_criteria_false": f"{revision_marker} 总结请求 false",
     }
 
 

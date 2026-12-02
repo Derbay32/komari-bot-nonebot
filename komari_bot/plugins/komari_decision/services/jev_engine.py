@@ -78,6 +78,7 @@ from komari_bot.plugins.komari_decision.services.jev_input import (
     ReferenceResolver,
     TaskRevokedError,
     build_questions,
+    build_state_payload,
     judge_ordinary_message,
     parse_answers,
 )
@@ -1324,18 +1325,19 @@ class JevDecisionEngine:
             references_ms = (monotonic() - reference_started) * 1000.0
             if observation is not None:
                 observation.references = frozen_input.references
-            questions = build_questions(
-                plan,
-                # Prompt 快照不改写：只把实际提交的四个文本段落按文本字段脱敏。
-                prompt_data=_sanitized_prompt_data(
-                    prompt.prompt_data, known_secrets=_observation_secrets()
-                ),
+            # Prompt 快照不改写：只把实际提交的十一个文本段落按文本字段脱敏。
+            sanitized_prompt = _sanitized_prompt_data(
+                prompt.prompt_data, known_secrets=_observation_secrets()
             )
+            state = build_state_payload(
+                frozen_input.state, prompt_data=sanitized_prompt
+            )
+            questions = build_questions(plan, prompt_data=sanitized_prompt)
             await self._require_current(request, decision_id)
             request_started = monotonic()
             response, parsed = await self._call_model(
                 config=frozen.config,
-                state=frozen_input.state,
+                state=state,
                 questions=questions,
                 plan=plan,
             )
@@ -2185,7 +2187,7 @@ def _first_float(preferred: float | None, fallback: float | None) -> float | Non
 def _sanitized_prompt_data(
     prompt_data: Mapping[str, str], *, known_secrets: tuple[str, ...]
 ) -> dict[str, str]:
-    """四个可编辑 Prompt 段落按文本字段脱敏，固定问题定义不经这里。
+    """十一个可编辑 Prompt 段落按文本字段脱敏，固定问题定义不经这里。
 
     Prompt 快照本身（以及其中的正文）不被改写；整段媒体载荷换成固定占位符，
     但仍保留同名问题，不因一段媒体而丢掉整个必需问题。

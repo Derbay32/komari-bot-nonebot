@@ -185,7 +185,9 @@ def test_text_field_replaces_media_value_with_fixed_marker() -> None:
 
 def test_text_field_applies_credential_masking() -> None:
     """凭据字段仍按凭据规则掩码，不因为「保持文本」而原样输出。"""
-    sanitized = sanitize_text_field("api_key=sk-text-33b1", key="reply_eligibility")
+    sanitized = sanitize_text_field(
+        "api_key=sk-text-33b1", key="reply_eligibility_instruction"
+    )
 
     assert "sk-text-33b1" not in sanitized
     assert sanitized == _REDACTED

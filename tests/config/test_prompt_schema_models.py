@@ -39,6 +39,22 @@ PROMPT_SCHEMA_MODULE_NAMES: tuple[str, ...] = (
 
 INTERNAL_STORAGE_FIELDS = {"id", "revision", "updated_at"}
 
+DECISION_PROMPT_CONTRACT_FIELDS = frozenset(
+    {
+        "role_description",
+        "reply_eligibility_instruction",
+        "reply_eligibility_criteria_required",
+        "reply_eligibility_criteria_optional",
+        "reply_eligibility_criteria_silent",
+        "retention_purpose_instruction",
+        "retention_purpose_criteria_candidate",
+        "retention_purpose_criteria_noise",
+        "summary_request_instruction",
+        "summary_request_criteria_true",
+        "summary_request_criteria_false",
+    }
+)
+
 
 def _public_fields(model_cls: type[TypedConfigModel]) -> set[str]:
     """Prompt 表正文字段名（不含存储专用字段）。"""
@@ -141,3 +157,4 @@ def test_each_prompt_resource_schema_defines_distinct_public_fields() -> None:
         _public_fields(model_cls) for _rid, _tbl, model_cls in RESOURCE_MODELS
     ]
     assert len({frozenset(fields) for fields in field_sets}) == len(RESOURCE_MODELS)
+    assert _public_fields(KomariDecisionPromptSchema) == DECISION_PROMPT_CONTRACT_FIELDS

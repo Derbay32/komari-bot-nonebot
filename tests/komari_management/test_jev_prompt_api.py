@@ -1,13 +1,16 @@
-"""TSK-182 验收 —— Jev 判定 Prompt 经既有强类型管理接口读写。
+"""TSK-219 / ADR-0022 验收 —— Jev 判定 Prompt 经既有强类型管理接口读写。
 
 经真实管理 API seam（``register_prompt_api`` + ``ManagedPromptResource`` +
-``prompt_storage`` 校验/合并逻辑）验证新增 ``komari_decision`` Prompt 资源：
+``prompt_storage`` 校验/合并逻辑）验证 ``komari_decision`` Prompt 资源：
 
-- 资源暴露且仅暴露四个正文字段（``role_description`` / ``reply_eligibility`` /
-  ``retention_purpose`` / ``summary_recognition``）；
-- PUT 一次修订覆盖全部四字段，PATCH 只改目标字段并保留其余字段；
+- 资源暴露且仅暴露十一个正文字段（``role_description`` 加上三个问题的
+  ``*_instruction`` 与 ``*_criteria_*``），列表按字母顺序自然分组；
+- PUT 一次修订覆盖全部十一个字段，PATCH 只改目标字段（含指令列与分选项
+  标准列）并保留其余十个字段；
 - 过期/缺失/弱 ``If-Match`` 按既有规则被拒（409/422）且不改写已存储数据；
-- 未知字段、缺失字段与空白正文由既有校验规则拒绝（422）；
+- 退役旧列名（``reply_eligibility`` / ``retention_purpose`` /
+  ``summary_recognition``）、未知字段、缺失字段、空白正文与超预算正文
+  由既有校验规则拒绝（404/422）；
 - 既有的 ``prompt:read`` / ``prompt:write`` 权限分离在真实 HTTP 调用下生效。
 
 测试缝只替换 ``prompt_storage.get_prompt_storage``（持久化外部依赖）：字段
@@ -46,9 +49,22 @@ RESOURCE_ID = "komari_decision"
 DISPLAY_NAME = "Komari Decision Prompt"
 TABLE_NAME = "komari_prompt_komari_decision"
 
-#: 契约规定的四个正文字段（来自 TSK-182 规格，不来自实现）。
+#: 契约规定的十一个正文字段（来自 ADR-0022 / TSK-219 规格，不来自实现）。
 CONTRACT_FIELDS = (
     "role_description",
+    "reply_eligibility_instruction",
+    "reply_eligibility_criteria_required",
+    "reply_eligibility_criteria_optional",
+    "reply_eligibility_criteria_silent",
+    "retention_purpose_instruction",
+    "retention_purpose_criteria_candidate",
+    "retention_purpose_criteria_noise",
+    "summary_request_instruction",
+    "summary_request_criteria_true",
+    "summary_request_criteria_false",
+)
+
+RETIRED_FIELDS = (
     "reply_eligibility",
     "retention_purpose",
     "summary_recognition",
@@ -198,12 +214,12 @@ def store() -> _PromptStore:
 
 
 @pytest.mark.asyncio
-async def test_decision_prompt_exposes_exactly_four_contract_fields(
+async def test_decision_prompt_exposes_exactly_eleven_contract_fields(
     app: App,
     monkeypatch: pytest.MonkeyPatch,
     store: _PromptStore,
 ) -> None:
-    """AC：资源列出且仅列出四个正文字段，详情返回全部正文与 revision。"""
+    """AC：资源列出且仅列出十一个正文字段并按问题前缀自然分组，详情返回全部正文与 revision。"""
     async with app.test_server(asgi=cast("Any", _build_app(monkeypatch, store))) as ctx:
         client = ctx.get_client()
         listed = await client.get(f"{API_PREFIX}/resources", headers=_read_headers())
@@ -217,6 +233,19 @@ async def test_decision_prompt_exposes_exactly_four_contract_fields(
     item = items[0]
     assert item["display_name"] == DISPLAY_NAME
     assert item["fields"] == sorted(CONTRACT_FIELDS)
+    assert item["fields"] == [
+        "reply_eligibility_criteria_optional",
+        "reply_eligibility_criteria_required",
+        "reply_eligibility_criteria_silent",
+        "reply_eligibility_instruction",
+        "retention_purpose_criteria_candidate",
+        "retention_purpose_criteria_noise",
+        "retention_purpose_instruction",
+        "role_description",
+        "summary_request_criteria_false",
+        "summary_request_criteria_true",
+        "summary_request_instruction",
+    ]
     assert item["file_path"] is None
     assert item["config_source"] == f"postgresql:{TABLE_NAME}:{RESOURCE_ID}"
 
@@ -228,12 +257,12 @@ async def test_decision_prompt_exposes_exactly_four_contract_fields(
 
 
 @pytest.mark.asyncio
-async def test_decision_prompt_replace_covers_all_four_fields_in_one_revision(
+async def test_decision_prompt_replace_covers_all_eleven_fields_in_one_revision(
     app: App,
     monkeypatch: pytest.MonkeyPatch,
     store: _PromptStore,
 ) -> None:
-    """AC：PUT 用一次修订写入四个字段，revision 前进一位。"""
+    """AC：PUT 用一次修订写入十一个字段，revision 前进一位。"""
     replacement = {field: f"replaced-{field}" for field in CONTRACT_FIELDS}
 
     async with app.test_server(asgi=cast("Any", _build_app(monkeypatch, store))) as ctx:
@@ -260,24 +289,47 @@ async def test_decision_prompt_partial_patch_retains_untouched_fields(
     monkeypatch: pytest.MonkeyPatch,
     store: _PromptStore,
 ) -> None:
-    """AC：PATCH 单字段只改目标字段，其余三个字段原样保留。"""
+    """AC：PATCH 单字段可独立更新指令列与分选项标准列，其余十个字段原样保留。"""
     async with app.test_server(asgi=cast("Any", _build_app(monkeypatch, store))) as ctx:
         client = ctx.get_client()
-        patched = await client.patch(
-            f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/retention_purpose",
+        patched_instruction = await client.patch(
+            f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/retention_purpose_instruction",
             json={"value": "新的保留用途说明"},
-            headers=_write_headers("prompt-field-update", 1),
+            headers=_write_headers("prompt-field-update-instruction", 1),
+        )
+        patched_criteria = await client.patch(
+            f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/reply_eligibility_criteria_optional",
+            json={"value": "新的可选参与判定标准"},
+            headers=_write_headers("prompt-field-update-criteria", 2),
         )
 
-    assert patched.status_code == 200
-    values = patched.json()["values"]
-    assert values["retention_purpose"] == "新的保留用途说明"
+    assert patched_instruction.status_code == 200
+    assert patched_instruction.json()["revision"] == 2
+    assert (
+        patched_instruction.json()["values"]["retention_purpose_instruction"]
+        == "新的保留用途说明"
+    )
     for field in CONTRACT_FIELDS:
-        if field == "retention_purpose":
+        if field == "retention_purpose_instruction":
+            continue
+        assert patched_instruction.json()["values"][field] == f"marker-{field}", field
+
+    assert patched_criteria.status_code == 200
+    values = patched_criteria.json()["values"]
+    assert values["retention_purpose_instruction"] == "新的保留用途说明"
+    assert values["reply_eligibility_criteria_optional"] == "新的可选参与判定标准"
+    for field in CONTRACT_FIELDS:
+        if field in {
+            "retention_purpose_instruction",
+            "reply_eligibility_criteria_optional",
+        }:
             continue
         assert values[field] == f"marker-{field}", field
-    assert patched.json()["revision"] == 2
-    assert store.values["retention_purpose"] == "新的保留用途说明"
+    assert patched_criteria.json()["revision"] == 3
+    assert store.values["retention_purpose_instruction"] == "新的保留用途说明"
+    assert (
+        store.values["reply_eligibility_criteria_optional"] == "新的可选参与判定标准"
+    )
 
 
 @pytest.mark.parametrize(
@@ -322,12 +374,12 @@ async def test_decision_prompt_writes_reject_stale_or_missing_revision(
 
 
 @pytest.mark.asyncio
-async def test_decision_prompt_writes_reject_unknown_missing_and_blank_values(
+async def test_decision_prompt_writes_reject_unknown_missing_blank_budget_and_retired_fields(
     app: App,
     monkeypatch: pytest.MonkeyPatch,
     store: _PromptStore,
 ) -> None:
-    """AC：未知字段、缺失字段与空白正文由既有规则拒绝，不写库。"""
+    """AC：退役旧列名、未知字段、缺失字段、空白正文与超预算正文均被拒绝，不写库。"""
     original = dict(store.values)
 
     async with app.test_server(asgi=cast("Any", _build_app(monkeypatch, store))) as ctx:
@@ -342,7 +394,7 @@ async def test_decision_prompt_writes_reject_unknown_missing_and_blank_values(
             json={
                 field: f"only-{field}"
                 for field in CONTRACT_FIELDS
-                if field != "summary_recognition"
+                if field != "summary_request_criteria_false"
             },
             headers=_write_headers("prompt-incomplete", 1),
         )
@@ -351,16 +403,40 @@ async def test_decision_prompt_writes_reject_unknown_missing_and_blank_values(
             json={"value": "   "},
             headers=_write_headers("prompt-blank-field", 1),
         )
+        overbudget_patch = await client.patch(
+            f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/summary_request_criteria_true",
+            json={"value": "x" * 12_001},
+            headers=_write_headers("prompt-overbudget-field", 1),
+        )
         cross_resource_patch = await client.patch(
             f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/system_prompt",
             json={"value": "越权字段"},
             headers=_write_headers("prompt-cross-resource", 1),
         )
+        retired_puts = [
+            await client.put(
+                f"{API_PREFIX}/resources/{RESOURCE_ID}",
+                json={**_marker_values(), retired_field: "旧列值"},
+                headers=_write_headers(f"prompt-retired-put-{retired_field}", 1),
+            )
+            for retired_field in RETIRED_FIELDS
+        ]
+        retired_patches = [
+            await client.patch(
+                f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/{retired_field}",
+                json={"value": "旧列值"},
+                headers=_write_headers(f"prompt-retired-patch-{retired_field}", 1),
+            )
+            for retired_field in RETIRED_FIELDS
+        ]
 
     assert unknown_put.status_code == 422
     assert incomplete_put.status_code == 422
     assert blank_patch.status_code == 422
+    assert overbudget_patch.status_code == 422
     assert cross_resource_patch.status_code == 404
+    assert [resp.status_code for resp in retired_puts] == [422] * len(RETIRED_FIELDS)
+    assert [resp.status_code for resp in retired_patches] == [404] * len(RETIRED_FIELDS)
     assert store.values == original
     assert store.revision == 1
 
@@ -403,7 +479,7 @@ async def test_decision_prompt_separates_read_and_write_permissions(
             headers=_read_headers(WRITER_TOKEN),
         )
         writer_patch = await client.patch(
-            f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/summary_recognition",
+            f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/summary_request_criteria_true",
             json={"value": "writer-写入"},
             headers=_write_headers("prompt-writer-patch", 1),
         )
@@ -415,7 +491,9 @@ async def test_decision_prompt_separates_read_and_write_permissions(
     # 既有单向蕴含：prompt:write 可读；prompt:read 不可写
     assert writer_get.status_code == 200
     assert writer_patch.status_code == 200
-    assert writer_patch.json()["values"]["summary_recognition"] == "writer-写入"
+    assert (
+        writer_patch.json()["values"]["summary_request_criteria_true"] == "writer-写入"
+    )
     assert store.values["role_description"] == "marker-role_description"
 
 

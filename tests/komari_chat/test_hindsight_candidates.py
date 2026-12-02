@@ -1689,9 +1689,16 @@ class _FakePromptLoader:
             revision=1,
             prompt_data={
                 "role_description": "判定角色：你是群里的角色。",
-                "reply_eligibility": "回应资格：明确呼叫必须回应，随意参与可选。",
-                "retention_purpose": "保留用途：有交流作用的闲聊可以成为记忆候选。",
-                "summary_recognition": "总结识别：当消息要求总结本群聊天时才算总结请求。",
+                "reply_eligibility_instruction": "回应资格：判断当前目标是否需要回应。",
+                "reply_eligibility_criteria_required": "回应 required：明确呼叫必须回应。",
+                "reply_eligibility_criteria_optional": "回应 optional：随意参与可选。",
+                "reply_eligibility_criteria_silent": "回应 silent：其余情况沉默。",
+                "retention_purpose_instruction": "保留用途：判断是否具备记忆候选价值。",
+                "retention_purpose_criteria_candidate": "保留 candidate：有交流作用的闲聊可以成为记忆候选。",
+                "retention_purpose_criteria_noise": "保留 noise：缺少交流内容时归为噪声。",
+                "summary_request_instruction": "总结请求：判断是否要求总结本群聊天。",
+                "summary_request_criteria_true": "总结 true：当消息要求总结本群聊天时才算总结请求。",
+                "summary_request_criteria_false": "总结 false：非本群聊天总结请求。",
             },
         )
 
