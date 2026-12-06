@@ -574,7 +574,7 @@ ADMISSION_EFFECT_CASES += (
     AdmissionEffectCase(
         effect_id="group_admission.effect.chat.memory_candidate",
         owner_module="komari_bot.plugins.komari_chat",
-        source_symbol="MessageHandler._retain_candidate",
+        source_symbol="ConversationFlushOrchestrator._submit",
         sink_kind="hindsight_retain_http",
         intent="business",
         attribution_source="komari_chat_message_group_id",

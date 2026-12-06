@@ -618,6 +618,14 @@ async def test_process_message_success_with_image_failures_notifies_once(
     handler.memory = SimpleNamespace()
     handler.decision_engine = SimpleNamespace()
     handler.reply_fulfillment = SimpleNamespace(is_duplicate_event=_is_duplicate_event)
+    appended: list[dict[str, object]] = []
+
+    class _Orchestrator:
+        async def append_group_message(self, **kwargs: object) -> bool:
+            appended.append(kwargs)
+            return True
+
+    handler._conversation_flush = _Orchestrator()  # type: ignore[assignment]
 
     notifications: list[GroupTaskFailureNotification] = []
 
@@ -688,7 +696,8 @@ async def test_process_message_success_with_image_failures_notifies_once(
     )
 
     assert result is not None
-    assert len(handler.hindsight_memory.retain_calls) == 1
+    # TSK-224：合格消息并入群对话缓冲（不再单条同步提交 Hindsight）。
+    assert len(appended) == 1
     assert len(notifications) == 1
     notification = notifications[0]
     assert notification.group_text is None

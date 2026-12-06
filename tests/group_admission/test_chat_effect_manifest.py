@@ -99,6 +99,8 @@ def test_memory_candidate_effect_registered() -> None:
     case = _require_chat_effect("group_admission.effect.chat.memory_candidate")
     _assert_row_stable(case)
     assert case.sink_kind == "hindsight_retain_http"
+    # TSK-224：提交点从消息入口的单条 candidate 写入迁移到片段后台刷盘编排器。
+    assert case.source_symbol == "ConversationFlushOrchestrator._submit"
 
 
 def test_reply_send_effect_registered() -> None:
