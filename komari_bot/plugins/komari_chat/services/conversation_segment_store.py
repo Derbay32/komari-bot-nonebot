@@ -4,8 +4,14 @@
 ``komari_chat:memory_segment:*`` 下；Redis 客户端由 ``komari_context`` 持有，
 本 module 只借用其协议能力（``execute_command``），不新建连接。
 
-每个群维护：活跃发言列表、活跃去重集合（按规范事件身份）、活跃窗口元信息
-（首末时间/条数/渲染字节数）、已封口待提交 FIFO 队列、以及两个全局索引集合。
+每个群维护：活跃发言列表、活跃去重集合（按规范事件身份与追加时刻打分的
+ZSET，成员随保留期原子裁剪）、活跃窗口元信息（首末时间/条数/渲染字节数）、
+已封口待提交 FIFO 队列、以及两个全局索引集合。
+
+窗口计时（``first_ts`` / ``last_ts``）与发言事件时间严格分离：计时基准取调用方
+传入的当前时刻，发言自身的 ``timestamp`` 只留在条目载荷里用于渲染排序与请求
+锚点。同一条迟到的角色回复补写因此既不会让活跃窗口提前静默封口，也不会让
+新窗口立即超过最长驻留。
 
 全部状态迁移由单一原子 Lua 脚本（``_SEGMENT_SCRIPT``，行首标记
 ``-- komari_memory_segment`` 是测试替身的分发约定）多路复用完成：追加防重、
@@ -51,7 +57,7 @@ _MSG_PAYLOAD_INVALID = "segment_payload_invalid"
 _SEGMENT_SCRIPT = """
 -- komari_memory_segment
 -- 记忆对话片段有界缓冲的唯一原子原语多路复用器（ADR-0025）。
--- KEYS: 1 活跃列表 2 活跃元信息 3 去重集合 4 活跃群索引 5 已封口队列
+-- KEYS: 1 活跃列表 2 活跃元信息 3 去重 ZSET 4 活跃群索引 5 已封口队列
 --       6 待提交群索引 7 片段序号
 -- ARGV: 1 操作 2 群号 3.. 操作参数
 local active = KEYS[1]
@@ -64,6 +70,11 @@ local seq = KEYS[7]
 local op = ARGV[1]
 local group = ARGV[2]
 
+local function prune_seen(now, retention)
+  redis.call("ZREMRANGEBYSCORE", seen, "-inf", "(" .. tostring(now - retention))
+  redis.call("EXPIRE", seen, retention)
+end
+
 local function seal_window(now, max_sealed, retention)
   local count = tonumber(redis.call("HGET", meta, "count") or "0")
   if count <= 0 then
@@ -72,6 +83,7 @@ local function seal_window(now, max_sealed, retention)
     redis.call("SREM", active_index, group)
     return 0
   end
+  prune_seen(now, retention)
   local entries = redis.call("LRANGE", active, 0, -1)
   local segment_id = group .. ":" .. tostring(redis.call("INCR", seq))
   local payload = '{"segment_id":"' .. segment_id .. '","sealed_at":' .. now
@@ -94,16 +106,16 @@ if op == "append" then
   local entry = ARGV[3]
   local line_bytes = tonumber(ARGV[4])
   local event_key = ARGV[5]
-  local ts = tonumber(ARGV[6])
-  local now = ARGV[7]
-  local max_entries = tonumber(ARGV[8])
-  local max_bytes = tonumber(ARGV[9])
-  local retention = tonumber(ARGV[10])
-  local max_sealed = tonumber(ARGV[11])
-  if redis.call("SADD", seen, event_key) == 0 then
+  local now = tonumber(ARGV[6])
+  local max_entries = tonumber(ARGV[7])
+  local max_bytes = tonumber(ARGV[8])
+  local retention = tonumber(ARGV[9])
+  local max_sealed = tonumber(ARGV[10])
+  if redis.call("ZSCORE", seen, event_key) then
     return {0, 0, tonumber(redis.call("HGET", meta, "count") or "0")}
   end
-  redis.call("EXPIRE", seen, retention)
+  redis.call("ZADD", seen, now, event_key)
+  prune_seen(now, retention)
   local count = tonumber(redis.call("HGET", meta, "count") or "0")
   local bytes = tonumber(redis.call("HGET", meta, "bytes") or "0")
   -- 字节上限先封口再收新条：已存在条目的活跃段不得因新条越界。
@@ -114,10 +126,17 @@ if op == "append" then
     bytes = 0
   end
   if count == 0 then
-    redis.call("HSET", meta, "first_ts", ts)
+    -- 新窗口的计时基准是当前时刻，不是发言自身的事件时间：
+    -- 补写一条很旧的延迟回复不会立刻超过最长驻留。
+    redis.call("HSET", meta, "first_ts", now, "last_ts", now)
+  else
+    -- 已有窗口绝不因补写的旧发言令 last_ts 倒退（静默计时只前进）。
+    local last_ts = tonumber(redis.call("HGET", meta, "last_ts") or "0")
+    if now > last_ts then
+      redis.call("HSET", meta, "last_ts", now)
+    end
   end
   redis.call("HSET", meta, "count", count + 1, "bytes", bytes + line_bytes)
-  redis.call("HSET", meta, "last_ts", ts)
   redis.call("RPUSH", active, entry)
   redis.call("SADD", active_index, group)
   redis.call("EXPIRE", active, retention)
@@ -132,7 +151,7 @@ if op == "append" then
 end
 
 if op == "seal" then
-  local now = ARGV[3]
+  local now = tonumber(ARGV[3])
   local max_sealed = tonumber(ARGV[4])
   local retention = tonumber(ARGV[5])
   local silence = tonumber(ARGV[6])
@@ -148,8 +167,7 @@ if op == "seal" then
   if not force then
     local last_ts = tonumber(redis.call("HGET", meta, "last_ts") or "0")
     local first_ts = tonumber(redis.call("HGET", meta, "first_ts") or "0")
-    local now_num = tonumber(now)
-    if (now_num - last_ts) < silence and (now_num - first_ts) < residence then
+    if (now - last_ts) < silence and (now - first_ts) < residence then
       return 0
     end
   end
@@ -367,7 +385,7 @@ class ConversationSegmentStore:
 
     @staticmethod
     def keys_for(group_id: str) -> tuple[str, str, str, str]:
-        """该群四个有界缓冲键：活跃列表 / 元信息 / 去重集合 / 已封口队列。"""
+        """该群四个有界缓冲键：活跃列表 / 元信息 / 去重 ZSET / 已封口队列。"""
         return (
             f"{SEGMENT_KEY_PREFIX}active:{group_id}",
             f"{SEGMENT_KEY_PREFIX}meta:{group_id}",
@@ -400,16 +418,27 @@ class ConversationSegmentStore:
             *args,
         )
 
-    async def append(self, group_id: str, entry: ConversationEntry) -> AppendOutcome:
-        """幂等追加一条发言；触及条数或字节上限时同事务封口。"""
+    async def append(
+        self,
+        group_id: str,
+        entry: ConversationEntry,
+        *,
+        now: float | None = None,
+    ) -> AppendOutcome:
+        """幂等追加一条发言；触及条数或字节上限时同事务封口。
+
+        ``now`` 是活跃窗口的计时基准（编排器传入自己的时钟）；缺省回落到
+        发言自身的事件时间，仅供没有独立时钟的调用方使用。``entry.timestamp``
+        始终只作为发言的事件时间保留在载荷里。
+        """
+        window_now = entry.timestamp if now is None else float(now)
         result = await self._eval(
             "append",
             group_id,
             _dump_entry(entry),
             str(entry_line_bytes(entry)),
             entry.event_key,
-            _num(entry.timestamp),
-            _num(self._clock()),
+            _num(window_now),
             str(SEGMENT_MAX_ENTRIES),
             str(SEGMENT_MAX_CONTENT_BYTES),
             str(SEGMENT_RETENTION_SECONDS),
@@ -424,14 +453,18 @@ class ConversationSegmentStore:
         self,
         group_id: str,
         *,
-        now: float,
+        now: float | None = None,
         force: bool = False,
     ) -> bool:
-        """按静默超时/最长驻留（或强制）把当前活跃窗口封口为片段。"""
+        """按静默超时/最长驻留（或强制）把当前活跃窗口封口为片段。
+
+        ``now`` 缺省取本 store 的时钟，保持与窗口计时基准同源。
+        """
+        window_now = self._clock() if now is None else float(now)
         result = await self._eval(
             "seal",
             group_id,
-            _num(now),
+            _num(window_now),
             str(SEGMENT_SEALED_QUEUE_LIMIT),
             str(SEGMENT_RETENTION_SECONDS),
             _num(SEGMENT_SILENCE_SECONDS),
@@ -500,7 +533,7 @@ def _as_int(value: object) -> int:
 def _as_int_triple(value: object) -> tuple[int, int, int]:
     if not isinstance(value, list | tuple) or len(value) != 3:
         return (0, 0, 0)
-    return tuple(_as_int(item) for item in value)  # type: ignore[return-value]
+    return (_as_int(value[0]), _as_int(value[1]), _as_int(value[2]))
 
 
 def _as_groups(value: object) -> tuple[str, ...]:

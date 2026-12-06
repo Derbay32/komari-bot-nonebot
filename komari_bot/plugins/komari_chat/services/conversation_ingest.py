@@ -15,37 +15,32 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .conversation_render import single_line
+from .conversation_render import INLINE_TEXT_LIMIT, bounded_single_line
 
 if TYPE_CHECKING:
     from komari_bot.decision.jev import DecisionMessage, DecisionRequest
 
-#: 单条被引用发言正文在摘录中的字符上限。
+#: 单条被引用发言正文的字符上限。
 REFERENCE_BODY_LIMIT = 80
 #: 被引用说话人称呼的字符上限。
 REFERENCE_NAME_LIMIT = 40
-#: 整条摘录（多条引用拼接后）的字符上限。
-REFERENCE_EXCERPT_LIMIT = 200
+#: 整条摘录（多条引用拼接后）的字符上限：与行内渲染共用同一个限额，
+#: 避免构造后再被渲染层二次截断。
+REFERENCE_EXCERPT_LIMIT = INLINE_TEXT_LIMIT
 #: 多条引用摘录之间的分隔符。
 REFERENCE_EXCERPT_JOINER = " / "
 #: 纯图无描述的被引用消息占位。
 REFERENCE_IMAGE_PLACEHOLDER = "[图片]"
 
 
-def _bounded(value: str, limit: int) -> str:
-    """压成单行后按字符上限截断（截断发生在转义之后，不会切坏转义符）。"""
-    text = single_line(value).strip()
-    if len(text) <= limit:
-        return text
-    return text[:limit] + "…"
-
-
 def _reference_line(message: DecisionMessage) -> str:
     """一条被引用发言的单行摘录：``被引用者: 正文``。"""
-    sender = _bounded(message.display_name or message.sender_id, REFERENCE_NAME_LIMIT)
+    sender = bounded_single_line(
+        message.display_name or message.sender_id, REFERENCE_NAME_LIMIT
+    )
     if not sender:
-        sender = _bounded(message.sender_id, REFERENCE_NAME_LIMIT)
-    body = _bounded(message.text, REFERENCE_BODY_LIMIT)
+        sender = bounded_single_line(message.sender_id, REFERENCE_NAME_LIMIT)
+    body = bounded_single_line(message.text, REFERENCE_BODY_LIMIT)
     if not body and message.image_present:
         body = REFERENCE_IMAGE_PLACEHOLDER
     return f"{sender}: {body}" if body else sender
@@ -89,8 +84,8 @@ def _reachable_references(
 def build_reference_excerpt(request: DecisionRequest) -> str | None:
     """构造片段外引用只读摘录；没有可读引用时返回 ``None``。
 
-    摘录只读、有界、单行：整条最多 ``REFERENCE_EXCERPT_LIMIT`` 字符，禁
-    含换行与 NUL，绝不包含平台 URL、媒体载荷或凭据。
+    摘录只读、有界、单行：整条最多 ``REFERENCE_EXCERPT_LIMIT`` 字符（与行内
+    渲染共用同一限额），禁含换行与 NUL，绝不包含平台 URL、媒体载荷或凭证。
     """
     if not request.target.reference_ids:
         return None
@@ -99,10 +94,10 @@ def build_reference_excerpt(request: DecisionRequest) -> str | None:
     ]
     if not lines:
         return None
-    joined = REFERENCE_EXCERPT_JOINER.join(lines)
-    if len(joined) <= REFERENCE_EXCERPT_LIMIT:
-        return single_line(joined)
-    return single_line(joined[: REFERENCE_EXCERPT_LIMIT - 1] + "…")
+    excerpt = bounded_single_line(
+        REFERENCE_EXCERPT_JOINER.join(lines), REFERENCE_EXCERPT_LIMIT
+    )
+    return excerpt or None
 
 
 __all__ = [

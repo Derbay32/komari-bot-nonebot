@@ -32,9 +32,11 @@ from komari_bot.plugins.komari_chat.services.conversation_flush import (
 )
 from komari_bot.plugins.komari_chat.services.conversation_segment_store import (
     SEGMENT_MAX_ENTRIES,
+    SEGMENT_MAX_RESIDENCE_SECONDS,
     SEGMENT_RETENTION_SECONDS,
     SEGMENT_SEALED_QUEUE_LIMIT,
     SEGMENT_SHUTDOWN_TIMEOUT_SECONDS,
+    SEGMENT_SILENCE_SECONDS,
     ConversationSegmentStore,
 )
 from tests.komari_chat.conversation_segment_support import (
@@ -267,6 +269,53 @@ async def test_residence_limit_seals_a_still_active_window(
 
     assert len(pipeline.retain_calls) == 1
     assert len(pipeline.content().split("\n")) == 2
+
+
+async def test_backdated_delayed_reply_never_seals_the_active_window_early(
+    pipeline: _Pipeline,
+) -> None:
+    """10 分钟前生成的延迟回复补写后，窗口仍从最近一次活跃起算。"""
+    await _append_member(pipeline, 0)
+    pipeline.advance(60)
+    await pipeline.orchestrator.append_assistant_reply(
+        group_id=GROUP,
+        fulfillment_id="reply-" + "e" * 64,
+        body="补写的回复",
+        timestamp=NOW - 600,
+    )
+
+    pipeline.advance(100)
+    await pipeline.orchestrator.run_once()
+
+    assert pipeline.retain_calls == [], "延迟补写不得让活跃窗口立即静默封口"
+
+    pipeline.advance(SEGMENT_SILENCE_SECONDS)
+    await pipeline.orchestrator.run_once()
+    assert len(pipeline.retain_calls) == 1
+    assert "补写的回复" in pipeline.content()
+
+
+async def test_backdated_reply_opening_a_new_window_never_seals_by_residence(
+    pipeline: _Pipeline,
+) -> None:
+    """35 分钟前生成的延迟回复开新窗口时，驻留时限从当前时刻起算。"""
+    await pipeline.orchestrator.append_assistant_reply(
+        group_id=GROUP,
+        fulfillment_id="reply-" + "f" * 64,
+        body="补写的回复",
+        timestamp=NOW - 2100,
+    )
+
+    await pipeline.orchestrator.run_once()
+    assert pipeline.retain_calls == [], "新窗口不得因旧发言立即驻留封口"
+
+    pipeline.advance(SEGMENT_SILENCE_SECONDS - 1)
+    await pipeline.orchestrator.run_once()
+    assert pipeline.retain_calls == []
+
+    pipeline.advance(SEGMENT_MAX_RESIDENCE_SECONDS - SEGMENT_SILENCE_SECONDS + 2)
+    await pipeline.orchestrator.run_once()
+    assert len(pipeline.retain_calls) == 1
 
 
 # ---------------------------------------------------------------------------

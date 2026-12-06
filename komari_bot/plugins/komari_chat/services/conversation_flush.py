@@ -218,10 +218,7 @@ class ConversationFlushOrchestrator:
         body: str,
         timestamp: float,
         role_name: str | None = None,
-        image_present: bool = False,
-        image_description: str | None = None,
         references: Sequence[str] = (),
-        reference_excerpt: str | None = None,
     ) -> bool:
         """把一条已确认送达的角色回复并入该群活跃片段（按履约 ID 幂等）。
 
@@ -234,10 +231,7 @@ class ConversationFlushOrchestrator:
             speaker=role_name or self._role_name() or "角色",
             body=body,
             timestamp=timestamp,
-            image_present=image_present,
-            image_description=image_description,
             references=tuple(references),
-            reference_excerpt=reference_excerpt,
         )
         return await self._append(group_id, entry)
 
@@ -294,7 +288,9 @@ class ConversationFlushOrchestrator:
 
     async def _append(self, group_id: str, entry: ConversationEntry) -> bool:
         try:
-            outcome = await self._store.append(group_id, entry)
+            # 活跃窗口的计时基准是本编排器的当前时钟；``entry.timestamp`` 是
+            # 发言自身的事件时间，只用于渲染排序与请求锚点。
+            outcome = await self._store.append(group_id, entry, now=self._clock())
         except asyncio.CancelledError:
             raise
         except Exception as exc:

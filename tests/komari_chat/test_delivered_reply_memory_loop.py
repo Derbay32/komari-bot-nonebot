@@ -485,7 +485,7 @@ def _commitment_workflow(monkeypatch: pytest.MonkeyPatch, repository: Any, orche
         proactive_reservation=_Reservation(),
         user_data=_Favorability(),
         config_getter=_commitment_config,
-        conversation_orchestrator=orchestrator,
+        conversation_orchestrator_getter=lambda: orchestrator,
     )
 
 

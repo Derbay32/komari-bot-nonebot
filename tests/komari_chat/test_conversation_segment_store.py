@@ -270,3 +270,122 @@ def test_segment_key_prefix_is_the_documented_independent_namespace() -> None:
     assert (
         conversation_segment_store.SEGMENT_KEY_PREFIX == "komari_chat:memory_segment:"
     )
+
+
+# ---------------------------------------------------------------------------
+# 去重证据必须有界：按 now 打分的 ZSET，跨过保留期自动裁剪
+# ---------------------------------------------------------------------------
+
+
+def _clocked_store() -> tuple[ConversationSegmentStore, LuaSemanticRedis, list[float]]:
+    clock = [NOW]
+    redis = LuaSemanticRedis()
+    return ConversationSegmentStore(redis, clock=lambda: clock[0]), redis, clock
+
+
+async def test_dedupe_evidence_is_a_time_scored_sorted_set() -> None:
+    """去重证据以追加时刻打分的 ZSET 记录，键级 TTL 只作冷群兜底。"""
+    store, redis, _clock = _clocked_store()
+    seen_key = store.keys_for(GROUP)[2]
+
+    assert (await store.append(GROUP, _entry(1))).appended is True
+
+    # 未显式传 now 时窗口基准回落发言自身的事件时间（entry 1 为 NOW + 10）。
+    assert redis.zsets[seen_key] == {"user:900001": NOW + 10}
+    assert redis.ttls[seen_key] == SEGMENT_RETENTION_SECONDS
+
+
+async def test_dedupe_evidence_prunes_members_older_than_the_retention_window() -> (
+    None
+):
+    """持续活跃群跨过 24 小时后，旧事件身份被裁剪而不是无限增长。"""
+    store, redis, clock = _clocked_store()
+    seen_key = store.keys_for(GROUP)[2]
+
+    await store.append(GROUP, _entry(0), now=clock[0])
+    clock[0] = NOW + SEGMENT_RETENTION_SECONDS + 5
+    await store.append(GROUP, _entry(1), now=clock[0])
+
+    assert set(redis.zsets[seen_key]) == {"user:900001"}, (
+        "只保留仍在保留期内的去重证据"
+    )
+    assert redis.ttls[seen_key] == SEGMENT_RETENTION_SECONDS
+
+
+async def test_dedupe_evidence_is_pruned_on_seal_as_well() -> None:
+    """封口路径同样裁剪，避免只封口不再追加的群留下过期证据。"""
+    store, redis, clock = _clocked_store()
+    seen_key = store.keys_for(GROUP)[2]
+    await store.append(GROUP, _entry(0))
+
+    clock[0] = NOW + SEGMENT_RETENTION_SECONDS + 5
+    assert await store.seal_due(GROUP, now=clock[0], force=True) is True
+
+    assert redis.zsets.get(seen_key, {}) == {}
+
+
+async def test_dedupe_within_the_retention_window_survives_sealing() -> None:
+    """24 小时内的同一事件身份跨封口仍然幂等防重。"""
+    store, _redis, clock = _clocked_store()
+    await store.append(GROUP, _entry(0))
+    await store.seal_due(GROUP, now=NOW, force=True)
+
+    clock[0] = NOW + SEGMENT_RETENTION_SECONDS - 5
+    duplicate = await store.append(GROUP, _entry(0, body="重复投递"))
+
+    assert duplicate.appended is False
+    assert await store.queue_length(GROUP) == 1
+
+
+# ---------------------------------------------------------------------------
+# 窗口计时基准（now）与发言事件时间（entry.timestamp）分离
+# ---------------------------------------------------------------------------
+
+
+async def test_delayed_reply_never_rewinds_the_active_window_clock() -> None:
+    """10 分钟前的延迟回复补写不使 last_ts 回退，窗口不会提前静默封口。"""
+    store, _redis, clock = _clocked_store()
+    await store.append(GROUP, _entry(0, timestamp=NOW))
+    clock[0] = NOW + 60
+    await store.append(GROUP, _entry(1, timestamp=clock[0]))
+
+    clock[0] = NOW + 120
+    delayed = _entry(2, body="晚到的回复", timestamp=NOW - 600)
+    await store.append(GROUP, delayed, now=clock[0])
+
+    assert (
+        await store.seal_due(GROUP, now=NOW + 160) is False
+    ), "补写延迟回复不得让活跃窗口立即静默封口"
+    # 事件时间本身完整保留，渲染仍按真实发言时间排序。
+    active = await store.active_entries(GROUP)
+    assert [item.timestamp for item in active] == [NOW, NOW + 60, NOW - 600]
+    assert render_segment(active).split("\n")[0].endswith("晚到的回复")
+
+
+async def test_delayed_reply_opening_a_new_window_does_not_seal_by_residence() -> (
+    None
+):
+    """35 分钟前的延迟回复开新窗口时 first_ts 取当前时刻，不立即触发驻留封口。"""
+    store, _redis, clock = _clocked_store()
+
+    await store.append(GROUP, _entry(0, timestamp=NOW - 2100), now=clock[0])
+
+    assert await store.seal_due(GROUP, now=NOW) is False, "新窗口不得立即驻留封口"
+    assert (
+        await store.seal_due(GROUP, now=NOW + SEGMENT_SILENCE_SECONDS - 1) is False
+    )
+    assert await store.seal_due(GROUP, now=NOW + SEGMENT_MAX_RESIDENCE_SECONDS + 1) is (
+        True
+    ), "驻留时限仍从新窗口形成时刻起算"
+
+
+async def test_window_timers_stay_on_the_clock_when_entries_are_backdated() -> None:
+    """逐条补写更早的发言也不得让 last_ts/first_ts 倒退或提前。"""
+    store, _redis, clock = _clocked_store()
+
+    await store.append(GROUP, _entry(0, timestamp=NOW - 1200), now=clock[0])
+    clock[0] = NOW + 240
+    await store.append(GROUP, _entry(1, timestamp=NOW - 2000), now=clock[0])
+
+    assert await store.seal_due(GROUP, now=NOW + 240 + 299) is False
+    assert await store.seal_due(GROUP, now=NOW + 240 + 301) is True

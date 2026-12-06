@@ -943,8 +943,9 @@ async def test_conversation_flush_loop_starts_and_flushes_on_shutdown(
         lambda: orchestrator,
     )
 
+    state = chat_module._conversation_flush_state
     await chat_module._start_conversation_flush_worker()
-    task = chat_module._conversation_flush_worker_task
+    task = state.worker_task
     assert task is not None
     await _wait_for(lambda: started == [1])
     assert not task.done()
@@ -952,12 +953,12 @@ async def test_conversation_flush_loop_starts_and_flushes_on_shutdown(
     await chat_module._start_conversation_flush_worker()
     assert len(fake_asyncio.created_tasks) == 1
 
-    chat_module._conversation_flush = orchestrator
+    state.orchestrator = orchestrator
     chat_module.conversation_runtime.set_conversation_flush_orchestrator(orchestrator)
     await chat_module._stop_conversation_flush_worker()
 
-    assert chat_module._conversation_flush_worker_task is None
-    assert chat_module._conversation_flush is None
+    assert state.worker_task is None
+    assert state.orchestrator is None
     assert chat_module.conversation_runtime.get_conversation_flush_orchestrator() is None
     assert flushed == [5.0]
     assert task.cancelled()
@@ -971,8 +972,9 @@ async def test_conversation_flush_loop_waits_quietly_without_context_store(
     """上下文 Redis 未就绪时安静跳过，不构建编排器也不报错。"""
     fake_asyncio = _FakeAsyncio()
     monkeypatch.setattr(chat_module, "asyncio", fake_asyncio)
-    monkeypatch.setattr(chat_module, "_conversation_flush", None, raising=False)
-    monkeypatch.setattr(chat_module, "_conversation_flush_components", None, raising=False)
+    state = chat_module._conversation_flush_state
+    state.orchestrator = None
+    state.components = None
     errors_logged: list[int] = []
     monkeypatch.setattr(
         chat_module,
@@ -996,3 +998,49 @@ async def test_conversation_flush_loop_waits_quietly_without_context_store(
 
     await chat_module._stop_conversation_flush_worker()
     assert fake_asyncio.sleep_calls == [5]
+
+
+@pytest.mark.asyncio
+async def test_conversation_flush_seam_stays_closed_after_shutdown(
+    chat_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """关闭流程开始后接缝持续返回 None，只在下一个启动周期才能重建。"""
+
+    class _Redis:
+        async def execute_command(self, *_args: object) -> object:
+            return []
+
+    class _Store:
+        redis = _Redis()
+
+    monkeypatch.setattr(
+        chat_module,
+        "context_plugin",
+        SimpleNamespace(get_context_store=lambda: _Store()),
+    )
+    state = chat_module._conversation_flush_state
+    state.orchestrator = None
+    state.components = None
+    chat_module.conversation_runtime.mark_conversation_flush_open()
+
+    orchestrator = chat_module.get_conversation_flush_orchestrator()
+    assert orchestrator is not None
+    assert (
+        chat_module.conversation_runtime.get_conversation_flush_orchestrator()
+        is orchestrator
+    )
+
+    await chat_module._stop_conversation_flush_worker()
+
+    assert chat_module.get_conversation_flush_orchestrator() is None, (
+        "关闭竞态中的送达承诺必须拿到 None 并转入重试，而不是写入已收束实例"
+    )
+    assert chat_module.conversation_runtime.get_conversation_flush_orchestrator() is None
+    assert state.orchestrator is None
+
+    chat_module.conversation_runtime.mark_conversation_flush_open()
+    rebuilt = chat_module.get_conversation_flush_orchestrator()
+    assert rebuilt is not None
+    assert rebuilt is not orchestrator
+    await chat_module._stop_conversation_flush_worker()

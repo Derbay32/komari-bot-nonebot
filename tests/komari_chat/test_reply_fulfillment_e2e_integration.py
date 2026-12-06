@@ -187,7 +187,7 @@ class _E2EStack:
             proactive_reservation=reservation_service,
             user_data=user_data,
             config_getter=lambda: config,
-            conversation_orchestrator=self.buffer,
+            conversation_orchestrator_getter=lambda: self.buffer,
         )
         self.alerts = ReplyFulfillmentAlertService(
             repository=self.repository,

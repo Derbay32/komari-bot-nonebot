@@ -42,7 +42,6 @@ from .admission_gate import (
     reply_fulfillment_cleanup_authorized,
     reply_fulfillment_finalization_granted,
 )
-from .conversation_runtime import get_conversation_flush_orchestrator
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -145,6 +144,16 @@ class _CommitmentExecutorRepository(Protocol):
     ) -> dict[str, Any] | None: ...
 
 
+class ConversationBufferUnavailableError(RuntimeError):
+    """运行时接缝已配置但对话缓冲不可用（可重试的瞬态错误）。
+
+    已确认送达的回复不得因缓冲瞬态不可用被标为完成：承诺必须转入
+    ``RETRY_WAIT``，恢复或重启后按 ``reply:<fulfillment_id>`` 幂等补写。
+    """
+
+    error_code = "conversation_buffer_unavailable"
+
+
 def _build_payload(commitment_type: str, raw: object) -> Any:
     """把持久载荷构造成冻结领域值对象（invalid_payload 的分类点）。
 
@@ -204,18 +213,20 @@ class ReplyCommitmentWorkflow:
         user_data: Any,
         config_getter: Callable[[], Any],
         *,
-        conversation_orchestrator: Any | None = None,
         conversation_orchestrator_getter: Callable[[], Any | None] | None = None,
     ) -> None:
+        """初始化承诺执行器。
+
+        ``conversation_orchestrator_getter`` 是唯一的对话缓冲接缝：插件入口注入
+        进程级取用函数，隔离单测不注入（表示「本进程未接线缓冲」）。接缝未注入
+        与接缝返回 ``None`` 是两个不同语义，见 ``_append_conversation_reply``。
+        """
         self.repository = repository
         self.redis = redis
         self.proactive_reservation = proactive_reservation
         self.user_data = user_data
         self.config_getter = config_getter
-        self.conversation_orchestrator = conversation_orchestrator
-        self._conversation_orchestrator_getter = (
-            conversation_orchestrator_getter or get_conversation_flush_orchestrator
-        )
+        self._conversation_orchestrator_getter = conversation_orchestrator_getter
         self._owner_token = f"commit-{uuid.uuid4().hex}"
         # 父归属缺失的安全持有告警去重（单 worker 部署，进程内即可）。
         self._held_warnings: set[str] = set()
@@ -668,20 +679,25 @@ class ReplyCommitmentWorkflow:
     ) -> None:
         """把已确认送达的角色回复并入发起群自己的对话片段。
 
-        编排器未注入且进程内也未登记时（隔离单测、上下文 Redis 未就绪）
-        安静跳过：近期上下文写入仍保持既有幂等语义，不伪造缓冲写入。
-        编排器可用时异常一律上抛，绝不吞掉 Redis 故障：吞掉会让片段永久
-        缺失角色发言且无重试。
+        两种「拿不到编排器」必须区分：
+
+        * 接缝未注入（隔离单测）：本进程没有接线缓冲，安静跳过，近期上下文
+          写入仍保持既有幂等语义。
+        * 接缝已注入但返回 ``None``（上下文 Redis 瞬态不可用 / 正在关闭）：
+          抛可重试错误，让本承诺进入 ``RETRY_WAIT``；否则承诺会被误标完成，
+          已送达的角色回复将永久丢失。恢复后重试时近期上下文按
+          ``fulfillment_id`` 幂等跳过，片段补写一次无重复。
         """
-        orchestrator = self.conversation_orchestrator
-        if orchestrator is None:
-            orchestrator = self._conversation_orchestrator_getter()
-        if orchestrator is None:
+        getter = self._conversation_orchestrator_getter
+        if getter is None:
             logger.debug(
-                "[KomariChat] 群对话缓冲未就绪，本次不入片段: fulfillment={}",
+                "[KomariChat] 本进程未接线群对话缓冲，本次不入片段: fulfillment={}",
                 fulfillment_id,
             )
             return
+        orchestrator = getter()
+        if orchestrator is None:
+            raise ConversationBufferUnavailableError
         reply_to_message_id = payload.reply_to_message_id
         await orchestrator.append_assistant_reply(
             group_id=payload.group_id,
@@ -763,4 +779,4 @@ class ReplyCommitmentWorkflow:
             await task
 
 
-__all__ = ["ReplyCommitmentWorkflow"]
+__all__ = ["ConversationBufferUnavailableError", "ReplyCommitmentWorkflow"]

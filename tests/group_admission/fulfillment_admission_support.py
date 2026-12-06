@@ -557,6 +557,6 @@ def build_commitment_workflow(
         proactive_reservation=downstream,
         user_data=downstream,
         config_getter=config,
-        conversation_orchestrator=ConversationOrchestratorDouble(),
+        conversation_orchestrator_getter=ConversationOrchestratorDouble,
     )
     return workflow, downstream

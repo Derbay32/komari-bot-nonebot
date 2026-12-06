@@ -398,7 +398,7 @@ def _workflow(
         proactive_reservation=proactive,
         user_data=user_data,
         config_getter=config_getter or (lambda: config),
-        conversation_orchestrator=buffer,
+        conversation_orchestrator_getter=lambda: buffer,
     )
     return workflow, events, redis, proactive, user_data
 

@@ -57,15 +57,23 @@ def single_line(value: str) -> str:
     return value.replace("\x00", "").replace("\r\n", "\n").translate(_LINE_BREAK_TABLE)
 
 
-def _clip(value: str, limit: int = INLINE_TEXT_LIMIT) -> str:
-    if len(value) <= limit:
-        return value
-    return value[:limit] + "…"
+def bounded_single_line(value: str, limit: int = INLINE_TEXT_LIMIT) -> str:
+    """有界的单行行内文本：行内摘录、图片描述与说话人标注的唯一构造入口。
 
-
-def _bounded(value: str) -> str:
-    """有界的单行行内文本：先截断再转义，避免把转义符切成半截。"""
-    return single_line(_clip(value.strip()))
+    先按目标上限截断**原文**并去首尾空白，再执行 :func:`single_line`，因此
+    截断点永远落在原文上，绝不会把转义序列切成孤立的反斜杠。转义本身会把
+    换行扩成两个字符，故末尾再按同一上限收敛一次；如果落点正好劈开了一个
+    ``\\n``，就把那半个转义整体丢掉再补省略号，结果始终不超过 ``limit``。
+    """
+    text = value.strip()
+    clipped = text if len(text) <= limit else text[:limit] + "…"
+    escaped = single_line(clipped)
+    if len(escaped) <= limit:
+        return escaped
+    trimmed = escaped[: limit - 1]
+    while trimmed.endswith("\\"):
+        trimmed = trimmed[:-1]
+    return f"{trimmed}…"
 
 
 def _display_timezone() -> tzinfo:
@@ -209,16 +217,28 @@ def _reply_marker(
     entry: ConversationEntry,
     index: Mapping[str, ConversationEntry],
 ) -> str:
-    """行内引用标注：片段内标出回复对象，片段外只附有界只读摘录。"""
+    """行内引用标注：片段内标出全部回复对象，片段外只附一段有界只读摘录。
+
+    先收集并输出所有命中的片段内引用说话人（按引用顺序去重），再按需追加
+    一次片段外摘录；不会因先遇到片段外引用而提前中断、丢掉后续片段内引用。
+    """
     markers: list[str] = []
+    labeled: set[str] = set()
+    out_of_segment = False
     for reference in entry.references:
         target = index.get(reference)
-        if target is not None and target is not entry:
-            markers.append(f"[回复 {speaker_label(target)}]")
+        if target is None or target is entry:
+            out_of_segment = True
             continue
-        if entry.reference_excerpt:
-            markers.append(f"[回复(片段外) {_bounded(entry.reference_excerpt)}]")
-            break
+        label = speaker_label(target)
+        if label in labeled:
+            continue
+        labeled.add(label)
+        markers.append(f"[回复 {label}]")
+    if out_of_segment and entry.reference_excerpt:
+        excerpt = bounded_single_line(entry.reference_excerpt)
+        if excerpt:
+            markers.append(f"[回复(片段外) {excerpt}]")
     return " ".join(markers)
 
 
@@ -226,7 +246,7 @@ def _image_marker(entry: ConversationEntry) -> str:
     description = entry.image_description
     if description is None or not description.strip():
         return "[图片]"
-    return f"[图片: {_bounded(description)}]"
+    return f"[图片: {bounded_single_line(description)}]"
 
 
 def entry_line(
@@ -301,6 +321,7 @@ __all__ = [
     "INLINE_TEXT_LIMIT",
     "REFERENCE_RESERVE_BYTES",
     "ConversationEntry",
+    "bounded_single_line",
     "build_segment_context",
     "entry_line",
     "entry_line_bytes",

@@ -31,6 +31,11 @@ BANK_ID = "shared-bank-1"
 TARGET_FINGERPRINT = "a" * 64
 
 
+def _num(value: float) -> str:
+    """与生产侧相同的定长浮点文本，便于哈希字段比较。"""
+    return format(float(value), ".6f")
+
+
 class LuaSemanticRedis:
     """In-memory Redis that executes the segment script semantics in Python."""
 
@@ -38,6 +43,7 @@ class LuaSemanticRedis:
         self.lists: dict[str, list[str]] = {}
         self.hashes: dict[str, dict[str, str]] = {}
         self.sets: dict[str, set[str]] = {}
+        self.zsets: dict[str, dict[str, float]] = {}
         self.strings: dict[str, str] = {}
         self.ttls: dict[str, int] = {}
         self.script_ops: list[str] = []
@@ -48,6 +54,7 @@ class LuaSemanticRedis:
             set(self.lists)
             | set(self.hashes)
             | set(self.sets)
+            | set(self.zsets)
             | set(self.strings)
             | set(self.ttls)
         )
@@ -72,7 +79,9 @@ class LuaSemanticRedis:
                 argv,
             ),
             "seal": lambda: self._seal(
-                (active, meta, active_index, sealed, sealed_index, seq), group, argv
+                (active, meta, seen, active_index, sealed, sealed_index, seq),
+                group,
+                argv,
             ),
             "head": lambda: self._head(sealed, sealed_index, group),
             "pop": lambda: self._pop(sealed, sealed_index, group, argv),
@@ -98,6 +107,7 @@ class LuaSemanticRedis:
         self.lists.pop(key, None)
         self.hashes.pop(key, None)
         self.sets.pop(key, None)
+        self.zsets.pop(key, None)
         self.strings.pop(key, None)
         self.ttls.pop(key, None)
 
@@ -131,10 +141,51 @@ class LuaSemanticRedis:
         self._touch(key)
         return value
 
+    def _zadd(self, key: str, score: float, member: str) -> int:
+        bucket = self.zsets.setdefault(key, {})
+        existed = member in bucket
+        bucket[member] = float(score)
+        self._touch(key)
+        return 0 if existed else 1
+
+    def _zscore(self, key: str, member: str) -> float | None:
+        return self.zsets.get(key, {}).get(member)
+
+    @staticmethod
+    def _score_bound(raw: str) -> float:
+        if raw in {"-inf", "+inf", "inf"}:
+            return float(raw.replace("inf", "Infinity"))
+        return float(raw.removeprefix("("))
+
+    def _zremrangebyscore(self, key: str, minimum: str, maximum: str) -> int:
+        bucket = self.zsets.get(key)
+        if not bucket:
+            return 0
+        low = self._score_bound(minimum)
+        high = self._score_bound(maximum)
+        low_inclusive = not minimum.startswith("(")
+        high_inclusive = not maximum.startswith("(")
+        expired = [
+            member
+            for member, score in bucket.items()
+            if (score >= low if low_inclusive else score > low)
+            and (score <= high if high_inclusive else score < high)
+        ]
+        for member in expired:
+            bucket.pop(member, None)
+        if not bucket:
+            self.zsets.pop(key, None)
+        return len(expired)
+
     def _expire(self, key: str, seconds: int) -> None:
         self.ttls[key] = seconds
 
     # -- script semantics ---------------------------------------------------
+
+    def _prune_seen(self, seen: str, now: float, retention: int) -> None:
+        """与 Lua ``prune_seen`` 等价：保留期内成员留下，其余原子裁剪。"""
+        self._zremrangebyscore(seen, "-inf", f"({now - retention}")
+        self._expire(seen, retention)
 
     def _seal_window(
         self,
@@ -142,6 +193,7 @@ class LuaSemanticRedis:
         group: str,
         active: str,
         meta: str,
+        seen: str,
         active_index: str,
         sealed: str,
         sealed_index: str,
@@ -155,6 +207,7 @@ class LuaSemanticRedis:
             self._delete(meta)
             self._srem(active_index, group)
             return 0
+        self._prune_seen(seen, float(now), retention)
         entries = list(self.lists.get(active, []))
         segment_id = f"{group}:{self._incr(seq)}"
         payload = (
@@ -187,14 +240,16 @@ class LuaSemanticRedis:
         argv: list[str],
     ) -> list[int]:
         active, meta, seen, active_index, sealed, sealed_index, seq = keys
-        entry, line_bytes, event_key, ts, now = argv[2:7]
-        max_entries = int(argv[7])
-        max_bytes = int(argv[8])
-        retention = int(argv[9])
-        max_sealed = int(argv[10])
-        if self._sadd(seen, event_key) == 0:
+        entry, line_bytes, event_key = argv[2:5]
+        now = float(argv[5])
+        max_entries = int(argv[6])
+        max_bytes = int(argv[7])
+        retention = int(argv[8])
+        max_sealed = int(argv[9])
+        if self._zscore(seen, event_key) is not None:
             return [0, 0, int(self._hget(meta, "count") or "0")]
-        self._expire(seen, retention)
+        self._zadd(seen, now, event_key)
+        self._prune_seen(seen, now, retention)
         count = int(self._hget(meta, "count") or "0")
         bytes_used = int(self._hget(meta, "bytes") or "0")
         sealed_now = 0
@@ -203,21 +258,26 @@ class LuaSemanticRedis:
                 group=group,
                 active=active,
                 meta=meta,
+                seen=seen,
                 active_index=active_index,
                 sealed=sealed,
                 sealed_index=sealed_index,
                 seq=seq,
-                now=now,
+                now=argv[5],
                 max_sealed=max_sealed,
                 retention=retention,
             )
             count = 0
             bytes_used = 0
         if count == 0:
-            self._hset(meta, "first_ts", ts)
+            self._hset(meta, "first_ts", _num(now))
+            self._hset(meta, "last_ts", _num(now))
+        else:
+            last_ts = float(self._hget(meta, "last_ts") or "0")
+            if now > last_ts:
+                self._hset(meta, "last_ts", _num(now))
         self._hset(meta, "count", count + 1)
         self._hset(meta, "bytes", bytes_used + int(line_bytes))
-        self._hset(meta, "last_ts", ts)
         self.lists.setdefault(active, []).append(entry)
         self._sadd(active_index, group)
         self._expire(active, retention)
@@ -229,11 +289,12 @@ class LuaSemanticRedis:
                 group=group,
                 active=active,
                 meta=meta,
+                seen=seen,
                 active_index=active_index,
                 sealed=sealed,
                 sealed_index=sealed_index,
                 seq=seq,
-                now=now,
+                now=argv[5],
                 max_sealed=max_sealed,
                 retention=retention,
             )
@@ -241,11 +302,11 @@ class LuaSemanticRedis:
 
     def _seal(
         self,
-        keys: tuple[str, str, str, str, str, str],
+        keys: tuple[str, str, str, str, str, str, str],
         group: str,
         argv: list[str],
     ) -> int:
-        active, meta, active_index, sealed, sealed_index, seq = keys
+        active, meta, seen, active_index, sealed, sealed_index, seq = keys
         now = argv[2]
         max_sealed = int(argv[3])
         retention = int(argv[4])
@@ -268,6 +329,7 @@ class LuaSemanticRedis:
             group=group,
             active=active,
             meta=meta,
+            seen=seen,
             active_index=active_index,
             sealed=sealed,
             sealed_index=sealed_index,

@@ -15,7 +15,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from komari_bot.plugins.komari_chat.services.conversation_render import (
+    INLINE_TEXT_LIMIT,
     ConversationEntry,
+    bounded_single_line,
     build_segment_context,
     entry_line_bytes,
     render_segment,
@@ -207,6 +209,77 @@ def test_out_of_segment_reference_keeps_one_bounded_single_line_excerpt() -> Non
     assert "\\n" in lines[0]
     assert "\n" not in lines[0]
     assert len(lines[0]) < 500
+
+
+def test_mixed_references_mark_every_in_segment_target_and_one_excerpt() -> None:
+    """片段外引用在前时不得提前中断，后续片段内引用仍必须标注。"""
+    target = _member(speaker="小红", user_id="10002", message_id="900002")
+    reply = _member(
+        message_id="900003",
+        body="收到",
+        timestamp=_ts(0, 17),
+        references=("800000", "900002"),
+        reference_excerpt="旧话一句",
+    )
+
+    line = render_segment([target, reply]).split("\n")[1]
+
+    assert "[回复 小红 (QQ:10002)]" in line
+    assert "[回复(片段外) 旧话一句]" in line
+    assert line.endswith("[回复 小红 (QQ:10002)] [回复(片段外) 旧话一句] 收到")
+
+
+def test_in_segment_reference_markers_are_deduplicated_in_reference_order() -> (
+    None
+):
+    first = _member(speaker="小红", user_id="10002", message_id="900002")
+    second = _member(
+        speaker="小兰",
+        user_id="10003",
+        body="我也在",
+        timestamp=_ts(0, 16),
+        message_id="900004",
+    )
+    reply = _member(
+        message_id="900005",
+        body="收到",
+        timestamp=_ts(0, 17),
+        # 同一说话人经事件标识与消息标识重复命中，另有第二个引用目标。
+        references=("900002", "user:900002", "900004", "900002"),
+    )
+
+    line = render_segment([first, second, reply]).split("\n")[2]
+
+    assert line.endswith(
+        "[回复 小红 (QQ:10002)] [回复 小兰 (QQ:10003)] 收到"
+    )
+
+
+def test_truncated_excerpt_never_leaves_a_dangling_escape_sequence() -> None:
+    """先截断原文再转义：换行恰好落在切点上也只留完整的 ``\\n``。"""
+    excerpt = "长" * 118 + "\n" + "尾" * 50
+    reply = _member(
+        message_id="900006",
+        body="接着上面说",
+        references=("800000",),
+        reference_excerpt=excerpt,
+    )
+
+    line = render_segment([reply])
+
+    assert line.count("\\") == line.count("\\n"), "不得出现不进转义的孤立反向斜杠"
+    assert "\\…" not in line
+
+
+def test_bounded_single_line_helper_is_the_shared_inline_text_bound() -> None:
+    """行内文本的唯一有界单行构造入口：有界、单行、不切坏转义。"""
+    assert bounded_single_line("a\r\nb\x00c") == "a\\nbc", "NUL 被剔除、换行被转义"
+    assert len(bounded_single_line("正" * 400)) == INLINE_TEXT_LIMIT
+    assert len(bounded_single_line(("正" * 58 + "\n") * 4)) <= INLINE_TEXT_LIMIT
+    escaped = bounded_single_line(("正" * 58 + "\n") * 4)
+    assert escaped.count("\\") == escaped.count("\\n")
+    assert bounded_single_line("正" * 20, 10) == "正" * 9 + "…"
+
 
 
 def test_image_placeholders_cover_bare_described_and_text_image_messages() -> None:

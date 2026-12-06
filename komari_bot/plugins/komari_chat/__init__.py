@@ -104,9 +104,18 @@ _reply_fulfillment_components: tuple[Any, Any] | None = None
 _reply_fulfillment_ops: ReplyFulfillmentOpsService | None = None
 _reply_fulfillment_ops_components: tuple[Any, Any] | None = None
 _reply_fulfillment_worker_task: asyncio.Task[None] | None = None
-_conversation_flush: ConversationFlushOrchestrator | None = None
-_conversation_flush_components: tuple[Any, ...] | None = None
-_conversation_flush_worker_task: asyncio.Task[None] | None = None
+
+
+class _ConversationFlushState:
+    """记忆对话片段刷盘编排器的进程内生命周期状态（单一写入点）。"""
+
+    def __init__(self) -> None:
+        self.orchestrator: ConversationFlushOrchestrator | None = None
+        self.components: tuple[Any, ...] | None = None
+        self.worker_task: asyncio.Task[None] | None = None
+
+
+_conversation_flush_state = _ConversationFlushState()
 
 
 def _resolve_runtime_components() -> tuple[Any, Any, Any] | None:
@@ -262,25 +271,28 @@ def get_reply_fulfillment_ops_service() -> ReplyFulfillmentOpsService | None:
 def get_conversation_flush_orchestrator() -> ConversationFlushOrchestrator | None:
     """构建/复用记忆对话片段刷盘编排器（顶层窄接缝，未就绪返回 None）。
 
-    只依赖 ``komari_context`` 持有的 Redis 客户端与 Hindsight 调用侧，不新
-    建连接、不读取聊天配置；上下文 Redis 未就绪时安静返回 ``None``。
+    只依赖 ``komari_context`` 持有的 Redis 客户端，不新建连接、不读取聊天
+    配置；上下文 Redis 未就绪时安静返回 ``None``。已进入关闭流程时同样返回
+    ``None`` 且不再重新构建：关闭竞态中的送达承诺因此转为重试，而不是写入
+    一个已经收束的实例。
     """
-    global _conversation_flush, _conversation_flush_components  # noqa: PLW0603
-
+    if conversation_runtime.conversation_flush_closing():
+        return None
     context_store = context_plugin.get_context_store()
     if context_store is None:
         return None
+    state = _conversation_flush_state
     components = (context_store,)
-    if _conversation_flush is None or _conversation_flush_components != components:
+    if state.orchestrator is None or state.components != components:
         redis_client = getattr(context_store, "redis", None)
         if redis_client is None:
             return None
-        _conversation_flush = ConversationFlushOrchestrator(
+        state.orchestrator = ConversationFlushOrchestrator(
             store=ConversationSegmentStore(redis_client),
         )
-        _conversation_flush_components = components
-    conversation_runtime.set_conversation_flush_orchestrator(_conversation_flush)
-    return _conversation_flush
+        state.components = components
+    conversation_runtime.set_conversation_flush_orchestrator(state.orchestrator)
+    return state.orchestrator
 
 
 async def _conversation_flush_worker() -> None:
@@ -288,7 +300,7 @@ async def _conversation_flush_worker() -> None:
     while True:
         orchestrator = get_conversation_flush_orchestrator()
         if orchestrator is None:
-            # 上下文 Redis 未就绪：安静等待，不报错也不抢跑刷盘。
+            # 上下文 Redis 未就绪或正在关闭：安静等待，不报错也不抢跑刷盘。
             await asyncio.sleep(5)
             continue
         try:
@@ -301,33 +313,27 @@ async def _conversation_flush_worker() -> None:
 
 
 async def _start_conversation_flush_worker() -> None:
-    """启动单进程记忆对话片段刷盘任务。"""
-    global _conversation_flush_worker_task  # noqa: PLW0603
-    if (
-        _conversation_flush_worker_task is None
-        or _conversation_flush_worker_task.done()
-    ):
-        _conversation_flush_worker_task = asyncio.create_task(
-            _conversation_flush_worker()
-        )
+    """启动单进程记忆对话片段刷盘任务（并清除上一轮关闭标记）。"""
+    conversation_runtime.mark_conversation_flush_open()
+    state = _conversation_flush_state
+    if state.worker_task is None or state.worker_task.done():
+        state.worker_task = asyncio.create_task(_conversation_flush_worker())
 
 
 async def _stop_conversation_flush_worker() -> None:
     """先停止常规循环，再在预算内强制封口并尽力刷盘。"""
-    global _conversation_flush_worker_task, _conversation_flush  # noqa: PLW0603
-    global _conversation_flush_components  # noqa: PLW0603
-
-    task = _conversation_flush_worker_task
-    _conversation_flush_worker_task = None
+    state = _conversation_flush_state
+    task = state.worker_task
+    state.worker_task = None
     if task is not None:
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
 
-    orchestrator = _conversation_flush
+    orchestrator = state.orchestrator
+    state.orchestrator = None
+    state.components = None
     conversation_runtime.clear_conversation_flush_orchestrator()
-    _conversation_flush = None
-    _conversation_flush_components = None
     if orchestrator is None:
         return
     await orchestrator.shutdown_flush(

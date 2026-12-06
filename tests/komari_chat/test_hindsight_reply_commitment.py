@@ -27,6 +27,9 @@ from komari_bot.context.redis_store import MessageSchema
 from komari_bot.plugins.komari_chat.reply_fulfillment_domain import (
     COMMITMENT_TYPES,
 )
+from tests.komari_chat.fulfillment_commitment_support import (
+    ConversationOrchestratorDouble,
+)
 from tests.komari_chat.hindsight_recall_support import (
     FakeHindsightMemory,
     fake_recall_session,
@@ -527,40 +530,32 @@ class _RecentContext:
         return True
 
 
-class _ConversationBuffer:
-    """Conversation-buffer double at the orchestrator seam."""
-
-    def __init__(self) -> None:
-        self.appends: list[dict[str, Any]] = []
-        self.error: BaseException | None = None
-        self._appended: list[dict[str, Any]] = []
-
-    async def append_assistant_reply(self, **kwargs: Any) -> bool:
-        self.appends.append(kwargs)
-        if self.error is not None:
-            raise self.error
-        if any(
-            item["fulfillment_id"] == kwargs["fulfillment_id"]
-            for item in self._appended
-        ):
-            return False
-        self._appended.append(kwargs)
-        return True
+_UNSET = object()
 
 
 def _commitment_workflow(
     repository: _CommitmentRepository,
     *,
     recent_context: _RecentContext | None = None,
-    buffer: _ConversationBuffer | None = None,
-    orchestrator: Any = ...,
+    buffer: ConversationOrchestratorDouble | None = None,
+    getter: Any = _UNSET,
 ) -> Any:
+    """Build the real executor; the buffer is reachable only through its getter.
+
+    ``getter=_UNSET`` + ``buffer`` wires the shared orchestrator double.
+    ``getter=None`` (the default when no buffer is given) leaves the
+    production runtime seam unconfigured, which is what isolated recovery
+    looks like. An explicit callable can return ``None`` to simulate a
+    runtime seam that is not ready yet.
+    """
     module = import_module(
         "komari_bot.plugins.komari_chat.services.reply_commitment_workflow"
     )
-    kwargs: dict[str, Any] = {}
-    if orchestrator is not ...:
-        kwargs["conversation_orchestrator"] = orchestrator
+    if getter is _UNSET:
+        getter = None if buffer is None else (lambda: buffer)
+    kwargs: dict[str, Any] = (
+        {} if getter is None else {"conversation_orchestrator_getter": getter}
+    )
     return module.ReplyCommitmentWorkflow(
         repository=repository,
         redis=recent_context or _RecentContext(),
@@ -569,11 +564,6 @@ def _commitment_workflow(
             adjust_user_favorability=lambda *_a, **_k: asyncio.sleep(0),
         ),
         config_getter=_config,
-        **(
-            {"conversation_orchestrator_getter": lambda: buffer}
-            if buffer is not None
-            else {}
-        ),
         **kwargs,
     )
 
@@ -585,7 +575,7 @@ async def test_delivered_history_merges_one_role_reply_into_the_conversation_buf
     repository = _CommitmentRepository()
     repository.seed(_FULFILLMENT_ID)
     recent_context = _RecentContext()
-    buffer = _ConversationBuffer()
+    buffer = ConversationOrchestratorDouble()
     workflow = _commitment_workflow(
         repository,
         recent_context=recent_context,
@@ -622,7 +612,7 @@ async def test_legacy_history_payload_without_target_hint_still_merges() -> None
         },
     )
     recent_context = _RecentContext()
-    buffer = _ConversationBuffer()
+    buffer = ConversationOrchestratorDouble()
     workflow = _commitment_workflow(
         repository,
         recent_context=recent_context,
@@ -642,7 +632,7 @@ async def test_buffer_failure_retries_and_backfills_without_duplicating_the_cont
     repository = _CommitmentRepository()
     repository.seed(_FULFILLMENT_ID)
     recent_context = _RecentContext()
-    buffer = _ConversationBuffer()
+    buffer = ConversationOrchestratorDouble()
     buffer.error = RedisError("Redis 暂不可用")
     workflow = _commitment_workflow(
         repository,
@@ -677,7 +667,7 @@ async def test_favorability_sibling_completes_before_the_buffer_fails() -> None:
     repository = _CommitmentRepository()
     repository.seed(_FULFILLMENT_ID, include_proactive=True)
     recent_context = _RecentContext()
-    buffer = _ConversationBuffer()
+    buffer = ConversationOrchestratorDouble()
     buffer.error = RedisError("Redis 暂不可用")
     workflow = _commitment_workflow(
         repository,
@@ -699,7 +689,7 @@ async def test_not_delivered_and_pending_confirmation_never_touch_the_buffer() -
 ):
     """Only a confirmed delivery merges the reply into the segment."""
     recent_context = _RecentContext()
-    buffer = _ConversationBuffer()
+    buffer = ConversationOrchestratorDouble()
     workflow = _commitment_workflow(
         repository=_CommitmentRepository(),
         recent_context=recent_context,
@@ -737,12 +727,48 @@ async def test_missing_orchestrator_skips_the_buffer_without_losing_the_commitme
     workflow = _commitment_workflow(
         repository,
         recent_context=recent_context,
-        orchestrator=None,
     )
 
     assert await workflow.recover_fulfillment(_FULFILLMENT_ID) is True
 
     assert len(recent_context.messages) == 1
+    assert repository.parents[_FULFILLMENT_ID]["completed"] is True
+
+
+async def test_unready_runtime_seam_retries_instead_of_completing_the_commitment() -> (
+    None
+):
+    """配置了运行时接缝但暂时拿不到编排器：承诺必须重试而不是假完成。"""
+    repository = _CommitmentRepository()
+    repository.seed(_FULFILLMENT_ID)
+    recent_context = _RecentContext()
+    buffer = ConversationOrchestratorDouble()
+    available: list[Any] = [None]
+    workflow = _commitment_workflow(
+        repository,
+        recent_context=recent_context,
+        getter=lambda: available[0],
+    )
+
+    assert await workflow.recover_fulfillment(_FULFILLMENT_ID) is False
+
+    child = repository.snapshot(_FULFILLMENT_ID, "assistant_reply_history")
+    assert child.state == "RETRY_WAIT"
+    assert child.attempt_count == 1
+    assert child.last_error_code == "conversation_buffer_unavailable"
+    assert repository.parents[_FULFILLMENT_ID]["completed"] is False
+    assert len(recent_context.messages) == 1, "近期上下文写入仍按既有幂等语义完成"
+
+    available[0] = buffer
+    repository.make_retries_due(_FULFILLMENT_ID)
+
+    assert await workflow.recover_fulfillment(_FULFILLMENT_ID) is True
+
+    assert len(recent_context.messages) == 1, "重试必须幂等跳过近期上下文"
+    assert [item["fulfillment_id"] for item in buffer.appends] == [_FULFILLMENT_ID]
+    assert repository.snapshot(
+        _FULFILLMENT_ID, "assistant_reply_history"
+    ).state == "COMPLETED"
     assert repository.parents[_FULFILLMENT_ID]["completed"] is True
 
 

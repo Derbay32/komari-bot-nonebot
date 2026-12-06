@@ -599,6 +599,49 @@ def test_reference_excerpt_returns_none_without_references() -> None:
     assert build_reference_excerpt(_request()) is None
 
 
+def test_reference_excerpt_shares_the_render_limit_without_second_truncation() -> None:
+    """摘录构造与行内渲染共用一个上限，渲染不得再次截断已构造的摘录。"""
+    from komari_bot.plugins.komari_chat.services.conversation_render import (
+        INLINE_TEXT_LIMIT,
+        ConversationEntry,
+        render_segment,
+    )
+
+    assert REFERENCE_EXCERPT_LIMIT == INLINE_TEXT_LIMIT
+
+    request = _request(
+        reference_ids=("ref-1", "ref-2", "ref-3"),
+        known_references=tuple(
+            _reference(
+                message_id=f"ref-{index}",
+                display_name="小明",
+                text="正" * 400,
+            )
+            for index in (1, 2, 3)
+        ),
+    )
+    excerpt = build_reference_excerpt(request)
+    assert excerpt is not None
+    assert len(excerpt) == REFERENCE_EXCERPT_LIMIT, "整条摘录按共享限额收敛"
+    assert excerpt.count("\\") == excerpt.count("\\n")
+
+    entry = ConversationEntry(
+        kind="user",
+        event_key="user:900001",
+        speaker="小红",
+        body="接着上面说",
+        timestamp=FROZEN_EPOCH,
+        user_id="10002",
+        message_id="900001",
+        references=("ref-1", "ref-2", "ref-3"),
+        reference_excerpt=excerpt,
+    )
+
+    line = render_segment([entry])
+
+    assert f"[回复(片段外) {excerpt}]" in line, "摘录不得被二次截断"
+
+
 def test_reference_excerpt_marks_image_only_reference() -> None:
     request = _request(
         reference_ids=("ref-image",),

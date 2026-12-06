@@ -23,6 +23,7 @@ from komari_bot.plugins.komari_chat.services.conversation_segment_store import (
     SEGMENT_MAX_CONTENT_BYTES,
     SEGMENT_MAX_ENTRIES,
     SEGMENT_MAX_RESIDENCE_SECONDS,
+    SEGMENT_RETENTION_SECONDS,
     SEGMENT_SEALED_QUEUE_LIMIT,
     SEGMENT_SILENCE_SECONDS,
     ConversationSegmentStore,
@@ -66,6 +67,15 @@ def _entry(index: int, *, body: str = "你好", group: str) -> ConversationEntry
         user_id="10001",
         message_id=f"{group}-{index}",
     )
+
+
+@pytest.fixture
+async def client() -> AsyncIterator[aioredis.Redis]:
+    redis_client = _client()
+    try:
+        yield redis_client
+    finally:
+        await redis_client.aclose()
 
 
 @pytest.fixture
@@ -247,4 +257,67 @@ async def test_real_redis_script_is_idempotent_across_replays(
     duplicate = await segment_store.append(group, _entry(0, group=group))
     assert duplicate.appended is False, "封口后同一规范事件身份仍必须防重"
     assert await segment_store.queue_length(group) == 1
+    await segment_store.purge(group)
+
+
+async def test_real_redis_dedupe_evidence_is_bounded_by_the_retention_window(
+    client: aioredis.Redis,
+) -> None:
+    """去重证据是 ZSET：跨过 24 小时后旧成员被裁剪，不无限增长。"""
+    group = _group()
+    seen_key = ConversationSegmentStore.keys_for(group)[2]
+    clock = [NOW]
+    segment_store = ConversationSegmentStore(client, clock=lambda: clock[0])
+
+    await segment_store.append(group, _entry(0, group=group), now=clock[0])
+    assert await client.zcard(seen_key) == 1
+    assert await client.zscore(seen_key, f"user:{group}:0") == NOW
+
+    clock[0] = NOW + SEGMENT_RETENTION_SECONDS + 5
+    await segment_store.append(group, _entry(1, group=group), now=clock[0])
+
+    assert await client.zcard(seen_key) == 1
+    assert await client.zscore(seen_key, f"user:{group}:0") is None
+    assert await client.zscore(seen_key, f"user:{group}:1") is not None
+    await segment_store.purge(group)
+
+
+async def test_real_redis_dedupe_stays_idempotent_within_the_retention_window(
+    client: aioredis.Redis,
+) -> None:
+    """24 小时内的事件身份即使来自刚裁剪过的 ZSET 仍必须防重。"""
+    group = _group()
+    clock = [NOW]
+    segment_store = ConversationSegmentStore(client, clock=lambda: clock[0])
+
+    await segment_store.append(group, _entry(0, group=group), now=clock[0])
+    await segment_store.seal_due(group, now=NOW, force=True)
+    clock[0] = NOW + SEGMENT_RETENTION_SECONDS - 5
+
+    duplicate = await segment_store.append(group, _entry(0, group=group), now=clock[0])
+
+    assert duplicate.appended is False
+    assert await segment_store.queue_length(group) == 1
+    await segment_store.purge(group)
+
+
+async def test_real_redis_window_clock_ignores_backdated_entries(
+    store: ConversationSegmentStore,
+) -> None:
+    """窗口计时基准取调用方时钟；被回填的早期发言不得让 last_ts 倒退。"""
+    group = _group()
+    segment_store = store
+
+    await segment_store.append(group, _entry(0, group=group))
+    backdated = ConversationEntry(
+        kind="role",
+        event_key=f"reply:{group}:0",
+        speaker="小鞠知花",
+        body="晚到的回复",
+        timestamp=NOW - 600,
+    )
+    await segment_store.append(group, backdated, now=NOW + 60)
+
+    assert await segment_store.seal_due(group, now=NOW + 160) is False
+    assert await segment_store.seal_due(group, now=NOW + 60 + 301) is True
     await segment_store.purge(group)
