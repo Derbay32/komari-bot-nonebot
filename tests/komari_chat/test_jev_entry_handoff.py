@@ -308,6 +308,17 @@ def _admit_asset(**_kwargs: object) -> bool:
     return True
 
 
+class _ConversationBuffer:
+    """记忆对话片段缓冲最小替身：仅记录群消息入队。"""
+
+    def __init__(self) -> None:
+        self.appends: list[dict[str, object]] = []
+
+    async def append_group_message(self, **kwargs: object) -> bool:
+        self.appends.append(dict(kwargs))
+        return True
+
+
 class _World:
     def __init__(self, *, group_id: int) -> None:
         self.group_id = group_id
@@ -319,6 +330,7 @@ class _World:
         self.summary_executions: list[dict[str, object]] = []
         self.generation_kwargs: list[dict[str, Any]] = []
         self.memory = FakeHindsightMemory()
+        self.conversation_buffer = _ConversationBuffer()
         self.next_message_id = 900_000
         self.memory_config: SimpleNamespace | None = None
         self.superusers: set[str] = set()
@@ -433,6 +445,7 @@ async def _world(
             reply_fulfillment=cast("Any", world.fulfillment),
             proactive_reservation=cast("Any", world.reservation),
             decision_engine=harness.decision,
+            conversation_flush=cast("Any", world.conversation_buffer),
         )
 
         async def _generate(**kwargs: object) -> ReplyResult:
@@ -441,7 +454,6 @@ async def _world(
                 content="回复正文",
                 favorability_delta=0,
                 favorability_reason="测试",
-                hindsight_target_fingerprint="a" * 64,
             )
 
         memory_config = SimpleNamespace(
@@ -554,7 +566,8 @@ async def test_normal_message_requests_two_choices_once(
         assert len(harness.transport.requests) == 1
         assert len(world.fulfillment.pending) == 1
         assert world.fulfillment.pending[0].reason == "required"
-        assert len(world.memory.retain_calls) == 1
+        assert len(world.conversation_buffer.appends) == 1
+        assert world.memory.retain_calls == []
         row = await _dispatch_row(harness, world, event)
         assert row is not None
         assert row["business_route"] == "chat"
@@ -894,7 +907,8 @@ async def test_ban_classifies_and_stores_but_never_hands_off(
 
         assert _questions(harness) == ["reply_eligibility", "retention_purpose"]
         assert len(world.redis.pushed) == 1
-        assert len(world.memory.retain_calls) == 1
+        assert len(world.conversation_buffer.appends) == 1
+        assert world.memory.retain_calls == []
         assert world.fulfillment.pending == []
         assert world.reservation.calls == []
         row = await _dispatch_row(harness, world, event)
@@ -922,7 +936,8 @@ async def test_optional_silent_retains_message_without_reply(
 
         assert harness.random_draws == 1
         assert len(world.redis.pushed) == 1
-        assert len(world.memory.retain_calls) == 1
+        assert len(world.conversation_buffer.appends) == 1
+        assert world.memory.retain_calls == []
         assert world.fulfillment.pending == []
         assert world.reservation.calls == []
         row = await _dispatch_row(harness, world, event)
@@ -946,6 +961,7 @@ async def test_ordinary_technical_failure_preserves_original_message(
 
         assert len(harness.transport.requests) == 1
         assert len(world.redis.pushed) == 1
+        assert world.conversation_buffer.appends == []
         assert world.memory.retain_calls == []
         assert world.fulfillment.pending == []
         assert world.bot.sent == []
@@ -1150,7 +1166,8 @@ async def test_refused_handoff_never_makes_generation_context_get_msg_calls(
         )
         await _dispatch(world, warmup)
         assert len(world.get_msg_calls) == 1
-        assert len(world.memory.retain_calls) == 1
+        assert len(world.conversation_buffer.appends) == 1
+        assert world.memory.retain_calls == []
 
         # 判定已完成、既有履约重复检查之后撤权：交接必然被拒。
         def _revoke_after_evaluation() -> None:
@@ -1165,7 +1182,8 @@ async def test_refused_handoff_never_makes_generation_context_get_msg_calls(
         await _dispatch(world, refused)
 
         assert len(world.get_msg_calls) == 1, "交接被拒后仍补取了生成上下文"
-        assert len(world.memory.retain_calls) == 1
+        assert len(world.conversation_buffer.appends) == 1
+        assert world.memory.retain_calls == []
         assert len(world.fulfillment.pending) == 1
         assert len(world.generation_kwargs) == 1
         row = await _dispatch_row(harness, world, refused)

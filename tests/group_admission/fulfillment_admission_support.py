@@ -17,9 +17,9 @@ from importlib import import_module
 from types import SimpleNamespace
 from typing import Any
 
-from tests.komari_chat.hindsight_commitment_support import (
-    HindsightServiceDouble,
-    memory_payload,
+from tests.komari_chat.fulfillment_commitment_support import (
+    ConversationOrchestratorDouble,
+    assistant_history_payload,
 )
 
 
@@ -417,13 +417,7 @@ class CommitmentRepo:
                 "delta": 1,
                 "reason": "正常互动",
             },
-            "assistant_reply_history": {
-                "group_id": "group-1",
-                "bot_nickname": "小鞠",
-                "reply_content": "回复正文",
-                "reply_timestamp": 2.0,
-            },
-            "hindsight_memory": memory_payload(),
+            "assistant_reply_history": assistant_history_payload(),
         }
 
     def seed(
@@ -563,6 +557,6 @@ def build_commitment_workflow(
         proactive_reservation=downstream,
         user_data=downstream,
         config_getter=config,
-        hindsight_memory=HindsightServiceDouble(),
+        conversation_orchestrator_getter=ConversationOrchestratorDouble,
     )
     return workflow, downstream

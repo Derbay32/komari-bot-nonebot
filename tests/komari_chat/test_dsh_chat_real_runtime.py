@@ -272,8 +272,9 @@ async def test_real_dsh_result_enters_existing_pending_fulfillment_seam(
     assert pending.reply_result.content == "进入履约的回复"
     assert pending.reply_result.favorability_delta == -1
     assert pending.reply_result.favorability_reason == "真实的履约前提交"
-    assert pending.hindsight_target_fingerprint == session.target_fingerprint
-    assert pending.reply_result.hindsight_target_fingerprint == session.target_fingerprint
+    assert pending.reply_to_message_id == "m-0"
+    assert not hasattr(pending, "hindsight_target_fingerprint")
+    assert not hasattr(pending.reply_result, "hindsight_target_fingerprint")
     assert pending.fulfillment_id
 
 

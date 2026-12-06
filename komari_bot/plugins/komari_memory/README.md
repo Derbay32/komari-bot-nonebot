@@ -67,14 +67,63 @@ prompt_schema 与旧服务文件。
 
 ## 写入
 
-1. 只有 `DELIVERED` 父履约允许提交角色回复记忆。
-2. 回复准备阶段冻结请求。
-3. 请求的 `source_id` 为 `reply:<fulfillment_id>`。
-4. 执行器按冻结的目标指纹打开会话。
-5. 地址或 bank 变化时拒绝改投。
-6. 接收确认表示 Hindsight 已接收。
-7. 接收确认不表示提取或索引已完成。
-8. 记忆失败不撤销已确认送达事实。
+1. 写入由 `komari_chat` 的群对话片段刷盘编排器发起，本插件只提供调用侧。
+2. 只有已确认送达的角色回复才可能进入片段；用户消息与角色回复合并为同一份对白。
+3. 片段身份取自群标识与片段内有序事件标识；同一片段重放得到同一文档身份。
+4. 提交时按当前生效设置动态绑定目标并打开会话，不保存逐条回复请求。
+5. 接收确认表示 Hindsight 已接收。
+6. 接收确认不表示提取或索引已完成。
+7. 片段写入失败不撤销已确认送达事实；由调用方按安全码退避或丢弃。
+
+### 在线写入协议 v2
+
+`HindsightRetainRequest` 是不可变请求值对象。
+协议版本为 `2`，文档前缀为 `komari-online-v2-`。
+
+序列化字段固定为 `version`、`target_fingerprint`、`source_id`、`content`、
+`timestamp`、`metadata`、`context` 七项。
+`from_json()` 只接受与规范形态逐字一致的对象。
+版本 `1` 载荷与缺失、多余或非规范字段一律拒绝。
+
+`context` 是可选字段，默认 `None`。
+提供时必须是非纯空白字符串，且为无 NUL 的合法 UTF-8。
+`context` 进入 `payload_sha256` 与 `operation_id` 派生。
+修改 `context` 会改变载荷摘要与操作标识。
+
+写入使用官方 SDK `aretain_batch`：
+
+| 位置 | 取值 |
+| --- | --- |
+| batch `bank_id` | 会话设置中的 bank 标识 |
+| batch `items` | 单元素列表，`items_count` 必须为 `1` |
+| batch `document_id` | `request.document_id` |
+| batch `retain_async` | `True` |
+| batch `operation_id` | `request.operation_id` |
+| item `update_mode` | `replace` |
+| item `context` | `request.context`，为 `None` 时不传入 |
+
+保留元数据写入 `komari_online_*` 键，`komari_online_schema` 为 `2`。
+调用方 `metadata` 不能使用该前缀。
+
+### 幂等预检
+
+提交前按 `document_id` 读取既有文档。
+以下全部一致时视为幂等已接收，不再发送写入：
+
+- 文档 `id`
+- 文档 `bank_id`
+- `original_text` 与 `request.content` 逐字相同
+- 业务 `metadata` 与保留元数据全部相同
+
+任一项不一致，包括仅 `context` 变化导致 `komari_online_payload_sha256`
+或 `komari_online_operation_id` 不同，都返回 `document_conflict`。
+`document_conflict` 是永久失败，不触发恢复冷却，也不覆盖既有文档。
+
+### 历史文档
+
+`update_mode="replace"` 只作用于 `komari-online-v2-*` 文档。
+既有的 `komari-online-v1-*` 单条历史文档保持不动。
+本插件不执行离线清洗或重导。
 
 ## 正式来源存储
 

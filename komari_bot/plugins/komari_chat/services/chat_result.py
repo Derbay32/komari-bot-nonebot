@@ -13,16 +13,15 @@ if TYPE_CHECKING:
 class ReplyResult:
     """A generated chat candidate plus runtime facts owned outside the model.
 
-    ``hindsight_target_fingerprint`` is annotated by the generation wrapper from
-    the active task memory session; it is never accepted from model arguments.
     ``image_failure_summary`` is the safe aggregate used by the notification
-    boundary for native image failures.
+    boundary for native image failures. No remote memory target is carried: a
+    confirmed delivery merges the reply into the group's own conversation
+    segment instead of freezing a per-reply retain target.
     """
 
     content: str
     favorability_delta: int | None = None
     favorability_reason: str | None = None
-    hindsight_target_fingerprint: str | None = None
     image_failure_summary: ImageFailureSummary | None = None
 
 

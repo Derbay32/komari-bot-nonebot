@@ -45,6 +45,8 @@ from ..reply_fulfillment_domain import build_reply_fulfillment_id
 from ..services.admission_gate import effect_business_admitted
 from ..services.chat_result import ReplyResult
 from ..services.config_interface import get_config
+from ..services.conversation_ingest import build_reference_excerpt
+from ..services.conversation_runtime import get_conversation_flush_orchestrator
 from ..services.dsh_chat_service import (
     DshChatError,
     DshChatService,
@@ -55,7 +57,6 @@ from ..services.image_failure import (
     ImageFailureSummary,
     ImageUnderstandingFailureError,
 )
-from ..services.memory_candidate import build_candidate_retain_request
 from ..services.proactive_reservation import ReservationDenied, ReservationLostError
 from ..services.reply_context import ReplyContext
 
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
         HindsightRecallSession,
     )
 
+    from ..services.conversation_flush import ConversationFlushOrchestrator
     from ..services.proactive_reservation import (
         ProactiveLease,
         ProactiveReservationService,
@@ -141,7 +143,6 @@ class PendingReply:
     fulfillment_id: str
     request_trace_id: str
     reply_timestamp: float
-    hindsight_target_fingerprint: str
     proactive_reservation_id: str | None = None
     proactive_handoff: ReservationHandoff | None = None
     reaction_sent: bool = False
@@ -149,7 +150,7 @@ class PendingReply:
 
 
 GROUP_ERROR_TEXT = "啊、啊呜……对不起，脑袋里刚才突然乱成一团了……"
-_MEMORY_CANDIDATE_FAILED = "memory_candidate_failed"
+_MEMORY_UNAVAILABLE_CODE = "memory_unavailable"
 
 
 @dataclass(frozen=True)
@@ -197,15 +198,15 @@ def _to_image_diagnostic(
 def _memory_failure_code(error: BaseException) -> str:
     """Return one fixed safe memory-failure code, never exception text.
 
-    Only the actual shared caller error owns a closed, normalized reason-code
-    set.  Every other exception is mapped to one fixed local code; arbitrary
-    ``reason_code`` attributes are never inspected or copied.
+    TSK-224：回复前的记忆可用性底线只剩 ``open_session`` 一处，因此这里只
+    保留共享调用侧闭集内的安全失败码，其余异常一律映射为本地固定码；绝不
+    读取或转发任意异常的 ``reason_code`` 文本。
     """
     from komari_bot.plugins.komari_memory import HindsightUnavailableError
 
     if isinstance(error, HindsightUnavailableError):
         return error.reason_code
-    return _MEMORY_CANDIDATE_FAILED
+    return _MEMORY_UNAVAILABLE_CODE
 
 
 class _FavorabilityReadError(RuntimeError):
@@ -223,8 +224,14 @@ class MessageHandler:
         proactive_reservation: ProactiveReservationService,
         decision_engine: DecisionEngineProtocol,
         dsh_chat: DshChatService | None = None,
+        conversation_flush: ConversationFlushOrchestrator | None = None,
     ) -> None:
-        """初始化消息处理器。"""
+        """初始化消息处理器。
+
+        ``conversation_flush`` 是可选的记忆对话片段刷盘编排器：生产运行时
+        留空并按当前进程登记惰性回落 ``get_conversation_flush_orchestrator()``，
+        集成测试可注入真实编排器干净串联完整链路。
+        """
         self.redis = redis
         self.hindsight_memory = hindsight_memory
         self.reply_fulfillment = reply_fulfillment
@@ -232,6 +239,7 @@ class MessageHandler:
         self.decision_engine = decision_engine
         self.proactive_reservation = proactive_reservation
         self.dsh_chat = dsh_chat or DshChatService()
+        self._conversation_flush = conversation_flush
 
     @staticmethod
     def _safe_round(value: float | None) -> float | None:
@@ -400,6 +408,7 @@ class MessageHandler:
         reply_action: ReplyAction,
         reason: AttemptReplyReason | None = None,
         memory_failure_reason: str | None = None,
+        conversation_buffer_appended: bool | None = None,
     ) -> dict[str, object]:
         """投影本次判定的安全诊断事实（无正文、无提示词、无旧评分字段）。"""
         return {
@@ -426,13 +435,15 @@ class MessageHandler:
             "reply_action": reply_action,
             "reply_reason": reason,
             "memory_failure_reason": memory_failure_reason,
+            "conversation_buffer_appended": conversation_buffer_appended,
         }
 
     def _log_decision(self, payload: dict[str, object]) -> None:
         """输出判定日志：安全类型化事实，绝不回显正文或提示词。"""
         logger.info(
             "[KomariMemory] decision_summary group={} user={} msg={} "
-            "status={} reason={} route={} reply={} effective={} draw={} memory_failure={}",
+            "status={} reason={} route={} reply={} effective={} draw={} memory_failure={} "
+            "buffer={}",
             payload.get("group_id"),
             payload.get("user_id"),
             payload.get("message_id"),
@@ -443,6 +454,7 @@ class MessageHandler:
             payload.get("effective_reply"),
             payload.get("optional_selected"),
             payload.get("memory_failure_reason"),
+            payload.get("conversation_buffer_appended"),
         )
         logger.debug(
             "[KomariMemory] decision_full={}",
@@ -604,47 +616,40 @@ class MessageHandler:
 
         if result.route != "chat":
             await self._store_or_drop(message, memory_candidate=memory_candidate)
-            failure_reason: str | None = None
-            if memory_candidate:
-                failure_reason = await self._submit_candidate_standalone(
-                    request=request,
-                    group_id=group_id,
-                )
+            buffer_appended = await self._append_conversation_message(
+                message,
+                request,
+                memory_candidate=memory_candidate,
+            )
             self._log_decision(
                 self._build_decision_payload(
                     group_id=group_id,
                     user_id=user_id,
                     message_id=message_id,
                     result=result,
-                    reply_action=(
-                        "memory_failed" if failure_reason is not None else "not_replied"
-                    ),
-                    memory_failure_reason=failure_reason,
+                    reply_action="not_replied",
+                    conversation_buffer_appended=buffer_appended,
                 )
             )
             return None
 
         if not reply_allowed:
-            # 聊天封禁仍允许分类与合格原文保存，但禁止回复生成与交接。
+            # 聊天封禁仍允许分类、合格原文保存与入群对话缓冲，但禁止回复
+            # 生成与交接（ADR-0025 §3）。
             await self._store_or_drop(message, memory_candidate=memory_candidate)
-            failure_reason = None
-            if memory_candidate:
-                failure_reason = await self._submit_candidate_standalone(
-                    request=request,
-                    group_id=group_id,
-                )
+            buffer_appended = await self._append_conversation_message(
+                message,
+                request,
+                memory_candidate=memory_candidate,
+            )
             self._log_decision(
                 self._build_decision_payload(
                     group_id=group_id,
                     user_id=user_id,
                     message_id=message_id,
                     result=result,
-                    reply_action=(
-                        "memory_failed"
-                        if failure_reason is not None
-                        else "blocked_by_user_ban"
-                    ),
-                    memory_failure_reason=failure_reason,
+                    reply_action="blocked_by_user_ban",
+                    conversation_buffer_appended=buffer_appended,
                 )
             )
             return None
@@ -703,6 +708,14 @@ class MessageHandler:
             return None
 
         session_stack = AsyncExitStack()
+        # TSK-224：解除回复前的 Hindsight 写入阻塞。合格消息在获准交接、
+        # 复核当前群准入、开启记忆会话之前就并入群对话缓冲；写入失败或
+        # 编排器未就绪只记安全诊断，绝不中断本次主聊天回复。
+        buffer_appended = await self._append_conversation_message(
+            message,
+            request,
+            memory_candidate=memory_candidate,
+        )
         try:
             recall_session = await session_stack.enter_async_context(
                 self.hindsight_memory.open_session()
@@ -721,6 +734,7 @@ class MessageHandler:
                     reply_action="memory_failed",
                     reason=reason,
                     memory_failure_reason=failure_code,
+                    conversation_buffer_appended=buffer_appended,
                 )
             )
             # 会话/召回可用性失败沿用既有固定失败通知边界；此刻尚未贴出
@@ -740,25 +754,6 @@ class MessageHandler:
             return None
 
         try:
-            if memory_candidate:
-                try:
-                    await self._retain_candidate(request, recall_session)
-                except Exception as exc:
-                    # 候选在接受前失败：只补存当前合格原文一次，不创建履约、
-                    # 不生成、不重试、不发群错误文本。
-                    await self._handle_normal_message(message)
-                    self._log_decision(
-                        self._build_decision_payload(
-                            group_id=group_id,
-                            user_id=user_id,
-                            message_id=message_id,
-                            result=result,
-                            reply_action="memory_failed",
-                            reason=reason,
-                            memory_failure_reason=_memory_failure_code(exc),
-                        )
-                    )
-                    return None
             pending_reply, stored, failure = await self._attempt_reply(
                 message=message,
                 reply_to_message_id=message_id,
@@ -800,6 +795,7 @@ class MessageHandler:
                     result=result,
                     reply_action=reply_action,
                     reason=reason,
+                    conversation_buffer_appended=buffer_appended,
                 ),
             )
 
@@ -814,6 +810,7 @@ class MessageHandler:
                 result=result,
                 reply_action="generation_failed",
                 reason=reason,
+                conversation_buffer_appended=buffer_appended,
             )
         )
         if failure is not None:
@@ -825,42 +822,61 @@ class MessageHandler:
             )
         return None
 
-    async def _submit_candidate_standalone(
+    async def _append_conversation_message(
         self,
-        *,
+        message: MessageSchema,
         request: DecisionRequest,
-        group_id: str,
-    ) -> str | None:
-        """Submit one non-chat/ban candidate without claiming chat handoff."""
-        if not effect_business_admitted(group_id=group_id):
+        *,
+        memory_candidate: bool,
+    ) -> bool | None:
+        """把一条 ``memory_candidate=True`` 的合格群消息并入群对话缓冲。
+
+        TSK-224：替代旧单条 ``candidate:`` 即时提交。本写入不触达 Hindsight
+        HTTP，也不要求写入回执——编排器未就绪或 Redis 写入失败只记一条不含
+        正文与凭据的安全诊断并返回 ``False``，绝不中断主聊天回复。
+
+        ``memory_candidate=False``（``silent + noise``）不入缓冲并返回
+        ``None``，与“已尝试写入但失败”严格区分。
+        """
+        if not memory_candidate:
             return None
+        orchestrator = self._conversation_orchestrator()
+        if orchestrator is None:
+            logger.debug(
+                "[KomariChat] 记忆对话片段编排器未就绪，本次不入缓冲: group={} message={}",
+                message.group_id,
+                message.message_id,
+            )
+            return False
         try:
-            async with self.hindsight_memory.open_session() as recall_session:
-                await self._retain_candidate(request, recall_session)
+            return await orchestrator.append_group_message(
+                group_id=message.group_id,
+                message_id=message.message_id,
+                user_id=message.user_id,
+                nickname=message.user_nickname,
+                body=message.content,
+                timestamp=message.timestamp,
+                image_present=request.target.image_present,
+                image_description=request.target.image_description,
+                references=request.target.reference_ids,
+                reference_excerpt=build_reference_excerpt(request),
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            code = _memory_failure_code(exc)
-            logger.debug("[KomariChat] memory candidate stopped: reason={}", code)
-            return code
-        return None
+            # 安全诊断：只记异常类型，不记正文、引用摘录、群号原文或凭据。
+            logger.warning(
+                "[KomariChat] 记忆对话片段入缓冲失败: error={}",
+                type(exc).__name__,
+            )
+            return False
 
-    async def _retain_candidate(
-        self,
-        request: DecisionRequest,
-        recall_session: HindsightRecallSession,
-    ) -> None:
-        """Freeze and submit one candidate through the active task session."""
-        retain_request = build_candidate_retain_request(
-            request=request,
-            target_fingerprint=recall_session.target_fingerprint,
-        )
-        await recall_session.retain(
-            retain_request,
-            submission_guard=lambda: effect_business_admitted(
-                group_id=request.event.group_id
-            ),
-        )
+    def _conversation_orchestrator(self) -> ConversationFlushOrchestrator | None:
+        """返回注入的编排器；未注入时回落本进程当前登记的实例。"""
+        injected = getattr(self, "_conversation_flush", None)
+        if injected is not None:
+            return injected
+        return get_conversation_flush_orchestrator()
 
     @staticmethod
     def _attempt_reason(
@@ -1156,8 +1172,9 @@ class MessageHandler:
         """Run the read/generate core with a supplied task memory session.
 
         Ordinary chat supplies its candidate session; standalone debug opens
-        its own session. Annotate the result from that same active session,
-        never from model arguments or a later configuration read.
+        its own session. The session stays open for the whole generation but no
+        remote memory target is annotated onto the result: a confirmed delivery
+        later merges the reply into the group's own conversation segment.
         """
         try:
             if not effect_business_admitted(group_id=message.group_id):
@@ -1168,7 +1185,7 @@ class MessageHandler:
                     active_session = await session_stack.enter_async_context(
                         self.hindsight_memory.open_session()
                     )
-                reply_result = await self._generate_reply_with_session(
+                return await self._generate_reply_with_session(
                     message=message,
                     recent_messages=recent_messages,
                     image_urls=image_urls,
@@ -1179,10 +1196,6 @@ class MessageHandler:
                     bot_nickname=bot_nickname,
                     caller_is_superuser=caller_is_superuser,
                     recall_session=active_session,
-                )
-                return replace(
-                    reply_result,
-                    hindsight_target_fingerprint=active_session.target_fingerprint,
                 )
         except Exception:
             # TSK-196/TSK-200：委托核心的敏感图片 locals 已由其单点安全抛出点
@@ -1452,23 +1465,6 @@ class MessageHandler:
                     ),
                 )
 
-            hindsight_target_fingerprint = reply_result.hindsight_target_fingerprint
-            if not hindsight_target_fingerprint:
-                logger.warning(
-                    "[KomariChat] 回复缺少 Hindsight 目标指纹，按生成失败处理"
-                )
-                return (
-                    None,
-                    stored,
-                    ReplyFailureInfo(
-                        stage="generate",
-                        error_type="HindsightTargetFingerprintMissingError",
-                        summary="回复缺少 Hindsight 目标指纹",
-                        request_trace_id=request_trace_id,
-                        reaction_sent=reaction_sent,
-                    ),
-                )
-
             # === 生成完成：内联一次续租裁决，成功后才移交窄凭据 ===
             if lease is not None:
                 try:
@@ -1523,7 +1519,6 @@ class MessageHandler:
                 fulfillment_id=self._reply_fulfillment_id(message),
                 request_trace_id=request_trace_id,
                 reply_timestamp=time.time(),
-                hindsight_target_fingerprint=hindsight_target_fingerprint,
                 proactive_reservation_id=reservation_id,
                 proactive_handoff=handoff,
                 reaction_sent=reaction_sent,

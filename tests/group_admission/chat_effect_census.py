@@ -61,9 +61,9 @@ CHAT_EFFECT_CENSUS: tuple[ChatEffectRow, ...] = (
     ),
     _E(
         "group_admission.effect.chat.memory_candidate",
-        "MessageHandler._retain_candidate",
+        "ConversationFlushOrchestrator._submit",
         "hindsight_retain_http",
-        "komari_chat/handlers/message_handler.py",
+        "komari_chat/services/conversation_flush.py",
     ),
     _E(
         "group_admission.effect.chat.group_read",

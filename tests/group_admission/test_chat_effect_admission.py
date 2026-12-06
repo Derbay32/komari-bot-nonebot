@@ -240,6 +240,7 @@ async def test_fixed_failure_text_restricted_not_notified(
     failure = SimpleNamespace(
         stage="generate",
         error_type="SomeError",
+        error_code=None,
         summary="x",
         request_trace_id="chat-1",
         reaction_sent=True,
@@ -261,40 +262,58 @@ async def test_fixed_failure_text_restricted_not_notified(
 
 # ---------------------------------------------------------------------------
 # 记忆候选写入（chat.memory_candidate）
+#
+# TSK-224 / ADR-0025：记忆候选不再由聊天入口即时提交，而是先入群对话缓冲，
+# 由后台片段刷盘编排器在提交 Hindsight 前复查来源群准入（ADR-0014）。
 # ---------------------------------------------------------------------------
 
 
-class _GuardOnlyRetainSession:
-    """只暴露 chat 编排传入的同步 BUSINESS guard，不触达 SDK。"""
+class _ForbiddenMemoryService:
+    """受限候选不得提交：一旦被要求打开记忆会话即视为准入失败。"""
 
-    target_fingerprint = "a" * 64
-
-    def __init__(self) -> None:
-        self.guard_results: list[bool] = []
-        self.source_ids: list[str] = []
-
-    async def retain(self, request: Any, *, submission_guard: Any) -> None:
-        self.source_ids.append(request.source_id)
-        self.guard_results.append(submission_guard())
+    def open_session(self) -> Any:
+        raise AssertionError("受限候选不得提交 Hindsight retain")  # noqa: TRY003
 
 
 async def test_memory_candidate_restricted_blocks_retain(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """chat.memory_candidate：受限时 retain 前只得到 False BUSINESS guard。"""
-    from tests.komari_decision.jev_test_support import make_request
+    """chat.memory_candidate：受限群在提交前被拒并原子清空该群本地缓冲。"""
+    from komari_bot.plugins.komari_chat.services.conversation_flush import (
+        ConversationFlushOrchestrator,
+    )
+    from komari_bot.plugins.komari_chat.services.conversation_segment_store import (
+        ConversationSegmentStore,
+    )
+    from tests.komari_chat.conversation_segment_support import LuaSemanticRedis
 
     scripted = ScriptedAdjudicate("restricted")
     install_scripted_adjudicate(monkeypatch, scripted)
-    session = _GuardOnlyRetainSession()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+
+    clock = [1_800_000_000.0]
+    group_id = str(GROUP_ID)
+    store = ConversationSegmentStore(LuaSemanticRedis(), clock=lambda: clock[0])
+    diagnostics: list[Any] = []
+    orchestrator = ConversationFlushOrchestrator(
+        store=store,
+        memory_getter=cast("Any", lambda: _ForbiddenMemoryService()),
+        clock=lambda: clock[0],
+        diagnostic_sink=diagnostics.append,
     )
 
-    await handler._retain_candidate(make_request(), cast("Any", session))
-
-    assert scripted.calls != [], "chat.memory_candidate 前未调用 adjudicate"
-    assert session.guard_results == [False], (
-        "chat.memory_candidate 在受限准入下仍提交了 retain"
+    await orchestrator.append_group_message(
+        group_id=group_id,
+        message_id="900001",
+        user_id="67890",
+        nickname="群友",
+        body="机密正文",
+        timestamp=clock[0],
     )
-    assert session.source_ids and session.source_ids[0].startswith("candidate:")
+    await store.seal_due(group_id, now=clock[0], force=True)
+    await orchestrator.run_once()
+
+    assert scripted.calls != [], "chat.memory_candidate 提交前未调用 adjudicate"
+    assert await store.sealed_groups() == (), "受限群已封口片段未被清空"
+    assert await store.queue_length(group_id) == 0, "受限群本地缓冲未被原子清空"
+    assert [d.code for d in diagnostics] == ["admission_revoked"]
+    assert "机密正文" not in repr(diagnostics)

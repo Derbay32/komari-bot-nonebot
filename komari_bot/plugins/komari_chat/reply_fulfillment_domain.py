@@ -19,7 +19,6 @@ COMMITMENT_TYPES: tuple[str, ...] = (
     "proactive_reply_confirmation",
     "favorability_adjustment",
     "assistant_reply_history",
-    "hindsight_memory",
 )
 
 # 承诺固定顺序的唯一权威定义（由 COMMITMENT_TYPES 推导）：仓储模块
@@ -118,12 +117,18 @@ class FavorabilityAdjustmentPayload:
 
 @dataclass(frozen=True, slots=True)
 class AssistantReplyHistoryPayload:
-    """角色回复历史承诺的固定载荷。"""
+    """角色回复历史承诺的固定载荷。
+
+    ``reply_to_message_id`` 是回复链的最小引用标识：确认送达后角色回复并入
+    群对话片段时用它标注回复对象。它只是可选提示，升级前冻结的存量载荷
+    缺失该字段时取 ``None``，绝不因此拒绝执行。
+    """
 
     group_id: str
     bot_nickname: str
     reply_content: str
     reply_timestamp: float
+    reply_to_message_id: str | None = None
 
     def __post_init__(self) -> None:
         _require_text(self.group_id, "group_id")
@@ -134,6 +139,8 @@ class AssistantReplyHistoryPayload:
             "reply_timestamp",
             _require_finite_float(self.reply_timestamp, "reply_timestamp"),
         )
+        if self.reply_to_message_id is not None:
+            _require_text(self.reply_to_message_id, "reply_to_message_id")
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -141,58 +148,20 @@ class AssistantReplyHistoryPayload:
             "bot_nickname": self.bot_nickname,
             "reply_content": self.reply_content,
             "reply_timestamp": self.reply_timestamp,
+            "reply_to_message_id": self.reply_to_message_id,
         }
-
-
-@dataclass(frozen=True, slots=True)
-class HindsightMemoryPayload:
-    """Hindsight 送达记忆承诺的固定载荷。
-
-    只保存一份不可变的规范化 JSON 文本（``HindsightRetainRequest.to_json``
-    的规范序列化），不在这里复制 SDK 请求 schema、不 import 记忆插件、
-    也不在准备阶段之外重建正文。真实请求由履约准备边界构造，并在承诺
-    执行边界经 ``HindsightRetainRequest.from_json`` 严格重建；任一校验
-    失败都按 ``invalid_payload`` 永久处置，绝不触达 SDK。
-    """
-
-    request: str
-
-    def __post_init__(self) -> None:
-        _require_text(self.request, "request")
-        try:
-            decoded = json.loads(self.request)
-        except (TypeError, ValueError):
-            msg = "request 必须是规范化 JSON 对象文本"
-            raise ValueError(msg) from None
-        if not isinstance(decoded, dict):
-            msg = "request 必须是规范化 JSON 对象文本"
-            raise TypeError(msg)
-        canonical = json.dumps(
-            decoded,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        if canonical != self.request:
-            msg = "request 必须是规范化 JSON 对象文本"
-            raise ValueError(msg)
-
-    def to_json(self) -> dict[str, Any]:
-        return {"request": self.request}
 
 
 CommitmentPayload = (
     ProactiveReplyConfirmationPayload
     | FavorabilityAdjustmentPayload
     | AssistantReplyHistoryPayload
-    | HindsightMemoryPayload
 )
 
 _COMMITMENT_PAYLOAD_TYPES: dict[str, type[Any]] = {
     "proactive_reply_confirmation": ProactiveReplyConfirmationPayload,
     "favorability_adjustment": FavorabilityAdjustmentPayload,
     "assistant_reply_history": AssistantReplyHistoryPayload,
-    "hindsight_memory": HindsightMemoryPayload,
 }
 
 
@@ -260,10 +229,9 @@ class ReplyFulfillmentDraft:
         required_types = {
             "favorability_adjustment",
             "assistant_reply_history",
-            "hindsight_memory",
         }
         if not required_types.issubset(commitment_types):
-            msg = "commitments 必须包含好感度调整、角色回复历史与 Hindsight 记忆"
+            msg = "commitments 必须包含好感度调整与角色回复历史"
             raise ValueError(msg)
         if len(commitment_types) != len(set(commitment_types)):
             msg = "commitments 不能包含重复承诺类型"
@@ -427,7 +395,6 @@ __all__ = [
     "AssistantReplyHistoryPayload",
     "CommitmentPayload",
     "FavorabilityAdjustmentPayload",
-    "HindsightMemoryPayload",
     "ProactiveReplyConfirmationPayload",
     "ReplyCommitmentInput",
     "ReplyFulfillmentConflictError",

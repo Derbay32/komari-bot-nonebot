@@ -94,7 +94,6 @@ def test_pending_reply_round_trips_fulfillment_id_value() -> None:
             content="回复正文",
             favorability_delta=1,
             favorability_reason="正常互动",
-            hindsight_target_fingerprint="a" * 64,
         ),
         force_reply=False,
         bot_nickname="小鞠",
@@ -105,6 +104,5 @@ def test_pending_reply_round_trips_fulfillment_id_value() -> None:
         request_trace_id="chat-message-1",
         reply_timestamp=2.0,
         proactive_reservation_id="reservation-1",
-        hindsight_target_fingerprint="a" * 64,
     )
     assert pending_reply.fulfillment_id == fulfillment_id

@@ -106,6 +106,14 @@ async def test_chat_ban_stores_message_without_attempting_reply(
     memory = FakeHindsightMemory()
     handler.hindsight_memory = memory  # type: ignore[assignment]
     handler.decision_engine = SimpleNamespace()  # type: ignore[assignment]
+    appended: list[dict[str, Any]] = []
+
+    class _Orchestrator:
+        async def append_group_message(self, **kwargs: Any) -> bool:
+            appended.append(kwargs)
+            return True
+
+    handler._conversation_flush = _Orchestrator()  # type: ignore[assignment]
     decisions: list[dict[str, object]] = []
 
     async def fail_attempt_reply(**_kwargs: object) -> Any:
@@ -133,8 +141,10 @@ async def test_chat_ban_stores_message_without_attempting_reply(
 
     assert result is None
     assert len(redis.pushed_messages) == 1
-    # 分类与合格原文保存继续；聊天封禁仍提交一次候选，但绝不生成或交接。
-    assert len(memory.retain_calls) == 1
+    # 分类、合格原文保存与群对话缓冲继续；聊天封禁绝不生成或交接。
+    assert len(appended) == 1
+    assert appended[0]["message_id"] == str(_Event.message_id)
+    assert memory.open_calls == 0
     assert redis.pushed_messages[0].content == "@小鞠 你好"
     assert decisions[0]["reply_action"] == "blocked_by_user_ban"
     assert decisions[0]["status"] == "success"

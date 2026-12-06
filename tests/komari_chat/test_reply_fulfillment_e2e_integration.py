@@ -24,7 +24,6 @@ TSK-101 补齐发送前恢复路径的真实组件证据缺口：既有 3 个用
 
 from __future__ import annotations
 
-import asyncio
 import os
 from contextlib import asynccontextmanager, suppress
 from importlib import import_module
@@ -66,8 +65,8 @@ from komari_bot.plugins.user_data.orm_models import (
     UserFavorabilityAdjustmentLedgerRow,
     UserFavorabilityRow,
 )
-from tests.komari_chat.hindsight_commitment_support import (
-    HindsightServiceDouble,
+from tests.komari_chat.fulfillment_commitment_support import (
+    ConversationOrchestratorDouble,
 )
 
 if TYPE_CHECKING:
@@ -179,14 +178,16 @@ class _E2EStack:
         self.proactive = reservation_service
         self.config = config
         self.repository = ReplyFulfillmentRepository(pool)
-        self.hindsight = HindsightServiceDouble()
+        # 群对话缓冲替身：真实片段缓冲/刷盘链路由 TSK-223/225 专用测试覆盖，
+        # 本文件只验收「已确认送达回复并入一次」的履约侧事实。
+        self.buffer = ConversationOrchestratorDouble()
         self.commitments = ReplyCommitmentWorkflow(
             repository=self.repository,
             redis=redis_manager,
             proactive_reservation=reservation_service,
             user_data=user_data,
             config_getter=lambda: config,
-            hindsight_memory=self.hindsight,
+            conversation_orchestrator_getter=lambda: self.buffer,
         )
         self.alerts = ReplyFulfillmentAlertService(
             repository=self.repository,
@@ -331,7 +332,6 @@ def _pending_reply(
     reservation_id: str | None = None,
     group_id: str = _E2E_GROUP_ID,
     user_id: str = _E2E_USER_ID,
-    target_fingerprint: str = "a" * 64,
 ) -> Any:
     fulfillment_id = build_reply_fulfillment_id(
         group_id=group_id,
@@ -354,7 +354,6 @@ def _pending_reply(
             content="端到端角色回复",
             favorability_delta=5,
             favorability_reason="端到端互动",
-            hindsight_target_fingerprint=target_fingerprint,
         ),
         force_reply=False,
         bot_nickname="小鞠",
@@ -370,7 +369,6 @@ def _pending_reply(
             else (handoff.reservation_id if handoff is not None else None)
         ),
         proactive_handoff=handoff,
-        hindsight_target_fingerprint=target_fingerprint,
     )
 
 
@@ -477,8 +475,11 @@ async def test_e2e_delivered_reply_full_lifecycle(
                 "proactive_reply_confirmation": "COMPLETED",
                 "favorability_adjustment": "COMPLETED",
                 "assistant_reply_history": "COMPLETED",
-                "hindsight_memory": "COMPLETED",
             }
+            assert [item["fulfillment_id"] for item in stack.buffer.appends] == [
+                fulfillment_id
+            ]
+            assert stack.buffer.appends[0]["references"] == (f"message-{run_id}",)
             # 子项载荷已最小化
             async with stack.pool.acquire() as connection:
                 non_null_payloads = await connection.fetchval(
@@ -575,25 +576,26 @@ async def test_e2e_delivered_reply_full_lifecycle(
             await _cleanup_rows(stack.pool, [fulfillment_id])
             await _cleanup_favorability(f"{fulfillment_id}:favorability")
             await stack.redis_client.delete(
+                RedisKeys.buffer(_E2E_GROUP_ID),
                 *_evidence_keys(fulfillment_id),
                 f"komari_chat:proactive:cd:{_E2E_GROUP_ID}",
                 f"komari_chat:proactive:slots:{_E2E_GROUP_ID}",
             )
 
 
-@pytest.mark.parametrize(
-    ("delivery_result", "expected_state"),
-    [
-        ("pending_confirmation", "PENDING_CONFIRMATION"),
-        ("not_delivered", "NOT_DELIVERED"),
-    ],
-)
-async def test_e2e_unconfirmed_delivery_never_retains_or_runs_commitments(
+@pytest.mark.asyncio
+async def test_e2e_buffer_failure_retries_the_merge_without_resending_or_duplicating(
     monkeypatch: pytest.MonkeyPatch,
-    delivery_result: str,
-    expected_state: str,
 ) -> None:
-    """TSK-195: pending/unknown and definitive failure write no memory effect."""
+    """TSK-225: a buffer (Redis) failure keeps the obligation and backfills once.
+
+    The reply is already merged into the recent-context buffer once; the
+    group conversation segment write fails, the commitment backs off, and the
+    retry backfills the same idempotent entry without resending the platform
+    message or duplicating the recent-context message.
+    """
+    from redis.exceptions import RedisError
+
     run_id = uuid4().hex
     fulfillment_id = build_reply_fulfillment_id(
         group_id=_E2E_GROUP_ID,
@@ -602,256 +604,65 @@ async def test_e2e_unconfirmed_delivery_never_retains_or_runs_commitments(
     )
     async with _stack(monkeypatch) as stack:
         try:
+            await stack.redis_client.delete(RedisKeys.buffer(_E2E_GROUP_ID))
+            stack.buffer.error = RedisError("片段缓冲暂不可用")
 
             async def _send(_pending: object) -> ReplyDeliveryResult:
-                return getattr(ReplyDeliveryResult, delivery_result)()
+                return ReplyDeliveryResult.delivered(
+                    platform_message_id=f"platform-{run_id}"
+                )
 
             pending = _pending_reply(run_id, handoff=None)
-            buffer_before = await cast(
+            assert await stack.workflow.fulfill(pending, send_reply=_send) is True
+            states = await _commitment_states(stack.pool, fulfillment_id)
+            assert states["assistant_reply_history"] == "RETRY_WAIT"
+            assert states["favorability_adjustment"] == "COMPLETED"
+            assert len(stack.buffer.appends) == 1
+            buffer_length_after_history = await cast(
                 "Awaitable[int]",
                 stack.redis_client.llen(RedisKeys.buffer(_E2E_GROUP_ID)),
             )
-            assert await stack.workflow.fulfill(pending, send_reply=_send) is False
+            assert buffer_length_after_history == 1, "近期上下文只写入一次"
 
             async with stack.pool.acquire() as connection:
-                parent = await connection.fetchrow(
+                await connection.execute(
                     """
-                    SELECT delivery_state, completed_at, reply_content
-                    FROM komari_chat_reply_fulfillments
-                    WHERE fulfillment_id = $1
+                    UPDATE komari_chat_reply_fulfillment_commitments
+                    SET next_retry_at = NOW() - INTERVAL '1 second'
+                    WHERE fulfillment_id = $1 AND state = 'RETRY_WAIT'
                     """,
                     fulfillment_id,
                 )
-                children = await connection.fetch(
-                    """
-                    SELECT commitment_type, state,
-                           jsonb_typeof(payload) AS payload_type
-                    FROM komari_chat_reply_fulfillment_commitments
-                    WHERE fulfillment_id = $1
-                    ORDER BY commitment_type
-                    """,
-                    fulfillment_id,
-                )
-            assert parent is not None
-            assert parent["delivery_state"] == expected_state
-            assert parent["completed_at"] is None
-            child_state = {str(row["commitment_type"]): row for row in children}
-            assert "hindsight_memory" in child_state
-            assert child_state["hindsight_memory"]["state"] == "PENDING"
-            if expected_state == "PENDING_CONFIRMATION":
-                assert parent["reply_content"] == "端到端角色回复"
-                assert child_state["hindsight_memory"]["payload_type"] == "object"
-            else:
-                assert parent["reply_content"] is None
-                assert child_state["hindsight_memory"]["payload_type"] is None
-            assert all(row["state"] != "COMPLETED" for row in children)
-            assert stack.hindsight.open_calls == []
-            assert stack.hindsight.retain_calls == []
+            stack.buffer.error = None
+            resent: list[object] = []
+
+            async def _sender(_reply: object) -> ReplyDeliveryResult:
+                resent.append(_reply)
+                return ReplyDeliveryResult.delivered("unexpected")
+
+            restarted = _restarted_workflow(
+                stack,
+                {("bot-e2e", "onebot.v11"): _sender},
+            )
+            await restarted.recover_pending()
+
+            states = await _commitment_states(stack.pool, fulfillment_id)
+            assert set(states.values()) == {"COMPLETED"}
+            assert len(stack.buffer.appends) == 2, "重试补写一次片段缓冲"
+            assert (
+                stack.buffer.appends[0]["fulfillment_id"]
+                == stack.buffer.appends[1]["fulfillment_id"]
+                == fulfillment_id
+            )
+            assert resent == [], "承诺重试绝不重发平台内容"
             assert (
                 await cast(
                     "Awaitable[int]",
                     stack.redis_client.llen(RedisKeys.buffer(_E2E_GROUP_ID)),
                 )
-                == buffer_before
+                == buffer_length_after_history
             )
         finally:
-            await _cleanup_rows(stack.pool, [fulfillment_id])
-            await _cleanup_favorability(f"{fulfillment_id}:favorability")
-            await stack.redis_client.delete(
-                RedisKeys.buffer(_E2E_GROUP_ID),
-                *_evidence_keys(fulfillment_id),
-            )
-
-
-async def test_e2e_memory_recovery_reuses_frozen_request_and_never_resends(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """TSK-195: a lost retain acknowledgement retries the same IDs, no resend."""
-    from komari_bot.plugins.komari_memory.services.hindsight_service import (
-        HindsightUnavailableError,
-    )
-
-    run_id = uuid4().hex
-    fulfillment_id = build_reply_fulfillment_id(
-        group_id=_E2E_GROUP_ID,
-        trigger_message_id=f"message-{run_id}",
-        trigger_user_id=_E2E_USER_ID,
-    )
-    async with _stack(monkeypatch) as stack:
-        try:
-            stack.hindsight.retain_error = HindsightUnavailableError("request_timeout")
-
-            async def _send(_pending: object) -> ReplyDeliveryResult:
-                return ReplyDeliveryResult.delivered(
-                    platform_message_id=f"platform-{run_id}"
-                )
-
-            pending = _pending_reply(run_id, handoff=None)
-            assert await stack.workflow.fulfill(pending, send_reply=_send) is True
-            states = await _commitment_states(stack.pool, fulfillment_id)
-            assert states["hindsight_memory"] == "RETRY_WAIT"
-            assert states["assistant_reply_history"] == "COMPLETED"
-            assert len(stack.hindsight.retain_calls) == 1
-            first = stack.hindsight.retain_calls[0]
-
-            async with stack.pool.acquire() as connection:
-                await connection.execute(
-                    """
-                    UPDATE komari_chat_reply_fulfillment_commitments
-                    SET next_retry_at = NOW() - INTERVAL '1 second'
-                    WHERE fulfillment_id = $1 AND state = 'RETRY_WAIT'
-                    """,
-                    fulfillment_id,
-                )
-            stack.hindsight.retain_error = None
-            resent: list[object] = []
-
-            async def _sender(_reply: object) -> ReplyDeliveryResult:
-                resent.append(_reply)
-                return ReplyDeliveryResult.delivered("unexpected")
-
-            restarted = _restarted_workflow(
-                stack,
-                {("bot-e2e", "onebot.v11"): _sender},
-            )
-            await restarted.recover_pending()
-
-            states = await _commitment_states(stack.pool, fulfillment_id)
-            assert set(states.values()) == {"COMPLETED"}
-            assert len(stack.hindsight.retain_calls) == 2
-            second = stack.hindsight.retain_calls[1]
-            assert second.source_id == first.source_id
-            assert second.document_id == first.document_id
-            assert second.operation_id == first.operation_id
-            assert second.payload_sha256 == first.payload_sha256
-            assert resent == []
-        finally:
-            await _cleanup_rows(stack.pool, [fulfillment_id])
-            await _cleanup_favorability(f"{fulfillment_id}:favorability")
-            await stack.redis_client.delete(
-                RedisKeys.buffer(_E2E_GROUP_ID),
-                *_evidence_keys(fulfillment_id),
-            )
-
-
-async def test_e2e_actual_hindsight_service_retries_identical_sdk_envelope_without_resend(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """TSK-195: real caller, doubled official SDK; lost ack retries same envelope."""
-    from komari_bot.plugins.komari_memory.services import (
-        hindsight_service as hindsight_service_module,
-    )
-    from tests.komari_memory.test_hindsight_retain import (
-        BANK_ID,
-        _FakeBackend,
-        _receipt,
-    )
-
-    base_url = "https://hindsight.invalid"
-    api_key = "local-test-key-not-real"
-    target_fingerprint = hindsight_service_module.derive_target_fingerprint(
-        base_url=base_url,
-        bank_id=BANK_ID,
-    )
-
-    backend = _FakeBackend()
-    retain_envelopes: list[dict[str, Any]] = []
-
-    async def _retain(_client: Any, kwargs: dict[str, Any]) -> Any:
-        retain_envelopes.append(dict(kwargs))
-        if len(retain_envelopes) == 1:
-            raise TimeoutError
-        return _receipt(
-            bank_id=str(kwargs["bank_id"]),
-            operation_id=str(kwargs["operation_id"]),
-        )
-
-    backend.retain_handler = _retain
-
-    async def _hindsight_config() -> SimpleNamespace:
-        return SimpleNamespace(
-            hindsight_base_url=base_url,
-            hindsight_api_key=api_key,
-            hindsight_bank_id=BANK_ID,
-            hindsight_request_timeout_seconds=5.0,
-            hindsight_recovery_interval_seconds=0.01,
-        )
-
-    service = hindsight_service_module.HindsightMemoryService(
-        config_getter=_hindsight_config,
-    )
-    monkeypatch.setattr(
-        hindsight_service_module,
-        "_build_client",
-        lambda _settings: backend.build_client(),
-    )
-
-    run_id = uuid4().hex
-    fulfillment_id = build_reply_fulfillment_id(
-        group_id=_E2E_GROUP_ID,
-        trigger_message_id=f"message-{run_id}",
-        trigger_user_id=_E2E_USER_ID,
-    )
-    async with _stack(monkeypatch) as stack:
-        stack.commitments.hindsight_memory = service
-        try:
-            sent: list[object] = []
-
-            async def _send(_pending: object) -> ReplyDeliveryResult:
-                sent.append(_pending)
-                return ReplyDeliveryResult.delivered(
-                    platform_message_id=f"platform-{run_id}"
-                )
-
-            pending = _pending_reply(
-                run_id,
-                handoff=None,
-                target_fingerprint=target_fingerprint,
-            )
-            assert await stack.workflow.fulfill(pending, send_reply=_send) is True
-
-            states = await _commitment_states(stack.pool, fulfillment_id)
-            assert states["favorability_adjustment"] == "COMPLETED"
-            assert states["assistant_reply_history"] == "COMPLETED"
-            assert states["hindsight_memory"] == "RETRY_WAIT"
-            assert len(retain_envelopes) == 1
-            assert len(sent) == 1
-
-            calls_after_first = list(backend.calls)
-            await asyncio.sleep(0.2)
-            assert backend.calls == calls_after_first, "no background polling"
-
-            async with stack.pool.acquire() as connection:
-                await connection.execute(
-                    """
-                    UPDATE komari_chat_reply_fulfillment_commitments
-                    SET next_retry_at = NOW() - INTERVAL '1 second'
-                    WHERE fulfillment_id = $1 AND state = 'RETRY_WAIT'
-                    """,
-                    fulfillment_id,
-                )
-            resent: list[object] = []
-
-            async def _sender(_reply: object) -> ReplyDeliveryResult:
-                resent.append(_reply)
-                return ReplyDeliveryResult.delivered("unexpected")
-
-            restarted = _restarted_workflow(
-                stack,
-                {("bot-e2e", "onebot.v11"): _sender},
-            )
-            await restarted.recover_pending()
-
-            states = await _commitment_states(stack.pool, fulfillment_id)
-            assert set(states.values()) == {"COMPLETED"}
-            assert len(retain_envelopes) == 2
-            assert retain_envelopes[0] == retain_envelopes[1]
-            assert retain_envelopes[0]["retain_async"] is True
-            assert retain_envelopes[0]["bank_id"] == BANK_ID
-            assert len(sent) == 1
-            assert resent == []
-        finally:
-            await service.close()
             await _cleanup_rows(stack.pool, [fulfillment_id])
             await _cleanup_favorability(f"{fulfillment_id}:favorability")
             await stack.redis_client.delete(
@@ -901,7 +712,6 @@ async def test_e2e_unresolved_fulfillment_keeps_persistent_evidence(
             states = await _commitment_states(stack.pool, fulfillment_id)
             assert states["favorability_adjustment"] == "RETRY_WAIT"
             assert states["assistant_reply_history"] == "COMPLETED"
-            assert states["hindsight_memory"] == "COMPLETED"
             assert "proactive_reply_confirmation" not in states
 
             # 证据键持久：即使超过任何旧固定 TTL 窗口也不会自动消失
@@ -911,7 +721,7 @@ async def test_e2e_unresolved_fulfillment_keeps_persistent_evidence(
                 "Awaitable[int]",
                 stack.redis_client.llen(RedisKeys.buffer(_E2E_GROUP_ID)),
             )
-            retain_before = len(stack.hindsight.retain_calls)
+            appends_before = len(stack.buffer.appends)
 
             # 恢复：好感度补兑现；已完成两项由证据键幂等跳过
             async with stack.pool.acquire() as connection:
@@ -934,7 +744,7 @@ async def test_e2e_unresolved_fulfillment_keeps_persistent_evidence(
                 )
                 == buffer_before
             )
-            assert len(stack.hindsight.retain_calls) == retain_before == 1
+            assert len(stack.buffer.appends) == appends_before == 1
             score = await stack.user_data.get_user_favorability(_E2E_USER_ID)
             assert score.favorability == 105
         finally:
@@ -1121,13 +931,12 @@ async def test_e2e_recovery_after_prepare_crash_resends_and_advances_all_commitm
             assert parent["reply_content"] is None
             assert parent["platform_message_id"] == f"platform-{run_id}"
 
-            # 四项承诺全部推进（复用既有 e2e 断言方式）
+            # 三项承诺全部推进（复用既有 e2e 断言方式）
             states = await _commitment_states(stack.pool, fulfillment_id)
             assert states == {
                 "proactive_reply_confirmation": "COMPLETED",
                 "favorability_adjustment": "COMPLETED",
                 "assistant_reply_history": "COMPLETED",
-                "hindsight_memory": "COMPLETED",
             }
             (ai_key,) = _evidence_keys(fulfillment_id)
             assert await stack.redis_client.ttl(ai_key) == -1
@@ -1555,7 +1364,7 @@ async def test_e2e_recovery_expiration_releases_real_reservation_and_minimizes_p
             assert parent["send_started_at"] is None
             assert parent["not_delivered_at"] is not None
             assert parent["reply_content"] is None
-            assert len(children) == 4
+            assert len(children) == 3
             assert all(str(row["state"]) == "PENDING" for row in children)
             assert all(row["payload"] is None for row in children)
 

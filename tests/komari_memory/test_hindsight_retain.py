@@ -60,6 +60,7 @@ def _request(
     content: str = CONTENT,
     timestamp: datetime | None = None,
     metadata: Mapping[str, str] | None = None,
+    context: str | None = None,
 ) -> HindsightRetainRequest:
     resolved_target = TARGET if target_fingerprint is None else target_fingerprint
     return HindsightRetainRequest.create(
@@ -68,6 +69,7 @@ def _request(
         content=content,
         timestamp=timestamp,
         metadata={} if metadata is None else metadata,
+        context=context,
     )
 
 
@@ -95,22 +97,24 @@ def test_serialized_shape_identity_and_source_preserving_change_detection() -> N
         "content",
         "timestamp",
         "metadata",
+        "context",
     }
-    assert serialized["version"] == 1
+    assert serialized["version"] == 2
     assert serialized["target_fingerprint"] == TARGET
     assert serialized["source_id"] == SOURCE_ID
     assert serialized["content"] == CONTENT
     assert serialized["timestamp"] == "2026-01-02T03:04:05.123456Z"
     assert serialized["metadata"] == {"speaker": "小鞠", "topic": "旅行"}
+    assert serialized["context"] is None
 
-    expected_document_id = "komari-online-v1-" + _digest(
+    expected_document_id = "komari-online-v2-" + _digest(
         {"target_fingerprint": TARGET, "source_id": SOURCE_ID}
     )
     expected_payload_sha256 = _digest(serialized)
     expected_operation_id = str(
         uuid.uuid5(
             uuid.NAMESPACE_URL,
-            "komari:hindsight:retain:v1:"
+            "komari:hindsight:retain:v2:"
             f"{TARGET}:{expected_document_id}:{expected_payload_sha256}",
         )
     )
@@ -143,10 +147,38 @@ def test_serialized_shape_identity_and_source_preserving_change_detection() -> N
     assert other_source.document_id != request.document_id
 
 
+def test_context_change_alters_payload_and_operation_identity() -> None:
+    timestamp = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    context = "来源群 10001；多人群聊。"
+    without_context = _request(timestamp=timestamp, metadata=BUSINESS_METADATA)
+    with_context = _request(
+        timestamp=timestamp,
+        metadata=BUSINESS_METADATA,
+        context=context,
+    )
+    changed_context = _request(
+        timestamp=timestamp,
+        metadata=BUSINESS_METADATA,
+        context=f"{context} 角色名：小鞠。",
+    )
+
+    assert without_context.document_id == with_context.document_id
+    assert without_context.document_id == changed_context.document_id
+    assert (without_context.payload_sha256, without_context.operation_id) != (
+        with_context.payload_sha256,
+        with_context.operation_id,
+    )
+    assert with_context.payload_sha256 != changed_context.payload_sha256
+    assert with_context.operation_id != changed_context.operation_id
+    assert with_context.to_json()["context"] == context
+    assert without_context.to_json()["context"] is None
+
+
 def test_round_trip_json_keeps_operation_identity_after_reconstruction() -> None:
     request = _request(
         timestamp=datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
         metadata={"speaker": "小鞠", "topic": "旅行"},
+        context="来源群 10001；多人群聊。",
     )
 
     serialized = request.to_json()
@@ -155,6 +187,7 @@ def test_round_trip_json_keeps_operation_identity_after_reconstruction() -> None
     )
 
     assert restored == request
+    assert restored.context == request.context
     assert restored.to_json() == serialized
     assert restored.document_id == request.document_id
     assert restored.payload_sha256 == request.payload_sha256
@@ -204,8 +237,17 @@ def test_from_json_rejects_missing_extra_or_noncanonical_fields() -> None:
     extra["unexpected"] = "value"
     cases.append(extra)
     wrong_version = dict(base)
-    wrong_version["version"] = 2
+    wrong_version["version"] = 1
     cases.append(wrong_version)
+    missing_context = dict(base)
+    missing_context.pop("context")
+    cases.append(missing_context)
+    blank_context = dict(base)
+    blank_context["context"] = "   "
+    cases.append(blank_context)
+    non_string_context = dict(base)
+    non_string_context["context"] = 1
+    cases.append(non_string_context)
     bool_version = dict(base)
     bool_version["version"] = True
     cases.append(bool_version)
@@ -283,6 +325,39 @@ def test_create_rejects_blank_or_malformed_identity_fields(
         HindsightRetainRequest.create(**arguments)  # type: ignore[arg-type]
     assert str(captured.value) == expected_message
     assert CONTENT not in str(captured.value)
+
+
+def test_context_defaults_to_none_and_stays_read_only() -> None:
+    assert _request().context is None
+    request = _request(context="来源群 10001；多人群聊。")
+    assert request.context == "来源群 10001；多人群聊。"
+    with pytest.raises((AttributeError, TypeError)):
+        cast("Any", request).context = "覆盖"
+
+
+def test_create_rejects_blank_or_non_string_context() -> None:
+    for context in ("", " ", "\t\n ", 1, object(), b"bytes", ["来源群"]):
+        with pytest.raises(ValueError) as captured:
+            HindsightRetainRequest.create(
+                target_fingerprint=TARGET,
+                source_id=SOURCE_ID,
+                content=CONTENT,
+                timestamp=None,
+                metadata={},
+                context=cast("str", context),
+            )
+        assert str(captured.value) == "context must be a non-blank string or None"
+        assert CONTENT not in str(captured.value)
+
+
+def test_create_rejects_nul_and_invalid_utf8_context_without_echoing_values() -> None:
+    sensitive = "context-secret-sentinel"
+    for context in (f"{sensitive}\x00tail", f"{sensitive}\ud800tail"):
+        with pytest.raises(ValueError) as captured:
+            _request(context=context)
+        message = str(captured.value)
+        assert message == "text must be valid UTF-8 without NUL characters"
+        assert sensitive not in message
 
 
 def test_create_rejects_naive_non_finite_or_non_datetime_timestamps() -> None:
@@ -365,7 +440,7 @@ def test_protocol_version_is_serialized_but_not_caller_controlled() -> None:
     constructor = cast("Any", HindsightRetainRequest)
     with pytest.raises(TypeError):
         constructor(
-            version=1,
+            version=2,
             target_fingerprint=TARGET,
             source_id=SOURCE_ID,
             content=CONTENT,
@@ -405,7 +480,7 @@ TARGET = hindsight_service.HindsightSettings.from_config(_config()).target_finge
 
 def _reserved_metadata(request: HindsightRetainRequest) -> dict[str, str]:
     return {
-        "komari_online_schema": "1",
+        "komari_online_schema": "2",
         "komari_online_source_id": request.source_id,
         "komari_online_payload_sha256": request.payload_sha256,
         "komari_online_operation_id": request.operation_id,
@@ -928,6 +1003,7 @@ async def test_retain_async_success_sends_exact_envelope_and_zero_operation_call
                             **BUSINESS_METADATA,
                             **_reserved_metadata(request),
                         },
+                        "update_mode": "replace",
                     }
                 ],
                 "document_id": request.document_id,
@@ -938,6 +1014,31 @@ async def test_retain_async_success_sends_exact_envelope_and_zero_operation_call
         assert backend.forbidden_calls == []
 
     assert backend.clients[-1].closed == 1
+    await service.close()
+
+
+async def test_retain_forwards_non_none_context_and_omits_absent_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _FakeBackend()
+    service = _service(monkeypatch, backend)
+    context = "来源群 10001；多人聊天；说话人格式为 昵称 (QQ:账号)。"
+    request = _request(
+        timestamp=datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
+        metadata=BUSINESS_METADATA,
+        context=context,
+    )
+
+    async with service.open_session() as session:
+        call_start = len(backend.calls)
+        await session.retain(request, submission_guard=_guard(backend))
+
+        retain_payloads = _call_payloads(backend, call_start, "retain")
+        assert len(retain_payloads) == 1
+        item = cast("dict[str, Any]", retain_payloads[0]["items"][0])
+        assert item["context"] == context
+        assert item["update_mode"] == "replace"
+
     await service.close()
 
 
@@ -978,6 +1079,36 @@ async def test_retain_accepts_existing_matching_document_without_new_submission(
         await session.retain(request, submission_guard=guard)
         assert _call_payloads(backend, structural_start, "bank") == []
         assert _call_payloads(backend, structural_start, "retain") == []
+
+    await service.close()
+
+
+async def test_retain_conflicts_when_only_the_context_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _FakeBackend()
+    service = _service(monkeypatch, backend)
+    original = _request(
+        metadata=BUSINESS_METADATA,
+        context="来源群 10001；多人群聊。",
+    )
+    changed_context = _request(
+        metadata=BUSINESS_METADATA,
+        context="来源群 10001；多人群聊。 角色名：小鞠。",
+    )
+    assert changed_context.document_id == original.document_id
+    assert changed_context.operation_id != original.operation_id
+    backend.document = _matching_document(original)
+
+    async with service.open_session() as session:
+        await session.retain(original, submission_guard=_guard(backend))
+        call_start = len(backend.calls)
+
+        with pytest.raises(hindsight_service.HindsightUnavailableError) as captured:
+            await session.retain(changed_context, submission_guard=_guard(backend))
+
+        assert captured.value.reason_code == "document_conflict"
+        assert _call_payloads(backend, call_start, "retain") == []
 
     await service.close()
 
@@ -1477,8 +1608,13 @@ async def test_successful_version_check_is_cached_only_within_the_session(
     await service.close()
 
 
+WIRE_CONTEXT = "来源群 10001；多人群聊；说话人标注为 昵称 (QQ:账号)。"
+
+
+@pytest.mark.parametrize("context", [None, WIRE_CONTEXT])
 async def test_real_pinned_sdk_wire_contract_for_async_retain(
     monkeypatch: pytest.MonkeyPatch,
+    context: str | None,
 ) -> None:
     requests: list[dict[str, Any]] = []
 
@@ -1588,6 +1724,7 @@ async def test_real_pinned_sdk_wire_contract_for_async_retain(
             target_fingerprint=settings.target_fingerprint,
             timestamp=datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC),
             metadata=BUSINESS_METADATA,
+            context=context,
         )
         service = hindsight_service.HindsightMemoryService(config_getter=config)
         async with service.open_session() as session:
@@ -1624,12 +1761,12 @@ async def test_real_pinned_sdk_wire_contract_for_async_retain(
                 },
                 "document_id": request.document_id,
                 "resolve_entities": True,
-                "context": None,
+                "context": context,
                 "entities": None,
                 "tags": None,
                 "observation_scopes": None,
                 "strategy": None,
-                "update_mode": None,
+                "update_mode": "replace",
             }
         ],
         "async": True,

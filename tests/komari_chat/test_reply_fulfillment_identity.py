@@ -10,7 +10,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from komari_bot.context.redis_store import MessageSchema
-from tests.komari_chat.hindsight_commitment_support import memory_payload
+from tests.komari_chat.fulfillment_commitment_support import (
+    assistant_history_payload,
+)
 
 if TYPE_CHECKING:
     from nonebug import App
@@ -95,7 +97,6 @@ def _pending_reply(
     request_trace_id: str = "chat-message-1",
     user_nickname: str = "测试用户",
     bot_nickname: str = "小鞠",
-    target_fingerprint: str = "a" * 64,
 ) -> Any:
     handler_module = import_module(
         "komari_bot.plugins.komari_chat.handlers.message_handler"
@@ -121,7 +122,6 @@ def _pending_reply(
             content=reply_content,
             favorability_delta=favorability_delta,
             favorability_reason=favorability_reason,
-            hindsight_target_fingerprint=target_fingerprint,
         ),
         force_reply=False,
         bot_nickname=bot_nickname,
@@ -135,7 +135,6 @@ def _pending_reply(
         proactive_handoff=(
             _ReservationHandoff() if proactive_reservation_id is not None else None
         ),
-        hindsight_target_fingerprint=target_fingerprint,
     )
 
 
@@ -241,7 +240,6 @@ async def test_first_prepare_freezes_identity_target_and_applicable_commitments(
         "proactive_reply_confirmation",
         "favorability_adjustment",
         "assistant_reply_history",
-        "hindsight_memory",
     ]
     assert [item.to_json() for item in draft.commitments] == [
         {
@@ -250,13 +248,7 @@ async def test_first_prepare_freezes_identity_target_and_applicable_commitments(
             "cooldown_seconds": 300,
         },
         {"user_id": "user-1", "delta": 1, "reason": "正常互动"},
-        {
-            "group_id": "group-1",
-            "bot_nickname": "小鞠",
-            "reply_content": "回复正文",
-            "reply_timestamp": 2.0,
-        },
-        memory_payload(pending.fulfillment_id),
+        assistant_history_payload(),
     ]
 
 
@@ -280,7 +272,6 @@ async def test_only_proactive_confirmation_is_optional_and_stays_frozen(
     assert [item.commitment_type for item in draft.commitments] == [
         "favorability_adjustment",
         "assistant_reply_history",
-        "hindsight_memory",
     ]
 
     replacement_workflow = _workflow(
@@ -299,7 +290,6 @@ async def test_only_proactive_confirmation_is_optional_and_stays_frozen(
     assert [item.commitment_type for item in draft.commitments] == [
         "favorability_adjustment",
         "assistant_reply_history",
-        "hindsight_memory",
     ]
 
 
@@ -337,7 +327,7 @@ async def test_payload_hash_is_canonical_and_covers_every_frozen_responsibility(
                 await _payload_hash(favorability_delta=2),
                 await _payload_hash(favorability_reason="特殊互动"),
                 await _payload_hash(reply_timestamp=3.0),
-                await _payload_hash(target_fingerprint="c" * 64),
+                await _payload_hash(reply_target_message_id="message-3"),
                 await _payload_hash(bot_nickname="另一个昵称"),
                 await _payload_hash(proactive_reservation_id=None),
             }

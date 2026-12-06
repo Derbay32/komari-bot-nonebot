@@ -26,7 +26,13 @@ from .reply_fulfillment_ops_errors import (
     ReplyFulfillmentOpsNotFoundError,
     ReplyFulfillmentOpsValidationError,
 )
+from .services import conversation_runtime
 from .services.admission_gate import effect_business_admitted
+from .services.conversation_flush import ConversationFlushOrchestrator
+from .services.conversation_segment_store import (
+    SEGMENT_SHUTDOWN_TIMEOUT_SECONDS,
+    ConversationSegmentStore,
+)
 from .services.proactive_reservation import ProactiveReservationService
 from .services.reply_delivery_onebot import DeliveryRequest, OneBotReplySender
 from .services.reply_fulfillment_ops import (
@@ -94,10 +100,22 @@ matcher = on_message(rule=group_message_rule(), priority=10, block=False)
 _handler: MessageHandler | None = None
 _handler_workflow: ReplyFulfillmentWorkflow | None = None
 _reply_fulfillment: ReplyFulfillmentWorkflow | None = None
-_reply_fulfillment_components: tuple[Any, Any, Any] | None = None
+_reply_fulfillment_components: tuple[Any, Any] | None = None
 _reply_fulfillment_ops: ReplyFulfillmentOpsService | None = None
 _reply_fulfillment_ops_components: tuple[Any, Any] | None = None
 _reply_fulfillment_worker_task: asyncio.Task[None] | None = None
+
+
+class _ConversationFlushState:
+    """记忆对话片段刷盘编排器的进程内生命周期状态（单一写入点）。"""
+
+    def __init__(self) -> None:
+        self.orchestrator: ConversationFlushOrchestrator | None = None
+        self.components: tuple[Any, ...] | None = None
+        self.worker_task: asyncio.Task[None] | None = None
+
+
+_conversation_flush_state = _ConversationFlushState()
 
 
 def _resolve_runtime_components() -> tuple[Any, Any, Any] | None:
@@ -118,24 +136,13 @@ def _resolve_fulfillment_components() -> tuple[Any, Any] | None:
     """Resolve the fulfillment boundary without old-memory/decision readiness.
 
     Fulfillment recovery and ops need only the context Redis store and the
-    nonebot-plugin-orm shared engine.
+    nonebot-plugin-orm shared engine; the delivered-reply memory write goes
+    through the conversation segment buffer, not a live Hindsight caller.
     """
     context_store = context_plugin.get_context_store()
     if context_store is None:
         return None
     return context_store, get_shared_orm_connection_pool()
-
-
-def _resolve_reply_fulfillment_components() -> tuple[Any, Any, Any] | None:
-    """Resolve delivery plus the shared Hindsight caller for the commitment.
-
-    The caller may still be ``None`` while the memory plugin starts; the
-    workflow keeps the obligation and never fabricates a successful write.
-    """
-    components = _resolve_fulfillment_components()
-    if components is None:
-        return None
-    return *components, memory_plugin.get_hindsight_memory()
 
 
 def _resolve_ops_components() -> tuple[Any, Any] | None:
@@ -199,10 +206,10 @@ def _get_or_build_reply_fulfillment() -> ReplyFulfillmentWorkflow | None:
     """构建并缓存回复履约工作流及其私有持久化 adapter。"""
     global _reply_fulfillment, _reply_fulfillment_components  # noqa: PLW0603
 
-    components = _resolve_reply_fulfillment_components()
+    components = _resolve_fulfillment_components()
     if components is None:
         return None
-    redis, pg_pool, hindsight_memory = components
+    redis, pg_pool = components
 
     current_components = _reply_fulfillment_components
     same_components = current_components is not None and all(
@@ -221,7 +228,7 @@ def _get_or_build_reply_fulfillment() -> ReplyFulfillmentWorkflow | None:
             recovery_senders_getter=_get_recovery_senders,
             bots_provider=get_bots,
             superusers_provider=_get_superusers,
-            hindsight_memory=hindsight_memory,
+            conversation_orchestrator_getter=get_conversation_flush_orchestrator,
         )
         _reply_fulfillment_components = components
     return _reply_fulfillment
@@ -259,6 +266,79 @@ def get_reply_fulfillment_ops_service() -> ReplyFulfillmentOpsService | None:
         )
         _reply_fulfillment_ops_components = components
     return _reply_fulfillment_ops
+
+
+def get_conversation_flush_orchestrator() -> ConversationFlushOrchestrator | None:
+    """构建/复用记忆对话片段刷盘编排器（顶层窄接缝，未就绪返回 None）。
+
+    只依赖 ``komari_context`` 持有的 Redis 客户端，不新建连接、不读取聊天
+    配置；上下文 Redis 未就绪时安静返回 ``None``。已进入关闭流程时同样返回
+    ``None`` 且不再重新构建：关闭竞态中的送达承诺因此转为重试，而不是写入
+    一个已经收束的实例。
+    """
+    if conversation_runtime.conversation_flush_closing():
+        return None
+    context_store = context_plugin.get_context_store()
+    if context_store is None:
+        return None
+    state = _conversation_flush_state
+    components = (context_store,)
+    if state.orchestrator is None or state.components != components:
+        redis_client = getattr(context_store, "redis", None)
+        if redis_client is None:
+            return None
+        state.orchestrator = ConversationFlushOrchestrator(
+            store=ConversationSegmentStore(redis_client),
+        )
+        state.components = components
+    conversation_runtime.set_conversation_flush_orchestrator(state.orchestrator)
+    return state.orchestrator
+
+
+async def _conversation_flush_worker() -> None:
+    """记忆对话片段后台刷盘循环（固定扫描节奏 + 追加即时唤醒）。"""
+    while True:
+        orchestrator = get_conversation_flush_orchestrator()
+        if orchestrator is None:
+            # 上下文 Redis 未就绪或正在关闭：安静等待，不报错也不抢跑刷盘。
+            await asyncio.sleep(5)
+            continue
+        try:
+            await orchestrator.run_forever()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[KomariChat] 记忆对话片段刷盘循环失败")
+            await asyncio.sleep(5)
+
+
+async def _start_conversation_flush_worker() -> None:
+    """启动单进程记忆对话片段刷盘任务（并清除上一轮关闭标记）。"""
+    conversation_runtime.mark_conversation_flush_open()
+    state = _conversation_flush_state
+    if state.worker_task is None or state.worker_task.done():
+        state.worker_task = asyncio.create_task(_conversation_flush_worker())
+
+
+async def _stop_conversation_flush_worker() -> None:
+    """先停止常规循环，再在预算内强制封口并尽力刷盘。"""
+    state = _conversation_flush_state
+    task = state.worker_task
+    state.worker_task = None
+    if task is not None:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    orchestrator = state.orchestrator
+    state.orchestrator = None
+    state.components = None
+    conversation_runtime.clear_conversation_flush_orchestrator()
+    if orchestrator is None:
+        return
+    await orchestrator.shutdown_flush(
+        timeout_seconds=SEGMENT_SHUTDOWN_TIMEOUT_SECONDS
+    )
 
 
 async def _reply_fulfillment_worker() -> None:
@@ -300,6 +380,8 @@ async def _stop_reply_fulfillment_worker() -> None:
 
 driver = get_driver()
 driver.on_startup(_start_reply_fulfillment_worker)
+driver.on_startup(_start_conversation_flush_worker)
+driver.on_shutdown(_stop_conversation_flush_worker)
 driver.on_shutdown(_stop_reply_fulfillment_worker)
 
 

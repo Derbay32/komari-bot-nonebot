@@ -1357,7 +1357,6 @@ def test_proactive_attempt_returns_pending_reply_carrying_handoff(
             content="主动回复",
             favorability_delta=0,
             favorability_reason="主动关心",
-            hindsight_target_fingerprint="a" * 64,
         )
 
     monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
@@ -1563,7 +1562,6 @@ def test_generate_debug_reply_refetches_quoted_image_without_url(
             content="已读取引用图片",
             favorability_delta=0,
             favorability_reason="无变化",
-            hindsight_target_fingerprint="a" * 64,
         )
 
     monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
@@ -1661,7 +1659,6 @@ def test_reaction_scheduled_before_generate_core(
             content="带表情的回复",
             favorability_delta=1,
             favorability_reason="表情互动",
-            hindsight_target_fingerprint="a" * 64,
         )
 
     async def _fake_reaction() -> None:
@@ -1745,7 +1742,6 @@ def test_reaction_not_scheduled_when_disabled(
             content="无表情回复",
             favorability_delta=1,
             favorability_reason="测试",
-            hindsight_target_fingerprint="a" * 64,
         )
 
     async def _fake_reaction() -> None:
@@ -1828,7 +1824,6 @@ def test_reaction_sent_then_empty_reply_returns_failure_with_reaction_sent_true(
             content="",  # 空回复
             favorability_delta=1,
             favorability_reason="测试",
-            hindsight_target_fingerprint="a" * 64,
         )
 
 
@@ -1909,7 +1904,6 @@ def test_reaction_sent_then_delta_missing_returns_failure_with_reaction_sent_tru
             content="有回复但无delta",
             favorability_delta=None,  # 缺失
             favorability_reason=None,
-            hindsight_target_fingerprint="a" * 64,
         )
 
 
@@ -2138,7 +2132,6 @@ def test_proactive_handoff_lost_returns_generate_failure_with_reaction_sent_true
             content="生成成功但租约已丢",
             favorability_delta=1,
             favorability_reason="测试",
-            hindsight_target_fingerprint="a" * 64,
         )
 
     monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
@@ -2242,7 +2235,6 @@ def test_pending_reply_does_not_retain_reaction_callback(
             content="送达测试",
             favorability_delta=1,
             favorability_reason="测试",
-            hindsight_target_fingerprint="a" * 64,
         )
 
 

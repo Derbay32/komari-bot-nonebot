@@ -371,7 +371,6 @@ def _pending_reply(
             content=reply_content,
             favorability_delta=favorability_delta,
             favorability_reason="正常互动",
-            hindsight_target_fingerprint="a" * 64,
         ),
         force_reply=False,
         bot_nickname="小鞠",
@@ -383,7 +382,6 @@ def _pending_reply(
         reply_timestamp=2.0,
         proactive_reservation_id=handoff.reservation_id,
         proactive_handoff=handoff,
-        hindsight_target_fingerprint="a" * 64,
     )
 
 

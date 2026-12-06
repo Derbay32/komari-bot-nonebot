@@ -16,21 +16,16 @@ TSK-87 contract 后，送达后承诺推进、待处置续跑、终态清理与�
 from __future__ import annotations
 
 import asyncio
-import json
 import time as _system_time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from nonebot import logger
 
-from komari_bot.plugins.komari_memory import HindsightRetainRequest
-
 from ..reply_fulfillment_domain import (
     AssistantReplyHistoryPayload,
     FavorabilityAdjustmentPayload,
-    HindsightMemoryPayload,
     ProactiveReplyConfirmationPayload,
     ReplyCommitmentInput,
     ReplyFulfillmentDraft,
@@ -72,17 +67,6 @@ class _MonotonicClock:
 
 
 time = _MonotonicClock()
-
-
-def _canonical_json_text(value: object) -> str:
-    """Serialize a frozen value with the shared canonical JSON rules."""
-    return json.dumps(
-        value,
-        allow_nan=False,
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
 
 
 @dataclass(frozen=True)
@@ -131,9 +115,6 @@ class _PendingReply(Protocol):
 
     @property
     def reply_timestamp(self) -> float: ...
-
-    @property
-    def hindsight_target_fingerprint(self) -> str: ...
 
     @property
     def proactive_reservation_id(self) -> str | None: ...
@@ -206,14 +187,15 @@ def build_reply_fulfillment_commitments(
     reply_timestamp: float,
     favorability_delta: int,
     favorability_reason: str,
-    hindsight_request: HindsightRetainRequest,
+    reply_to_message_id: str | None,
     proactive_reservation_id: str | None,
     proactive_cooldown_seconds: int,
 ) -> tuple[ReplyCommitmentInput, ...]:
     """按固定顺序冻结本次适用的承诺子集。
 
-    主动回复确认只在存在生成期预占时适用；好感度调整、角色回复历史
-    与 Hindsight 送达记忆始终适用。不开放动态承诺注册。
+    主动回复确认只在存在生成期预占时适用；好感度调整与角色回复历史始终
+    适用。角色回复历史额外冻结回复链的最小引用标识，供确认送达后并入
+    群对话片段时标注回复对象。不开放动态承诺注册。
     """
     commitments: list[ReplyCommitmentInput] = []
     if proactive_reservation_id is not None:
@@ -245,14 +227,7 @@ def build_reply_fulfillment_commitments(
                 bot_nickname=bot_nickname,
                 reply_content=reply_content,
                 reply_timestamp=reply_timestamp,
-            ),
-        )
-    )
-    commitments.append(
-        ReplyCommitmentInput(
-            commitment_type="hindsight_memory",
-            payload=HindsightMemoryPayload(
-                request=_canonical_json_text(hindsight_request.to_json()),
+                reply_to_message_id=reply_to_message_id,
             ),
         )
     )
@@ -297,9 +272,9 @@ class ReplyFulfillmentWorkflow:
     async def _prepare(self, pending_reply: _PendingReply) -> bool:
         """注入履约工作流配置后准备一条不可变履约 Draft。
 
-        Hindsight 送达记忆请求在此一次性冻结：正文取自生成结果，身份与
-        引用目标取自冻结的待发送回复，时间戳沿用回复生成时间；此后不再
-        从父正文（送达后立即清空）或当前配置重建。
+        回复正文、Bot 与适配器身份、发送目标、回复链最小引用标识与适用
+        承诺在此一次性冻结；此后不再从父正文（送达后立即清空）或当前
+        配置重建。
         """
         config = self.config_getter()
         favorability_delta = pending_reply.reply_result.favorability_delta
@@ -310,29 +285,6 @@ class ReplyFulfillmentWorkflow:
         if not favorability_reason:
             msg = "favorability_reason missing"
             raise ValueError(msg)
-        target_fingerprint = pending_reply.hindsight_target_fingerprint
-        if not target_fingerprint:
-            msg = "hindsight_target_fingerprint missing"
-            raise ValueError(msg)
-        generated_at = datetime.fromtimestamp(pending_reply.reply_timestamp, UTC)
-        hindsight_request = HindsightRetainRequest.create(
-            target_fingerprint=target_fingerprint,
-            source_id=f"reply:{pending_reply.fulfillment_id}",
-            content=_canonical_json_text(
-                {
-                    "adapter_name": pending_reply.adapter_name,
-                    "bot_self_id": pending_reply.bot_self_id,
-                    "generated_at": generated_at.isoformat().replace("+00:00", "Z"),
-                    "group_id": pending_reply.message.group_id,
-                    "reply_content": pending_reply.reply,
-                    "reply_target_message_id": pending_reply.reply_to_message_id,
-                    "trigger_message_id": pending_reply.message.message_id,
-                    "trigger_user_id": pending_reply.message.user_id,
-                }
-            ),
-            timestamp=generated_at,
-            metadata={"bot_nickname": pending_reply.bot_nickname},
-        )
         handoff = pending_reply.proactive_handoff
         commitments = build_reply_fulfillment_commitments(
             group_id=pending_reply.message.group_id,
@@ -342,7 +294,7 @@ class ReplyFulfillmentWorkflow:
             reply_timestamp=pending_reply.reply_timestamp,
             favorability_delta=favorability_delta,
             favorability_reason=favorability_reason,
-            hindsight_request=hindsight_request,
+            reply_to_message_id=pending_reply.reply_to_message_id,
             proactive_reservation_id=pending_reply.proactive_reservation_id,
             # 冷却时长取移交凭据的 reserve 冻结快照，不现读配置；无凭据
             # （强制回复）路径维持现读配置语义。
@@ -728,12 +680,14 @@ def build_reply_fulfillment_workflow(
     recovery_senders_getter: Callable[[], Mapping[BotIdentity, ReplySender]],
     bots_provider: Callable[[], Iterable[object] | Mapping[object, object]],
     superusers_provider: Callable[[], Iterable[object]],
-    hindsight_memory: Any | None = None,
+    conversation_orchestrator_getter: Callable[[], Any | None] | None = None,
 ) -> ReplyFulfillmentWorkflow:
     """在 composition root 组装统一履约工作流。
 
     三个服务共享同一个 ``ReplyFulfillmentRepository`` 实例：父子模型
     只有一份持久化 adapter，不保留旧宽表、不双写、不 fallback。
+    ``conversation_orchestrator_getter`` 由插件入口注入共享的群对话缓冲
+    编排器获取器，使已确认送达回复总能在生产路径并入同一片段。
     """
     repository = ReplyFulfillmentRepository(pg_pool)
     commitment_workflow = ReplyCommitmentWorkflow(
@@ -742,7 +696,7 @@ def build_reply_fulfillment_workflow(
         proactive_reservation=proactive_reservation,
         user_data=user_data,
         config_getter=config_getter,
-        hindsight_memory=hindsight_memory,
+        conversation_orchestrator_getter=conversation_orchestrator_getter,
     )
     alert_service = ReplyFulfillmentAlertService(
         repository=repository,

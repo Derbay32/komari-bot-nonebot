@@ -145,7 +145,7 @@ komari-bot/
              └─ 领取 chat 交接资格 → 读取记忆 → 生成回复 → 回复履约
                  ├─ DSH 聊天预设执行查询、好感度提案与最终回复提交
                  ├─ Python 校验候选结果
-                 └─ 确认送达后执行原有送达后承诺
+                 └─ 确认送达后执行三项送达后承诺（含并入群对话片段）
 
 用户事件 → user_ban（run_preprocessor）
          ├─ SUPERUSER 或无可靠 QQ 号 → 直接放行
@@ -400,23 +400,19 @@ TSK-197 已物理删除旧四层运行代码、专用配置列与记忆总结 Pr
 - 就绪要求读取目标 bank 配置成功，并完成一次真实 `arecall` 探测。
 - 失败按配置的恢复间隔做单飞重试；设置指纹变化允许立即重新探测。
 - 新任务仍会重新读取 bank；旧会话的迟到失败不能覆盖新指纹就绪状态。
-- TSK-195 通过 `hindsight_memory` 承诺保存已确认送达的角色回复。
-- 回复准备阶段冻结 Hindsight 请求。
-- 冻结内容包括正文、群、Bot、适配器、触发消息、引用目标与生成时间。
-- 请求的 `source_id` 为 `reply:<fulfillment_id>`。
-- 请求时间戳使用回复生成时间，不代表平台送达时间。
-- 只有 `DELIVERED` 父履约的执行器可以提交请求。
-- 执行器按冻结的目标指纹打开会话。
-- 同一目标允许凭据轮换。
-- 地址或 bank 变化时拒绝改投。
-- 最终提交准入检查拒绝时，执行器保留义务。
-- 准入拒绝不消费重试预算。
-- `document_conflict` 记为永久幂等冲突。
-- 其他错误只记录调用侧归一化的安全码。
-- 记忆失败不撤销已确认送达事实。
+- TSK-225 起写入链路统一为群对话片段异步覆盖提交，不再有逐条 `candidate:` 或 `reply:<fulfillment_id>` 单条提交。
+- 已确认送达的角色回复经 `assistant_reply_history` 承诺并入发起群自己的对话片段，与用户消息合并为同一份可读对白。
+- 送达记忆不再单独成为子承诺；固定送达后承诺只有 `proactive_reply_confirmation` / `favorability_adjustment` / `assistant_reply_history` 三项。
+- 片段提交携带 `komari-online-v2-` 文档身份、item 级 `update_mode="replace"`、`retain_async=True` 与显式 `context`。
+- 片段 `source_id` 为 `segment:<group_id>:<sha256(有序事件身份)>`，重放或重启续推得到同一文档身份。
+- `context` 文本由 `komari_chat` 构造并作为普通字段传入，`komari_memory` 不理解群号或角色名。
+- 只有 `DELIVERED` 父履约的执行器可以写入角色回复历史并触发片段并入。
+- 近期上下文写入成功后片段写入失败时，承诺按稳定码退避重试：近期上下文按 `operation_id` 幂等跳过，片段按 `reply:<fulfillment_id>` 幂等补写。
+- 片段写入失败绝不静默丢弃，也不撤销已确认送达事实。
+- `document_conflict` 与非法载荷由刷盘编排器永久丢弃并继续推进后续片段；其余错误按指数退避保留队头。
 - 好感度与角色回复历史保持独立执行。
 - 角色回复历史继续向判定引擎报告已送达事实。
-- 记忆承诺恢复不重发平台内容。
+- 承诺重试与运维续跑不重发平台内容。
 - 迁移 `0029` 拒绝存在未完成旧父履约的数据库。
 - 切换前必须完成旧已送达义务。
 - 未知送达必须通过既有授权运维流程对账。
@@ -585,17 +581,19 @@ System One 不提供人为停用开关。
 - 同群缓冲包含已确认送达的角色回复。
 - `store_current` 控制当前消息入缓冲。
 - `_generate_reply_core()` 执行读取与生成，不执行记忆写入。
-- 生成包装层从实际 Hindsight 会话标注目标指纹。
+- 生成结果不再冻结任何远端记忆目标指纹；角色回复经群对话片段写入。
 - 生成核心只向 DSH 提交结构化数据。
 - `fulfill()` 在发送前冻结父身份与适用承诺。
 - 发送前登记 `mark_send_started()`。
 - 平台发送结果落为 `DELIVERED`、`PENDING_CONFIRMATION` 或 `NOT_DELIVERED`。
 - 仅 `DELIVERED` 父履约允许执行送达后承诺。
-- 好感度调整、角色回复历史与 Hindsight 记忆始终适用。
+- 固定送达后承诺只有三项：主动回复确认（可选）、好感度调整、角色回复历史。
 - 存在主动回复预占时，追加主动回复确认承诺。
 - 每项承诺维护独立的尝试、退避与完成状态。
 - 全部适用承诺完成后，父履约才能完成。
 - 发送开始后结果未知时，父履约保持待确认。
+- 未送达与待确认回复绝不写入近期上下文，也绝不进入群对话片段。
+- 角色回复历史的冻结载荷携带可选 `reply_to_message_id` 最小引用提示；存量缺失该字段的载荷按 `None` 执行。
 - 承诺重试与运维续跑不重发平台内容。
 - `_attempt_reply()` 不执行送达后承诺。
 
@@ -608,6 +606,18 @@ System One 不提供人为停用开关。
 - 非强制回复在生成前调用 Redis Lua 原子预占，同时检查冷却、最近一小时已确认名额与生成中名额；预占 ID 使用平台消息 ID，重复投递不会重复生成。
 - 生成失败、空回复或发送失败调用 `release_proactive_reply()` 幂等释放；发送成功后先调用 `confirm_proactive_reply()`，再提交其他聊天副作用。
 - 预占带 `proactive_reservation_ttl_seconds`；进程崩溃后的孤儿预占按 TTL 淘汰。已确认名额进入一小时滑动窗口，释放接口不得撤销已确认名额。
+
+#### 记忆对话片段缓冲与后台刷盘（TSK-223）
+
+修改片段切分、渲染格式或刷盘错误分类前，读取 [ADR-0025](<docs/adr/0025-hindsight-conversation-segment-retain.md>)。
+`komari_chat` 内的新流水线按四层拆分：`services/conversation_segment_store.py`（Redis 有界缓冲 + 单一原子 Lua 多路复用脚本）、`services/conversation_render.py`（纯函数对白渲染）、`services/conversation_flush.py`（后台刷盘编排器）、`services/conversation_runtime.py`（进程级窄接缝）。
+键空间独立于近期上下文：`komari_chat:memory_segment:*`，客户端复用 `komari_context.get_context_store().redis`。
+切分阈值是内置常量：静默 `300` 秒、单段 `25` 条、正文 `16 KiB`、最长驻留 `1800` 秒、单群已封口队列 `8` 个、片段保留 `86400` 秒、关闭预算 `5.0` 秒；不得新增动态配置、PG 表或迁移。
+渲染按 `TZ` 环境变量输出本地带时区时间，正文/称呼/摘录中的换行一律转义为字面 `\n` 并剔除 NUL（行数恒等于条目数），请求 `timestamp` 锚定片段末条发言，`source_id` 为 `segment:<group_id>:<sha256(有序事件身份)>`。
+编排器先按时间封口，再按群串行提交队头：24 小时过期丢弃、提交前复查 `effect_business_admitted`（受限即原子清空整群缓冲）、`open_session()` 现取 `target_fingerprint` 动态绑定、`retain(submission_guard=实时准入)`；`document_conflict`/载荷非法丢弃并推进，其余非永久 `HindsightUnavailableError` 与传输异常按指数退避保留队头保序。
+诊断只记录错误码、群号哈希与片段标识哈希，绝不记录正文或凭据。
+插件入口与 `_reply_fulfillment_worker` 并列注册后台循环；关闭时先停循环，再 `shutdown_flush(timeout_seconds=5.0)` 强制封口并尽力刷盘，预算耗尽时已封口片段留在 Redis，下次启动自动续推。
+聊天入口（TSK-224/225）只经 `conversation_runtime.get_conversation_flush_orchestrator()` 取编排器并调用 `append_group_message` / `append_assistant_reply` / `notify`；未就绪返回 `None` 时视为本次不入缓冲，不得当成失败。
 
 `process_message(..., reply_allowed=False)` 用于 chat 封禁：保留原消息的判定和缓冲写入，但在 `_attempt_reply()` 前返回，并记录 `blocked_by_user_ban`。
 
