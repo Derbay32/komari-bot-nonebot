@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Annotated, Any
+import json
+from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Response
 from fastapi import Path as ApiPath
-from fastapi.exceptions import RequestValidationError
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
 from nonebot import logger
 from pydantic import BaseModel, ConfigDict, Field
 from starlette import status
@@ -24,6 +24,7 @@ from komari_bot.config.typed_config import ensure_typed_prompt_model
 from komari_bot.management.management_api import (
     ManagementPrincipal,
     create_bearer_auth_dependency,
+    create_validation_error_route_class,
     ensure_management_cors,
 )
 from komari_bot.management.management_audit import (
@@ -35,8 +36,9 @@ from komari_bot.management.management_audit import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Sequence
+    from collections.abc import Sequence
 
+    from fastapi.exceptions import RequestValidationError
     from starlette.requests import Request
 
     from komari_bot.management.management_api import ManagementTokenSource
@@ -100,29 +102,30 @@ def _conflict(detail: str = "提示词配置已被其他请求修改，请重新
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
 
 
-class _SanitizedPromptAPIRoute(APIRoute):
-    """路由级校验异常边界：不回显原始输入，避免孤立代理项触发响应编码 500。"""
+def _handle_prompt_validation_error(
+    _request: Request,
+    exc: RequestValidationError,
+) -> Response | None:
+    """仅拦截含孤立代理项等无法 UTF-8 编码的校验错误，避免响应渲染 500。"""
+    errors = exc.errors()
+    if any(err.get("type") == "string_unicode" for err in errors):
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={"detail": "提示词包含无效 Unicode 字符"},
+        )
+    try:
+        json.dumps(jsonable_encoder(errors), ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={"detail": "提示词包含无效 Unicode 字符"},
+        )
+    return None
 
-    def get_route_handler(
-        self,
-    ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        original = super().get_route_handler()
 
-        async def sanitized(request: Request) -> Response:
-            try:
-                return await original(request)
-            except RequestValidationError as exc:
-                detail = (
-                    "提示词包含无效 Unicode 字符"
-                    if any(err.get("type") == "string_unicode" for err in exc.errors())
-                    else "请求参数校验失败"
-                )
-                return JSONResponse(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    content={"detail": detail},
-                )
-
-        return sanitized
+_PROMPT_VALIDATION_ROUTE_CLASS = create_validation_error_route_class(
+    _handle_prompt_validation_error,
+)
 
 
 def _parse_expected_revision(if_match: str) -> int:
@@ -282,7 +285,7 @@ def create_prompt_router(
         prefix=API_PREFIX,
         dependencies=[Depends(auth_dependency)],
         tags=["komari-management-prompt"],
-        route_class=_SanitizedPromptAPIRoute,
+        route_class=_PROMPT_VALIDATION_ROUTE_CLASS,
     )
 
     @router.get("/resources", response_model=PromptResourceListResponse)

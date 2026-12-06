@@ -370,6 +370,9 @@ async def test_decision_prompt_writes_reject_stale_or_missing_revision(
 
     assert rejected_patch.status_code == expected_status
     assert rejected_put.status_code == expected_status
+    if if_match is None:
+        assert isinstance(rejected_patch.json()["detail"], list)
+        assert isinstance(rejected_put.json()["detail"], list)
     assert store.values == original
     assert store.revision == 2
 
@@ -452,6 +455,7 @@ async def test_decision_prompt_writes_reject_unknown_missing_blank_invalid_utf8_
     assert incomplete_put.status_code == 422
     assert blank_patch.status_code == 422
     assert surrogate_patch.status_code == 422
+    assert surrogate_patch.json()["detail"] == "提示词包含无效 Unicode 字符"
     assert surrogate_put.status_code == 422
     assert cross_resource_patch.status_code == 404
     assert [resp.status_code for resp in retired_puts] == [422] * len(RETIRED_FIELDS)

@@ -10,13 +10,11 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Annotated, Literal, Protocol, cast
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Response
-from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette import status
 
@@ -24,11 +22,9 @@ from komari_bot.agent import (
     AgentControlError,
     AgentHostUnavailableError,
     AgentProtocolError,
-    ControlOperation,
     ProtocolPayloadTooLargeError,
-    control_args_limit,
-    json_payload,
 )
+from komari_bot.agent.management import build_prompt_put_args
 from komari_bot.llm.content_budget import (
     CONTENT_TEXT_BUDGET,
     ContentValidationError,
@@ -39,6 +35,7 @@ from komari_bot.llm.content_budget import (
 from komari_bot.management.management_api import (
     ManagementPrincipal,
     create_bearer_auth_dependency,
+    create_validation_error_route_class,
     ensure_management_cors,
 )
 from komari_bot.management.management_audit import (
@@ -50,8 +47,9 @@ from komari_bot.management.management_audit import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
+    from fastapi.exceptions import RequestValidationError
     from starlette.requests import Request
 
     from komari_bot.agent.management import (
@@ -273,39 +271,37 @@ class DshCredentialPutRequest(_StrictModel):
     value: SecretStr
 
 
-class _SanitizedAPIRoute(APIRoute):
+def _handle_dsh_validation_error(
+    request: Request,
+    exc: RequestValidationError,
+) -> Response:
     """Router-local validation boundary with a fixed body that never echoes input."""
+    errors = exc.errors()
+    code = "invalid_request"
+    if (
+        request.url.path.startswith(f"{API_PREFIX}/prompts/")
+        and errors
+        and all(
+            err.get("loc") == ("body", "value")
+            and err.get("type") in {"string_unicode", "string_too_short"}
+            for err in errors
+        )
+    ):
+        code = "invalid_prompt"
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        content={
+            "detail": {
+                "code": code,
+                "message": _SAFE_MESSAGES[code],
+            },
+        },
+    )
 
-    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        original = super().get_route_handler()
 
-        async def sanitized(request: Request) -> Response:
-            try:
-                return await original(request)
-            except RequestValidationError as exc:
-                errors = exc.errors()
-                code = "invalid_request"
-                if (
-                    request.url.path.startswith(f"{API_PREFIX}/prompts/")
-                    and errors
-                    and all(
-                        err.get("loc") == ("body", "value")
-                        and err.get("type") in {"string_unicode", "string_too_short"}
-                        for err in errors
-                    )
-                ):
-                    code = "invalid_prompt"
-                return JSONResponse(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    content={
-                        "detail": {
-                            "code": code,
-                            "message": _SAFE_MESSAGES[code],
-                        },
-                    },
-                )
-
-        return sanitized
+_DSH_SANITIZED_ROUTE_CLASS = create_validation_error_route_class(
+    _handle_dsh_validation_error,
+)
 
 
 def _invalid(code: str) -> HTTPException:
@@ -577,7 +573,7 @@ def create_dsh_router(
     router = APIRouter(
         prefix=API_PREFIX,
         tags=["komari-agent"],
-        route_class=_SanitizedAPIRoute,
+        route_class=_DSH_SANITIZED_ROUTE_CLASS,
     )
 
     def client() -> DshManagementClientProtocol:
@@ -835,15 +831,10 @@ def create_dsh_router(
         except ContentValidationError:
             raise _invalid("invalid_prompt") from None
         expected = _parse_if_match(if_match)
-        prompt_args: dict[str, JsonValue] = {
-            "kind": task_kind,
-            "value": payload.value,
-            "expectedEtag": expected,
-        }
-        if len(json_payload(prompt_args)) > control_args_limit(
-            ControlOperation.PROMPT_PUT
-        ):
-            raise _invalid("payload_too_large")
+        try:
+            build_prompt_put_args(task_kind, payload.value, expected)
+        except ProtocolPayloadTooLargeError:
+            raise _invalid("payload_too_large") from None
         async with management_audit_span(
             principal=principal,
             request_id=request_id,

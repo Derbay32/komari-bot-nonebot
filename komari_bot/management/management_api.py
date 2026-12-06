@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from inspect import isawaitable
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette import status
 
@@ -247,6 +249,33 @@ def normalize_origins(raw_value: Any) -> tuple[str, ...]:
         if value and value not in unique_values:
             unique_values.append(value)
     return tuple(unique_values)
+
+
+def create_validation_error_route_class(
+    on_validation_error: Callable[
+        [Request, RequestValidationError], Response | None
+    ],
+) -> type[APIRoute]:
+    """创建拦截 RequestValidationError 的 APIRoute 子类；返回 None 时原样上抛。"""
+
+    class _ValidationErrorAPIRoute(APIRoute):
+        def get_route_handler(
+            self,
+        ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+            original = super().get_route_handler()
+
+            async def wrapped(request: Request) -> Response:
+                try:
+                    return await original(request)
+                except RequestValidationError as exc:
+                    handled = on_validation_error(request, exc)
+                    if handled is not None:
+                        return handled
+                    raise
+
+            return wrapped
+
+    return _ValidationErrorAPIRoute
 
 
 def ensure_management_cors(app: FastAPI, allowed_origins: Sequence[str]) -> None:

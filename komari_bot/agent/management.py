@@ -9,7 +9,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, cast
 
-from .types import AgentControlError, AgentControlResult, ControlOperation, JsonValue
+from .types import (
+    AgentControlError,
+    AgentControlResult,
+    ControlOperation,
+    JsonValue,
+    ProtocolPayloadTooLargeError,
+    control_args_limit,
+    json_payload,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -104,6 +112,23 @@ def _bool(value: object) -> bool:
     if not isinstance(value, bool):
         raise AgentControlError("unavailable")
     return value
+
+
+def build_prompt_put_args(
+    kind: str,
+    value: str,
+    expected_etag: str,
+) -> dict[str, JsonValue]:
+    """Construct and size-check the wire arguments for ``prompt.put``."""
+    args: dict[str, JsonValue] = {
+        "kind": kind,
+        "value": value,
+        "expectedEtag": expected_etag,
+    }
+    if len(json_payload(args)) > control_args_limit(ControlOperation.PROMPT_PUT):
+        msg = "json object exceeds the protocol budget"
+        raise ProtocolPayloadTooLargeError(msg)
+    return args
 
 
 class DshManagementClient:
@@ -257,7 +282,7 @@ class DshManagementClient:
     ) -> DshPromptResult:
         result = await self._call(
             ControlOperation.PROMPT_PUT,
-            {"kind": kind, "value": value, "expectedEtag": expected_etag},
+            build_prompt_put_args(kind, value, expected_etag),
         )
         return self._prompt_result(result)
 
@@ -280,4 +305,5 @@ __all__ = [
     "DshPromptResult",
     "DshProviderListResult",
     "DshProviderResult",
+    "build_prompt_put_args",
 ]
