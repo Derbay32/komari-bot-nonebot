@@ -25,7 +25,7 @@ status: accepted
 ### 2. 独立种子资产与严格失败隔离
 
 - 在 `komari_bot/db/initial_data/` 下新增独立资产 `agent_prompts.yaml`，与 `decision_prompt.yaml` 物理分离；`seed_bootstrap` 新增 `--agent-seed-file`（默认指向 `agent_prompts.yaml`）与 `--agent-data-dir`（默认使用 `DATA_DIR`）。
-- `agent_prompts.yaml` 执行与 `decision_prompt.yaml` 一致的严格封闭校验：顶层键恰为 `version`（非空字符串）与 `agent_prompts`（仅含 `chat`、`summary` 两个非空字符串键），拒绝重复键，并通过共享 `CONTENT_TEXT_BUDGET` 校验。
+- `agent_prompts.yaml` 执行与 `decision_prompt.yaml` 一致的严格封闭校验：顶层键恰为 `version`（非空字符串）与 `agent_prompts`（仅含 `chat`、`summary` 两个非空字符串键），拒绝重复键，并通过共享 `CONTENT_TEXT_BUDGET` 校验（其中 `CONTENT_TEXT_BUDGET` 长度约束已由 [ADR-0024](0024-remove-prompt-length-limits.md) 移除，改为仅校验非空白与合法 UTF-8）。
 - PostgreSQL 判定初始化与 DSH 预设初始化各自独立解析、独立执行、互不连坐；任一路失败只向 stderr 输出对应的固定安全诊断（不含正文、路径、异常正文或回溯）且不阻断另一路或应用启动，取消与进程信号继续向上传播。
 
 ### 3. 通过短生命周期 `AgentHost` 走 DSH 官方控制面写入

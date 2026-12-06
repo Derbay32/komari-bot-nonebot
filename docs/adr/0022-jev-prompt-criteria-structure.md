@@ -33,7 +33,7 @@ status: accepted
 - 保留用途（`Choice`）：`retention_purpose_instruction`、`retention_purpose_criteria_candidate`、`retention_purpose_criteria_noise`
 - 群总结请求（`Noul`）：`summary_request_instruction`、`summary_request_criteria_true`、`summary_request_criteria_false`
 
-全部 `criteria` 列保持为纯文本字符串，直接复用现有 `PromptStorage`、`seed_bootstrap`、内容预算校验以及 `/api/v2/komari-management-prompt` 的字段白名单与单字段 `PATCH` 能力，不引入嵌套 JSON 字段。
+全部 `criteria` 列保持为纯文本字符串，直接复用现有 `PromptStorage`、`seed_bootstrap`、内容预算校验以及 `/api/v2/komari-management-prompt` 的字段白名单与单字段 `PATCH` 能力，不引入嵌套 JSON 字段（其中提示词内容预算约束已由 [ADR-0024](0024-remove-prompt-length-limits.md) 移除，改为仅校验非空白与合法 UTF-8）。
 同步将 `summary_request` 的 `true` / `false` 判定标准迁入数据库与 `komari_bot/db/initial_data/decision_prompt.yaml`，删除 `jev_input.py` 中的硬编码 `NoulCriteria`。
 
 ### 2. 对齐 TypeSafe 官方载荷结构
