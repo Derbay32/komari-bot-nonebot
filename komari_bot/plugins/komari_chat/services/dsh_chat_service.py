@@ -392,6 +392,11 @@ class DshChatService:
                 try:
                     result = await host.execute(task, callbacks)
                 except AgentTaskError as exc:
+                    logger.debug(
+                        "[KomariChat] DSH 任务失败: trace_id={} code={}",
+                        request_trace_id,
+                        exc.code,
+                    )
                     if exc.code == IMAGE_MODEL_FAILED_CODE:
                         failure_summary = image_input.failure_summary(
                             model_failed=True

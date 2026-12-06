@@ -288,6 +288,16 @@ export async function runAgentProcess(argv: readonly string[], options: RunOptio
       } catch (error) {
         const failure = error instanceof TaskFailure ? error : new TaskFailure('internal_error')
         const safe = safeTaskError(failure.code)
+        const detail = failure.failureCode !== undefined && /^[A-Za-z0-9_.:-]{1,64}$/.test(failure.failureCode)
+          ? ` detail=${failure.failureCode}`
+          : ''
+        const status = failure.httpStatus !== undefined
+          && Number.isInteger(failure.httpStatus)
+          && failure.httpStatus >= 100
+          && failure.httpStatus <= 599
+          ? ` status=${failure.httpStatus}`
+          : ''
+        logTo(stderr, `task_failed kind=${frame.payload.kind} task_id=${frame.payload.task_id} code=${safe.code}${detail}${status}`)
         try {
           await send(resultErrorFrame(frame.id, safe.code, safe.message))
         } catch {

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+
 from nonebot import get_driver, logger
+from nonebot.log import LoguruHandler
 from nonebot.plugin import PluginMetadata
 
 from komari_bot.agent import AgentHost, AgentHostError
@@ -26,9 +29,19 @@ class PluginState:
 state = PluginState()
 
 
+def _configure_host_logger() -> None:
+    """Route DSH host debug/warning logs through NoneBot's Loguru sink."""
+    host_logger = logging.getLogger("komari_agent.host")
+    host_logger.setLevel(logging.DEBUG)
+    host_logger.propagate = False
+    if not any(isinstance(handler, LoguruHandler) for handler in host_logger.handlers):
+        host_logger.addHandler(LoguruHandler())
+
+
 def get_agent_host() -> AgentHost:
     """Return the process-wide host, creating it lazily."""
     if state.host is None:
+        _configure_host_logger()
         state.host = AgentHost()
     return state.host
 

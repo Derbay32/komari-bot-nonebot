@@ -145,12 +145,14 @@ export interface CallbackTransport {
 export class TaskFailure extends Error {
   readonly code: string
   readonly failureCode: string | undefined
+  readonly httpStatus: number | undefined
 
-  constructor(code: string, failureCode?: string) {
+  constructor(code: string, failureCode?: string, httpStatus?: number) {
     super(code)
     this.name = 'TaskFailure'
     this.code = code
     this.failureCode = failureCode
+    this.httpStatus = httpStatus
   }
 }
 
@@ -179,6 +181,7 @@ interface LiveTask {
   cancelled: boolean
   result: { readonly [key: string]: JsonValue } | undefined
   failureCode: string | undefined
+  failureStatus: number | undefined
   terminalFailure: TaskPolicyFailure | undefined
   policy: SharedTaskPolicy | undefined
   handle: AgentHandle | undefined
@@ -231,7 +234,13 @@ export default class KomariAgentRuntime extends Service {
     ctx.on('agent/error', (payload) => {
       const task = this.liveBySession.get(payload.agent.id)
       if (task === undefined || task.cancelled) return
-      task.failureCode = payload.error instanceof LlmError ? payload.error.code : 'UNKNOWN'
+      if (payload.error instanceof LlmError) {
+        task.failureCode = payload.error.code
+        task.failureStatus = payload.error.failure.status
+      } else {
+        task.failureCode = 'UNKNOWN'
+        task.failureStatus = undefined
+      }
     })
     ctx.on('agent/request', async (payload, next) => {
       const task = this.liveBySession.get(payload.agent.id)
@@ -472,7 +481,7 @@ export default class KomariAgentRuntime extends Service {
       if (live.failureCode !== undefined) {
         if (live.imageInputFailure) throw new TaskFailure('image_input_failed')
         if (live.imageModelFailure) throw new TaskFailure('image_model_failed')
-        throw new TaskFailure('agent_error', live.failureCode)
+        throw new TaskFailure('agent_error', live.failureCode, live.failureStatus)
       }
       if (live.result !== undefined) return live.result
       throw new TaskFailure('incomplete_result')
@@ -509,7 +518,9 @@ export default class KomariAgentRuntime extends Service {
     try {
       policy = this.ctx.llm.providerRetryPolicy(provider)
     } catch (error) {
-      if (error instanceof LlmError) throw new TaskFailure('provider_unavailable', error.code)
+      if (error instanceof LlmError) {
+        throw new TaskFailure('provider_unavailable', error.code, error.failure.status)
+      }
       throw new TaskFailure('provider_unavailable')
     }
     if (!hasFixedRetryPolicy(policy)) throw new TaskFailure('retry_policy_invalid')
@@ -518,7 +529,9 @@ export default class KomariAgentRuntime extends Service {
     try {
       modelInfo = await this.ctx.llm.resolveModelInfo(provider, model)
     } catch (error) {
-      if (error instanceof LlmError) throw new TaskFailure('provider_unavailable', error.code)
+      if (error instanceof LlmError) {
+        throw new TaskFailure('provider_unavailable', error.code, error.failure.status)
+      }
       throw new TaskFailure('provider_unavailable')
     }
     const requestedEffort = binding.reasoningEffort?.trim() ?? ''
@@ -554,6 +567,7 @@ export default class KomariAgentRuntime extends Service {
       cancelled: false,
       result: undefined,
       failureCode: undefined,
+      failureStatus: undefined,
       terminalFailure: undefined,
       policy: undefined,
       handle: undefined,
@@ -784,7 +798,7 @@ export default class KomariAgentRuntime extends Service {
     if (error instanceof TaskFailure) return error
     if (error instanceof LlmError) {
       const code = error.code === 'ABORTED' ? 'cancelled' : 'agent_error'
-      return new TaskFailure(code, error.code)
+      return new TaskFailure(code, error.code, error.failure.status)
     }
     if (error instanceof TaskMutationConflict) return new TaskFailure('host_mutating')
     return new TaskFailure('internal_error')

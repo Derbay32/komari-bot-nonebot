@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import signal
 from typing import TYPE_CHECKING
@@ -613,3 +614,37 @@ async def test_ordinary_callback_request_remains_generic_limited(tmp_path: Path)
             )
 
     assert called == []
+
+
+async def test_task_failure_logs_sanitized_codes_at_debug_level(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Task failures log machine codes and HTTP status at DEBUG without raw upstream text."""
+    responses = (
+        HttpErrorResponse(
+            400,
+            "raw provider secret body https://secret.example/v1",
+            "invalid_request_error",
+            "invalid_request",
+        ),
+    )
+    with caplog.at_level(logging.DEBUG, logger="komari_agent.host"):
+        async with running_dsh(tmp_path, responses=responses) as (host, _server):
+            with pytest.raises(AgentTaskError) as exc_info:
+                await host.execute(_task("debug-failure-1"), _callbacks([]))
+
+    assert exc_info.value.code == "agent_error"
+    debug_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "komari_agent.host" and record.levelno == logging.DEBUG
+    ]
+    assert any(
+        "[komari_agent.dsh] komari-agent: task_failed "
+        "kind=chat task_id=debug-failure-1 code=agent_error "
+        "detail=INVALID_REQUEST" in message
+        for message in debug_messages
+    )
+    assert "raw provider secret body" not in caplog.text
+    assert "https://secret.example/v1" not in caplog.text

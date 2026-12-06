@@ -19,6 +19,7 @@ from nonebot.exception import FinishedException
 from nonebot.permission import SUPERUSER
 from nonebot.plugin import require
 
+from komari_bot.agent import AgentHostError
 from komari_bot.decision import (  # noqa: TC001 - 消费方注解的契约类型
     DecisionEngineProtocol,
 )
@@ -44,7 +45,11 @@ from ..reply_fulfillment_domain import build_reply_fulfillment_id
 from ..services.admission_gate import effect_business_admitted
 from ..services.chat_result import ReplyResult
 from ..services.config_interface import get_config
-from ..services.dsh_chat_service import DshChatService, ImageTransportTaskError
+from ..services.dsh_chat_service import (
+    DshChatError,
+    DshChatService,
+    ImageTransportTaskError,
+)
 from ..services.image_downloader import extract_image_sources
 from ..services.image_failure import (
     ImageFailureSummary,
@@ -165,6 +170,7 @@ class ReplyFailureInfo:
     summary: str | None
     request_trace_id: str | None
     reaction_sent: bool
+    error_code: str | None = None
     image_failure_summary: ImageFailureSummary | None = None
 
 
@@ -950,9 +956,11 @@ class MessageHandler:
             )
             notify_superusers = False
         logger.debug(
-            "[KomariChat] 回复失败善后: reason={} error_type={} image={}",
+            "[KomariChat] 回复失败善后: reason={} error_type={} error_code={} trace_id={} image={}",
             reason,
             failure.error_type,
+            failure.error_code,
+            failure.request_trace_id,
             failure.image_failure_summary is not None,
         )
         # TSK-196 复审：图片 summary→diagnostic 映射单独隔离。映射意外失败时
@@ -1398,6 +1406,11 @@ class MessageHandler:
                         summary=str(exc),
                         request_trace_id=request_trace_id,
                         reaction_sent=reaction_sent,
+                        error_code=(
+                            exc.code
+                            if isinstance(exc, (AgentHostError, DshChatError))
+                            else None
+                        ),
                         image_failure_summary=(
                             exc.summary
                             if isinstance(exc, ImageUnderstandingFailureError)

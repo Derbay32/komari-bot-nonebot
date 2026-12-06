@@ -380,11 +380,11 @@ class AgentHost:
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if len(text) > _LOG_LINE_LIMIT:
                     text = f"{text[:_LOG_LINE_LIMIT]}…"
-                self._log.info("[komari_agent.dsh] %s", text)
+                self._log.debug("[komari_agent.dsh] %s", text)
         except asyncio.CancelledError:
             raise
         except (ValueError, OSError):
-            self._log.info("[komari_agent.dsh] stderr closed")
+            self._log.debug("[komari_agent.dsh] stderr closed")
 
     def _dispatch(self, frame: ServerFrame) -> None:
         match frame:
