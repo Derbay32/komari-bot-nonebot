@@ -498,6 +498,7 @@ async def test_user_message_and_delivered_reply_reach_hindsight_as_one_dialogue(
     loop: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
     _wire_entry(monkeypatch, loop.orchestrator)
     handler = _handler(loop.orchestrator)
     repository = _CommitmentRepository(

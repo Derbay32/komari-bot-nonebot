@@ -240,6 +240,7 @@ async def test_fixed_failure_text_restricted_not_notified(
     failure = SimpleNamespace(
         stage="generate",
         error_type="SomeError",
+        error_code=None,
         summary="x",
         request_trace_id="chat-1",
         reaction_sent=True,

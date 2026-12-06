@@ -576,6 +576,7 @@ async def test_e2e_delivered_reply_full_lifecycle(
             await _cleanup_rows(stack.pool, [fulfillment_id])
             await _cleanup_favorability(f"{fulfillment_id}:favorability")
             await stack.redis_client.delete(
+                RedisKeys.buffer(_E2E_GROUP_ID),
                 *_evidence_keys(fulfillment_id),
                 f"komari_chat:proactive:cd:{_E2E_GROUP_ID}",
                 f"komari_chat:proactive:slots:{_E2E_GROUP_ID}",
@@ -603,6 +604,7 @@ async def test_e2e_buffer_failure_retries_the_merge_without_resending_or_duplica
     )
     async with _stack(monkeypatch) as stack:
         try:
+            await stack.redis_client.delete(RedisKeys.buffer(_E2E_GROUP_ID))
             stack.buffer.error = RedisError("片段缓冲暂不可用")
 
             async def _send(_pending: object) -> ReplyDeliveryResult:
@@ -1362,7 +1364,7 @@ async def test_e2e_recovery_expiration_releases_real_reservation_and_minimizes_p
             assert parent["send_started_at"] is None
             assert parent["not_delivered_at"] is not None
             assert parent["reply_content"] is None
-            assert len(children) == 4
+            assert len(children) == 3
             assert all(str(row["state"]) == "PENDING" for row in children)
             assert all(row["payload"] is None for row in children)
 

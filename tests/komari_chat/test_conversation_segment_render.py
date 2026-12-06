@@ -29,6 +29,11 @@ from komari_bot.plugins.komari_chat.services.conversation_render import (
 SHANGHAI = timezone(timedelta(hours=8))
 
 
+@pytest.fixture(autouse=True)
+def _default_shanghai_tz(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+
+
 def _ts(hour: int, minute: int, second: int = 0) -> float:
     return datetime(2026, 12, 7, hour, minute, second, tzinfo=SHANGHAI).timestamp()
 

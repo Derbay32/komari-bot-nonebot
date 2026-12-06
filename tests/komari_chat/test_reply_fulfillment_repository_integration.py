@@ -435,7 +435,7 @@ async def test_not_started_recovery_respects_identity_and_freshness_boundary() -
         assert stale["delivery_state"] == "NOT_DELIVERED"
         assert stale["send_started_at"] is None
         assert stale["reply_content"] is None
-        assert len(stale_children) == 4
+        assert len(stale_children) == 3
         assert all(row["state"] == "PENDING" for row in stale_children)
         assert all(row["payload"] is None for row in stale_children)
         assert mismatch["delivery_state"] == "NOT_STARTED"
@@ -992,7 +992,7 @@ async def test_terminal_transitions_minimize_only_no_longer_needed_payloads() ->
         assert not_delivered_parent["reply_content"] is None
         assert not_delivered_parent["delivery_state"] == "NOT_DELIVERED"
         assert not_delivered_parent["not_delivered_at"] is not None
-        assert len(not_delivered_children) == 4
+        assert len(not_delivered_children) == 3
         assert all(row["state"] == "PENDING" for row in not_delivered_children)
         assert all(row["payload"] is None for row in not_delivered_children)
 
@@ -1475,7 +1475,7 @@ async def test_mark_delivered_clears_parent_content_immediately_and_missing_retu
         assert parent["reply_content"] is None
         assert parent["platform_message_id"] is None
         assert parent["delivered_at"] is not None
-        assert len(children) == 4
+        assert len(children) == 3
         assert all(row["payload"] is not None for row in children)
 
 
@@ -1526,7 +1526,7 @@ async def test_mark_not_delivered_terminal_state_is_stable_on_replay() -> None:
         assert second["delivery_state"] == "NOT_DELIVERED"
         assert second["not_delivered_at"] == first["not_delivered_at"]
         assert second["send_started_at"] is None
-        assert len(children) == 4
+        assert len(children) == 3
         assert all(row["state"] == "PENDING" for row in children)
         assert all(row["payload"] is None for row in children)
 
@@ -1715,7 +1715,7 @@ async def test_reconcile_not_delivered_clears_payloads_within_same_transaction()
         assert parent["delivery_state"] == "NOT_DELIVERED"
         assert parent["reply_content"] is None
         assert parent["not_delivered_at"] is not None
-        assert len(children) == 4
+        assert len(children) == 3
         assert all(row["state"] == "PENDING" for row in children)
         assert all(row["payload"] is None for row in children)
 

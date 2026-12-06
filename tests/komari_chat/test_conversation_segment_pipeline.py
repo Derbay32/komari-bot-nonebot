@@ -88,6 +88,7 @@ class _Pipeline:
 def pipeline(monkeypatch: pytest.MonkeyPatch) -> _Pipeline:
     import komari_bot.plugins.character_binding as character_binding_package
 
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
     backend = RetainBackend()
     config: dict[str, Any] = {"value": service_config()}
     service = build_hindsight_service(
