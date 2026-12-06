@@ -24,7 +24,7 @@ from hindsight_client import Hindsight, RetainResponse
 from hindsight_client_api.exceptions import NotFoundException
 from hindsight_client_api.models.document_response import DocumentResponse
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 RESERVED_METADATA_PREFIX = "komari_online_"
 RESERVED_METADATA_KEYS: tuple[str, ...] = (
     "komari_online_schema",
@@ -33,7 +33,7 @@ RESERVED_METADATA_KEYS: tuple[str, ...] = (
     "komari_online_operation_id",
     "komari_online_target_fingerprint",
 )
-DOCUMENT_ID_PREFIX = "komari-online-v1-"
+DOCUMENT_ID_PREFIX = "komari-online-v2-"
 MINIMUM_API_VERSION = (1, 1, 0)
 
 _TARGET_FINGERPRINT_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -45,12 +45,14 @@ _SERIALIZED_FIELDS = frozenset(
         "content",
         "timestamp",
         "metadata",
+        "context",
     }
 )
 
 _MSG_TARGET_FINGERPRINT = "target fingerprint must be 64 hex characters"
 _MSG_SOURCE_ID = "source id must be a non-blank string"
 _MSG_CONTENT = "content must be a non-blank string"
+_MSG_CONTEXT = "context must be a non-blank string or None"
 _MSG_TIMESTAMP = "timestamp must be a finite timezone-aware datetime"
 _MSG_METADATA = "metadata must be a string-to-string object without reserved keys"
 _MSG_TEXT = "text must be valid UTF-8 without NUL characters"
@@ -131,6 +133,7 @@ class HindsightRetainRequest:
     _content: str = field(repr=False)
     _timestamp: datetime | None = field(repr=False)
     _metadata_items: tuple[tuple[str, str], ...] = field(repr=False)
+    _context: str | None = field(default=None, repr=False)
 
     @classmethod
     def create(
@@ -141,6 +144,7 @@ class HindsightRetainRequest:
         content: str,
         timestamp: datetime | None,
         metadata: Mapping[str, str],
+        context: str | None = None,
     ) -> Self:
         """Validate and freeze one caller-owned retain request."""
         if not isinstance(target_fingerprint, str) or not (
@@ -153,12 +157,17 @@ class HindsightRetainRequest:
         if not isinstance(content, str) or not content.strip():
             raise ValueError(_MSG_CONTENT)
         _validate_text(content)
+        if context is not None:
+            if not isinstance(context, str) or not context.strip():
+                raise ValueError(_MSG_CONTEXT)
+            _validate_text(context)
         return cls(
             _target_fingerprint=target_fingerprint.lower(),
             _source_id=source_id,
             _content=content,
             _timestamp=_freeze_timestamp(timestamp),
             _metadata_items=_freeze_metadata(metadata),
+            _context=context,
         )
 
     @classmethod
@@ -174,13 +183,15 @@ class HindsightRetainRequest:
         source_id = value["source_id"]
         content = value["content"]
         metadata = value["metadata"]
+        context = value["context"]
         if not (
             isinstance(target_fingerprint, str)
             and isinstance(source_id, str)
             and isinstance(content, str)
             and isinstance(metadata, Mapping)
+            and (context is None or isinstance(context, str))
         ):
-            raise ValueError(_MSG_SERIALIZED)  # noqa: TRY004
+            raise ValueError(_MSG_SERIALIZED)
 
         raw_timestamp = value["timestamp"]
         timestamp: datetime | None = None
@@ -198,6 +209,7 @@ class HindsightRetainRequest:
             content=content,
             timestamp=timestamp,
             metadata=metadata,
+            context=context,
         )
         if request.to_json() != dict(value):
             raise ValueError(_MSG_SERIALIZED)
@@ -224,6 +236,10 @@ class HindsightRetainRequest:
         return dict(self._metadata_items)
 
     @property
+    def context(self) -> str | None:
+        return self._context
+
+    @property
     def document_id(self) -> str:
         material = canonical_json(
             {
@@ -242,7 +258,7 @@ class HindsightRetainRequest:
     @property
     def operation_id(self) -> str:
         name = (
-            "komari:hindsight:retain:v1:"
+            "komari:hindsight:retain:v2:"
             f"{self._target_fingerprint}:{self.document_id}:{self.payload_sha256}"
         )
         return str(uuid.uuid5(uuid.NAMESPACE_URL, name))
@@ -256,6 +272,7 @@ class HindsightRetainRequest:
             "content": self._content,
             "timestamp": _serialize_timestamp(self._timestamp),
             "metadata": dict(self._metadata_items),
+            "context": self._context,
         }
 
 
@@ -290,7 +307,7 @@ def _parse_api_version(raw: str) -> tuple[int, int, int] | None:
 
 def _reserved_metadata(request: HindsightRetainRequest) -> dict[str, str]:
     return {
-        "komari_online_schema": "1",
+        "komari_online_schema": "2",
         "komari_online_source_id": request.source_id,
         "komari_online_payload_sha256": request.payload_sha256,
         "komari_online_operation_id": request.operation_id,
@@ -411,7 +428,10 @@ def _retain_kwargs(
             **request.metadata,
             **_reserved_metadata(request),
         },
+        "update_mode": "replace",
     }
+    if request.context is not None:
+        item["context"] = request.context
     if request.timestamp is not None:
         item["timestamp"] = _serialize_timestamp(request.timestamp)
     return {

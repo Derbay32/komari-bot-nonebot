@@ -76,6 +76,56 @@ prompt_schema 与旧服务文件。
 7. 接收确认不表示提取或索引已完成。
 8. 记忆失败不撤销已确认送达事实。
 
+### 在线写入协议 v2
+
+`HindsightRetainRequest` 是不可变请求值对象。
+协议版本为 `2`，文档前缀为 `komari-online-v2-`。
+
+序列化字段固定为 `version`、`target_fingerprint`、`source_id`、`content`、
+`timestamp`、`metadata`、`context` 七项。
+`from_json()` 只接受与规范形态逐字一致的对象。
+版本 `1` 载荷与缺失、多余或非规范字段一律拒绝。
+
+`context` 是可选字段，默认 `None`。
+提供时必须是非纯空白字符串，且为无 NUL 的合法 UTF-8。
+`context` 进入 `payload_sha256` 与 `operation_id` 派生。
+修改 `context` 会改变载荷摘要与操作标识。
+
+写入使用官方 SDK `aretain_batch`：
+
+| 位置 | 取值 |
+| --- | --- |
+| batch `bank_id` | 会话设置中的 bank 标识 |
+| batch `items` | 单元素列表，`items_count` 必须为 `1` |
+| batch `document_id` | `request.document_id` |
+| batch `retain_async` | `True` |
+| batch `operation_id` | `request.operation_id` |
+| item `update_mode` | `replace` |
+| item `context` | `request.context`，为 `None` 时不传入 |
+
+保留元数据写入 `komari_online_*` 键，`komari_online_schema` 为 `2`。
+调用方 `metadata` 不能使用该前缀。
+
+### 幂等预检
+
+提交前按 `document_id` 读取既有文档。
+以下全部一致时视为幂等已接收，不再发送写入：
+
+- 文档 `id`
+- 文档 `bank_id`
+- `original_text` 与 `request.content` 逐字相同
+- 业务 `metadata` 与保留元数据全部相同
+
+任一项不一致，包括仅 `context` 变化导致 `komari_online_payload_sha256`
+或 `komari_online_operation_id` 不同，都返回 `document_conflict`。
+`document_conflict` 是永久失败，不触发恢复冷却，也不覆盖既有文档。
+
+### 历史文档
+
+`update_mode="replace"` 只作用于 `komari-online-v2-*` 文档。
+既有的 `komari-online-v1-*` 单条历史文档保持不动。
+本插件不执行离线清洗或重导。
+
 ## 正式来源存储
 
 旧四层表仍保留在数据库中：
