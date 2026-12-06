@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException
+from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Response
 from fastapi import Path as ApiPath
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from nonebot import logger
 from pydantic import BaseModel, ConfigDict, Field
 from starlette import status
@@ -32,7 +35,9 @@ from komari_bot.management.management_audit import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Coroutine, Sequence
+
+    from starlette.requests import Request
 
     from komari_bot.management.management_api import ManagementTokenSource
     from komari_bot.management.management_audit import ManagementAuditRecorder
@@ -93,6 +98,31 @@ def _not_found(detail: str) -> HTTPException:
 
 def _conflict(detail: str = "提示词配置已被其他请求修改，请重新读取后重试") -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+
+class _SanitizedPromptAPIRoute(APIRoute):
+    """路由级校验异常边界：不回显原始输入，避免孤立代理项触发响应编码 500。"""
+
+    def get_route_handler(
+        self,
+    ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original = super().get_route_handler()
+
+        async def sanitized(request: Request) -> Response:
+            try:
+                return await original(request)
+            except RequestValidationError as exc:
+                detail = (
+                    "提示词包含无效 Unicode 字符"
+                    if any(err.get("type") == "string_unicode" for err in exc.errors())
+                    else "请求参数校验失败"
+                )
+                return JSONResponse(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    content={"detail": detail},
+                )
+
+        return sanitized
 
 
 def _parse_expected_revision(if_match: str) -> int:
@@ -252,6 +282,7 @@ def create_prompt_router(
         prefix=API_PREFIX,
         dependencies=[Depends(auth_dependency)],
         tags=["komari-management-prompt"],
+        route_class=_SanitizedPromptAPIRoute,
     )
 
     @router.get("/resources", response_model=PromptResourceListResponse)

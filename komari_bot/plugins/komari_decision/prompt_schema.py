@@ -24,7 +24,7 @@ DISPLAY_NAME = "Komari Decision Prompt"
 class KomariDecisionPromptSchema(TypedPromptModel, table=True):
     """Jev 判定提示词强类型表（单行，由 PromptStorage 管理）。
 
-    正文列统一为 TEXT；非空与内容预算校验继续由
+    正文列统一为 TEXT；非空与合法 UTF-8 校验继续由
     ``validate_prompt_values`` 在写入前承担，不下沉到模型。
     """
 

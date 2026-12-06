@@ -41,9 +41,8 @@ from komari_bot.config.typed_config import (
 )
 from komari_bot.db.orm_config import get_orm_database_url
 from komari_bot.llm.content_budget import (
-    CONTENT_TEXT_BUDGET,
     ContentValidationError,
-    validate_text_budget,
+    validate_utf8_text,
 )
 
 T = TypeVar("T")
@@ -609,7 +608,7 @@ def validate_prompt_values(
     """按资源 Schema 校验字段载荷并返回清洗后的字段子集。
 
     字段白名单来自 ``ensure_typed_prompt_model(resource.resource_id)`` 对应
-    的强类型 Schema（TSK-191）：未知/跨资源字段、空白字段与超预算字段一律
+    的强类型 Schema（TSK-191）：未知/跨资源字段、空白字段与非法 UTF-8 一律
     拒绝。允许传入单个字段（PATCH），也允许传入完整字段集（保存/替换由
     调用方另行做集合完整性校验）。
     """
@@ -626,11 +625,7 @@ def validate_prompt_values(
             msg = f"提示词字段 {key} 必须是非空字符串"
             raise ValueError(msg)
         normalized = value.rstrip("\n")
-        validate_text_budget(
-            normalized,
-            label=f"提示词字段 {key}",
-            budget=CONTENT_TEXT_BUDGET,
-        )
+        validate_utf8_text(normalized, label=f"提示词字段 {key}")
         cleaned[key] = normalized
     return cleaned
 
@@ -660,8 +655,8 @@ def validate_prompt_snapshot(
     """校验 PostgreSQL 快照足以冷启动并返回原样快照（TSK-191）。
 
     字段必须与 resource_id 对应 Schema 恰好一致、全部为非空字符串且通过
-    共享内容预算；无行（空快照）/缺字段/空白字段/异资源（未知）字段或
-    超预算值都抛 ``RuntimeError`` 并点名 Prompt 资源与字段。只校验不改写
+    合法 UTF-8 校验；无行（空快照）/缺字段/空白字段/异资源（未知）字段或
+    非法编码值都抛 ``RuntimeError`` 并点名 Prompt 资源与字段。只校验不改写
     正文，绝不并入任何 Python 默认内容。
     """
     allowed = prompt_resource_field_names(resource.resource_id)
@@ -695,15 +690,14 @@ def validate_prompt_snapshot(
         value = prompt_data[field]
         assert isinstance(value, str) and value.strip()
         try:
-            validate_text_budget(
+            validate_utf8_text(
                 value,
                 label=f"Prompt 资源 {resource.resource_id} 字段 {field}",
-                budget=CONTENT_TEXT_BUDGET,
             )
         except ContentValidationError as exc:
             msg = (
                 f"komari_bot Prompt 资源 {resource.resource_id}"
-                f"（{resource.display_name}）的 PostgreSQL 快照不符合内容预算，"
+                f"（{resource.display_name}）的 PostgreSQL 快照包含无效字符，"
                 f"无法冷启动: {exc}"
             )
             raise RuntimeError(msg) from exc

@@ -39,7 +39,7 @@ from komari_bot.db.seed_bootstrap import (
     SeedValidationError,
     load_decision_prompt_seed,
 )
-from komari_bot.llm.content_budget import CONTENT_TEXT_BUDGET, validate_text_budget
+from komari_bot.llm.content_budget import validate_utf8_text
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CLI_MODULE = "komari_bot.db.seed_bootstrap"
@@ -231,9 +231,9 @@ def _invalid_asset_bodies(values: dict[str, str]) -> dict[str, str]:
             )
             for field in RETIRED_FIELDS
         },
-        "overbudget-field": _decision_text(
+        "invalid-utf8-surrogate": _decision_text(
             values,
-            raw_overrides={fields[0]: json.dumps("x" * (12_000 + 1))},
+            raw_overrides={fields[0]: f'"bad\\uD800-{SENTINEL}"'},
         ),
     }
 
@@ -257,12 +257,12 @@ INVALID_ASSET_CASES = (
     "non-string-field",
     "extra-field",
     *(f"retired-{field.replace('_', '-')}" for field in RETIRED_FIELDS),
-    "overbudget-field",
+    "invalid-utf8-surrogate",
 )
 
 
 def test_bundled_decision_asset_is_complete_and_budget_valid() -> None:
-    """资产契约：非空 version + 与 Schema 一一对应的十一个非空预算内正文。"""
+    """资产契约：非空 version + 与 Schema 一一对应的十一个非空合法 UTF-8 正文。"""
     raw = _load_asset_document()
     assert str(raw.get("version") or "").strip(), (
         "判定初始数据必须携带非空 version 标记"
@@ -279,10 +279,9 @@ def test_bundled_decision_asset_is_complete_and_budget_valid() -> None:
         assert isinstance(text, str) and text.strip(), (
             f"判定 Prompt 字段 {field} 的初始值必须是非空字符串"
         )
-        validate_text_budget(
+        validate_utf8_text(
             text,
             label=f"判定 Prompt 初始数据字段 {field}",
-            budget=CONTENT_TEXT_BUDGET,
         )
 
 
@@ -391,3 +390,21 @@ def test_optional_seed_cancellation_propagates_without_success_diagnostic(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
+
+
+def test_load_decision_prompt_seed_accepts_long_fields_past_old_budget(
+    tmp_path: Path,
+) -> None:
+    """ADR-0024：判定初始资产字段超过原 CONTENT_TEXT_BUDGET 时仍可校验通过并进入 CLI 播种。"""
+    values = _sentinel_values()
+    values[CONTRACT_FIELDS[0]] = "字" * 15_000
+    path = _write(tmp_path, "decision-long.yaml", _decision_text(values))
+
+    loaded = load_decision_prompt_seed(path)
+    assert loaded == values
+
+    result = _run_seed_cli("--decision-seed-file", str(path))
+    output = _combined(result)
+    assert result.returncode == 0, output
+    assert output.count(OPTIONAL_UNAVAILABLE_MESSAGE) == 1, output
+    assert "初始数据校验失败" not in output, output

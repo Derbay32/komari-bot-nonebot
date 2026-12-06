@@ -21,7 +21,7 @@ from komari_bot.db.seed_bootstrap import (
     SeedValidationError,
     load_agent_prompt_seed,
 )
-from komari_bot.llm.content_budget import CONTENT_TEXT_BUDGET, validate_text_budget
+from komari_bot.llm.content_budget import validate_utf8_text
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CLI_MODULE = "komari_bot.db.seed_bootstrap"
@@ -109,9 +109,9 @@ def _invalid_asset_bodies(values: dict[str, str]) -> dict[str, str]:
             values,
             raw_overrides={f"unexpected_{SENTINEL}": '"x"'},
         ),
-        "overbudget-field": _agent_text(
+        "invalid-utf8-surrogate": _agent_text(
             values,
-            raw_overrides={"chat": json.dumps("x" * (12_000 + 1))},
+            raw_overrides={"chat": f'"bad\\uD800-{SENTINEL}"'},
         ),
     }
 
@@ -133,7 +133,7 @@ INVALID_ASSET_CASES = (
     "blank-field",
     "non-string-field",
     "extra-field",
-    "overbudget-field",
+    "invalid-utf8-surrogate",
 )
 
 
@@ -169,10 +169,9 @@ def test_bundled_agent_asset_is_complete_and_budget_valid() -> None:
     assert set(values) == set(CONTRACT_KINDS)
     for kind, text in values.items():
         assert isinstance(text, str) and text.strip()
-        validate_text_budget(
+        validate_utf8_text(
             text,
             label=f"DSH 预设 Prompt 初始数据字段 {kind}",
-            budget=CONTENT_TEXT_BUDGET,
         )
 
 
@@ -371,3 +370,40 @@ async def test_seed_cli_preserves_admin_prompt_and_existing_model_bindings(
         assert saved_binding.model == "demo-model"
     finally:
         await verify_host.close()
+
+
+@pytest.mark.asyncio
+async def test_seed_cli_populates_long_dsh_prompts_past_64k_pipe_and_128k_char_caps(
+    tmp_path: Path,
+) -> None:
+    """ADR-0024：离线播种可将超 64 KiB 管道旧限与超 128 KiB 字符旧限的预设写入 DSH 并完整读回。"""
+    data_dir = tmp_path / "data"
+    long_values = {
+        "chat": "鞠" * 25_000,
+        "summary": "s" * 140_000,
+    }
+    agent_path = _write(tmp_path, "agent-long.yaml", _agent_text(long_values))
+
+    assert load_agent_prompt_seed(agent_path) == long_values
+
+    result = _run_seed_cli(
+        "--decision-seed-file",
+        str(tmp_path / "absent-decision.yaml"),
+        "--agent-seed-file",
+        str(agent_path),
+        "--agent-data-dir",
+        str(data_dir),
+    )
+    output = _combined(result)
+    assert result.returncode == 0, output
+    assert "补齐 2 项，保留 0 项" in output
+    assert AGENT_UNAVAILABLE_MESSAGE not in output
+
+    host = AgentHost(data_dir=data_dir)
+    client = DshManagementClient(lambda: host)
+    await host.start()
+    try:
+        assert (await client.get_prompt("chat")).value == long_values["chat"]
+        assert (await client.get_prompt("summary")).value == long_values["summary"]
+    finally:
+        await host.close()

@@ -255,3 +255,40 @@ async def test_get_template_keeps_last_valid_cache_on_db_failure_and_refreshes(
     clock["now"] += 2.0
     assert await getter() == v2
     assert storage.calls == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resource_id", PROMPT_RESOURCE_IDS)
+async def test_get_template_accepts_long_prompts_past_old_business_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    resource_id: str,
+) -> None:
+    """ADR-0024：运行时加载器放行超过原 CONTENT_TEXT_BUDGET 的合法长提示词。"""
+    _reset_all_loaders()
+    row = {
+        field: f"{'字' * 15_000}-{field}"
+        for field in sorted(prompt_resource_field_names(resource_id))
+    }
+    _install_storage(monkeypatch, [_stored(resource_id, row, revision=1)])
+
+    template = await _loader_module(resource_id).get_template()
+    assert template == row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resource_id", PROMPT_RESOURCE_IDS)
+async def test_get_template_rejects_invalid_utf8_surrogate_field(
+    monkeypatch: pytest.MonkeyPatch,
+    resource_id: str,
+) -> None:
+    """ADR-0024：运行时加载器继续拒绝含孤立代理项的非法 UTF-8 字段并点名资源和字段。"""
+    _reset_all_loaders()
+    fields = sorted(prompt_resource_field_names(resource_id))
+    bad_field = fields[0]
+    row = prompt_marker_values(resource_id)
+    row[bad_field] = "非法\ud800代理"
+    _install_storage(monkeypatch, [_stored(resource_id, row, revision=1)])
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await _loader_module(resource_id).get_template()
+    _assert_error_names_resource_and_field(exc_info.value, resource_id, bad_field)

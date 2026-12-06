@@ -222,24 +222,23 @@ def test_validate_prompt_values_uses_schema_field_set_not_defaults() -> None:
 
 
 def test_validate_prompt_values_rejects_unknown_and_blank_fields() -> None:
-    """未知字段、空白字段、超预算字段一律拒绝（白名单来自资源 Schema）。
-
-    当前实现读不到 ``resource.defaults``（契约要求资源不再携带
-    defaults），因此本用例整体是 TSK-191 的可解释 RED；实现后空白/预算
-    断言必须命中正文校验语义，而不是被当作「未知字段」。
-    """
+    """未知字段、空白字段、非法 UTF-8 一律拒绝，并放行超过原预算的合法长文案。"""
     resource = _resource("komari_decision")
     field_name = sorted(prompt_resource_field_names(resource.resource_id))[0]
+    long_prompt = "字" * 20_000
 
     assert validate_prompt_values(resource, {field_name: "新值"}) == {
         field_name: "新值"
+    }
+    assert validate_prompt_values(resource, {field_name: f"{long_prompt}\n"}) == {
+        field_name: long_prompt
     }
     with pytest.raises(ValueError, match="未知提示词字段"):
         validate_prompt_values(resource, {"unknown": "新值"})
     with pytest.raises(ValueError, match="非空字符串"):
         validate_prompt_values(resource, {field_name: "   "})
-    with pytest.raises(ValueError, match="字符上限"):
-        validate_prompt_values(resource, {field_name: "字" * 12_001})
+    with pytest.raises(ValueError, match="无效 Unicode"):
+        validate_prompt_values(resource, {field_name: "非法\ud800代理"})
 
 
 @pytest.mark.parametrize("resource_id", PROMPT_RESOURCE_IDS)

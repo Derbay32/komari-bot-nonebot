@@ -18,7 +18,7 @@ Two independent optional assets are supported:
    bindings and credentials.
 
 Both assets enforce a strict closed YAML shape, reject duplicate keys and
-validate every text field against the shared content budget.  Each path is
+validate every text field as non-empty valid UTF-8.  Each path is
 strictly isolated: missing, malformed or failed optional initialization emits
 one fixed safe diagnostic and exits successfully without blocking the other
 path or independent services.  Cancellation and process signals continue to
@@ -42,10 +42,7 @@ import yaml
 from yaml.constructor import ConstructorError
 
 from komari_bot.config.typed_config import ensure_typed_prompt_model
-from komari_bot.llm.content_budget import (
-    CONTENT_TEXT_BUDGET,
-    validate_text_budget,
-)
+from komari_bot.llm.content_budget import validate_utf8_text
 
 from .orm_bootstrap import _bootstrap_nonebot
 
@@ -163,7 +160,7 @@ def _validate_mapping_fields(
     label: str,
     path: Path,
 ) -> dict[str, str]:
-    """Validate one closed string-valued prompt mapping against budget."""
+    """Validate one closed non-empty UTF-8 string-valued prompt mapping."""
     if not isinstance(mapping, dict):
         msg = f"{label}初始数据必须是对象: {path}"
         raise SeedValidationError(msg)
@@ -185,10 +182,9 @@ def _validate_mapping_fields(
             msg = f"{label}字段 {field} 的初始值必须是非空字符串（{path}）"
             raise SeedValidationError(msg)
         try:
-            validate_text_budget(
+            validate_utf8_text(
                 value,
                 label=f"{label}初始数据字段 {field}",
-                budget=CONTENT_TEXT_BUDGET,
             )
         except ValueError as exc:
             msg = f"{exc}（{path}）"
@@ -202,7 +198,7 @@ def _validate_prompt_values(
     resource_id: str,
     path: Path,
 ) -> dict[str, str]:
-    """Validate one closed prompt block against its typed schema and budget."""
+    """Validate one closed prompt block against its typed schema."""
     return _validate_mapping_fields(
         mapping,
         expected_fields=_prompt_schema_fields(resource_id),

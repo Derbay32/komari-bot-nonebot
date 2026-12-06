@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -33,7 +34,7 @@ import pytest
 from fastapi import FastAPI
 
 from komari_bot.config import prompt_storage as storage_module
-from komari_bot.config.prompt_storage import StoredPrompt
+from komari_bot.config.prompt_storage import PromptTemplateLoader, StoredPrompt
 from komari_bot.plugins.komari_management.managed_resources import (
     ManagedPromptResource,
 )
@@ -374,12 +375,12 @@ async def test_decision_prompt_writes_reject_stale_or_missing_revision(
 
 
 @pytest.mark.asyncio
-async def test_decision_prompt_writes_reject_unknown_missing_blank_budget_and_retired_fields(
+async def test_decision_prompt_writes_reject_unknown_missing_blank_invalid_utf8_and_retired_fields(
     app: App,
     monkeypatch: pytest.MonkeyPatch,
     store: _PromptStore,
 ) -> None:
-    """AC：退役旧列名、未知字段、缺失字段、空白正文与超预算正文均被拒绝，不写库。"""
+    """AC：退役旧列名、未知字段、缺失字段、空白正文与非法 UTF-8 均被拒绝，不写库。"""
     original = dict(store.values)
 
     async with app.test_server(asgi=cast("Any", _build_app(monkeypatch, store))) as ctx:
@@ -403,10 +404,27 @@ async def test_decision_prompt_writes_reject_unknown_missing_blank_budget_and_re
             json={"value": "   "},
             headers=_write_headers("prompt-blank-field", 1),
         )
-        overbudget_patch = await client.patch(
+        surrogate_patch = await client.patch(
             f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/summary_request_criteria_true",
-            json={"value": "x" * 12_001},
-            headers=_write_headers("prompt-overbudget-field", 1),
+            data=b'{"value": "bad\\uD800text"}',
+            headers={
+                **_write_headers("prompt-surrogate-patch", 1),
+                "Content-Type": "application/json",
+            },
+        )
+        surrogate_put_body = {**_marker_values(), "role_description": "__SURROGATE__"}
+        surrogate_put_raw = (
+            json.dumps(surrogate_put_body, ensure_ascii=False)
+            .replace('"__SURROGATE__"', '"bad\\uD800text"')
+            .encode("utf-8")
+        )
+        surrogate_put = await client.put(
+            f"{API_PREFIX}/resources/{RESOURCE_ID}",
+            data=surrogate_put_raw,
+            headers={
+                **_write_headers("prompt-surrogate-put", 1),
+                "Content-Type": "application/json",
+            },
         )
         cross_resource_patch = await client.patch(
             f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/system_prompt",
@@ -433,12 +451,59 @@ async def test_decision_prompt_writes_reject_unknown_missing_blank_budget_and_re
     assert unknown_put.status_code == 422
     assert incomplete_put.status_code == 422
     assert blank_patch.status_code == 422
-    assert overbudget_patch.status_code == 422
+    assert surrogate_patch.status_code == 422
+    assert surrogate_put.status_code == 422
     assert cross_resource_patch.status_code == 404
     assert [resp.status_code for resp in retired_puts] == [422] * len(RETIRED_FIELDS)
     assert [resp.status_code for resp in retired_patches] == [404] * len(RETIRED_FIELDS)
     assert store.values == original
     assert store.revision == 1
+
+
+@pytest.mark.asyncio
+async def test_decision_prompt_put_patch_and_loader_allow_long_prompts(
+    app: App,
+    monkeypatch: pytest.MonkeyPatch,
+    store: _PromptStore,
+) -> None:
+    """ADR-0024：PUT 全量替换与 PATCH 单字段均允许超原内容预算正文，并可通过加载器冷启动校验。"""
+    long_put = {field: f"{'字' * 15_000}-{field}" for field in CONTRACT_FIELDS}
+    long_patch = "长" * 20_000
+
+    async with app.test_server(asgi=cast("Any", _build_app(monkeypatch, store))) as ctx:
+        client = ctx.get_client()
+        put_resp = await client.put(
+            f"{API_PREFIX}/resources/{RESOURCE_ID}",
+            json=long_put,
+            headers=_write_headers("prompt-long-put", 1),
+        )
+        patch_resp = await client.patch(
+            f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/role_description",
+            json={"value": long_patch},
+            headers=_write_headers("prompt-long-patch", 2),
+        )
+        detail = await client.get(
+            f"{API_PREFIX}/resources/{RESOURCE_ID}",
+            headers=_read_headers(),
+        )
+
+    assert put_resp.status_code == 200
+    assert put_resp.json()["values"] == long_put
+    assert put_resp.json()["revision"] == 2
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["values"]["role_description"] == long_patch
+    assert patch_resp.json()["revision"] == 3
+    assert detail.status_code == 200
+    assert detail.json()["values"]["role_description"] == long_patch
+
+    loader = PromptTemplateLoader(
+        resource_id=RESOURCE_ID,
+        display_name=DISPLAY_NAME,
+        log_prefix="[Jev long test]",
+    )
+    loaded = await loader.get_template_async()
+    assert loaded["role_description"] == long_patch
+    assert loaded["summary_request_criteria_true"] == long_put["summary_request_criteria_true"]
 
 
 @pytest.mark.asyncio
