@@ -26,7 +26,13 @@ from .reply_fulfillment_ops_errors import (
     ReplyFulfillmentOpsNotFoundError,
     ReplyFulfillmentOpsValidationError,
 )
+from .services import conversation_runtime
 from .services.admission_gate import effect_business_admitted
+from .services.conversation_flush import ConversationFlushOrchestrator
+from .services.conversation_segment_store import (
+    SEGMENT_SHUTDOWN_TIMEOUT_SECONDS,
+    ConversationSegmentStore,
+)
 from .services.proactive_reservation import ProactiveReservationService
 from .services.reply_delivery_onebot import DeliveryRequest, OneBotReplySender
 from .services.reply_fulfillment_ops import (
@@ -98,6 +104,9 @@ _reply_fulfillment_components: tuple[Any, Any, Any] | None = None
 _reply_fulfillment_ops: ReplyFulfillmentOpsService | None = None
 _reply_fulfillment_ops_components: tuple[Any, Any] | None = None
 _reply_fulfillment_worker_task: asyncio.Task[None] | None = None
+_conversation_flush: ConversationFlushOrchestrator | None = None
+_conversation_flush_components: tuple[Any, ...] | None = None
+_conversation_flush_worker_task: asyncio.Task[None] | None = None
 
 
 def _resolve_runtime_components() -> tuple[Any, Any, Any] | None:
@@ -261,6 +270,82 @@ def get_reply_fulfillment_ops_service() -> ReplyFulfillmentOpsService | None:
     return _reply_fulfillment_ops
 
 
+def get_conversation_flush_orchestrator() -> ConversationFlushOrchestrator | None:
+    """构建/复用记忆对话片段刷盘编排器（顶层窄接缝，未就绪返回 None）。
+
+    只依赖 ``komari_context`` 持有的 Redis 客户端与 Hindsight 调用侧，不新
+    建连接、不读取聊天配置；上下文 Redis 未就绪时安静返回 ``None``。
+    """
+    global _conversation_flush, _conversation_flush_components  # noqa: PLW0603
+
+    context_store = context_plugin.get_context_store()
+    if context_store is None:
+        return None
+    components = (context_store,)
+    if _conversation_flush is None or _conversation_flush_components != components:
+        redis_client = getattr(context_store, "redis", None)
+        if redis_client is None:
+            return None
+        _conversation_flush = ConversationFlushOrchestrator(
+            store=ConversationSegmentStore(redis_client),
+        )
+        _conversation_flush_components = components
+    conversation_runtime.set_conversation_flush_orchestrator(_conversation_flush)
+    return _conversation_flush
+
+
+async def _conversation_flush_worker() -> None:
+    """记忆对话片段后台刷盘循环（固定扫描节奏 + 追加即时唤醒）。"""
+    while True:
+        orchestrator = get_conversation_flush_orchestrator()
+        if orchestrator is None:
+            # 上下文 Redis 未就绪：安静等待，不报错也不抢跑刷盘。
+            await asyncio.sleep(5)
+            continue
+        try:
+            await orchestrator.run_forever()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[KomariChat] 记忆对话片段刷盘循环失败")
+            await asyncio.sleep(5)
+
+
+async def _start_conversation_flush_worker() -> None:
+    """启动单进程记忆对话片段刷盘任务。"""
+    global _conversation_flush_worker_task  # noqa: PLW0603
+    if (
+        _conversation_flush_worker_task is None
+        or _conversation_flush_worker_task.done()
+    ):
+        _conversation_flush_worker_task = asyncio.create_task(
+            _conversation_flush_worker()
+        )
+
+
+async def _stop_conversation_flush_worker() -> None:
+    """先停止常规循环，再在预算内强制封口并尽力刷盘。"""
+    global _conversation_flush_worker_task, _conversation_flush  # noqa: PLW0603
+    global _conversation_flush_components  # noqa: PLW0603
+
+    task = _conversation_flush_worker_task
+    _conversation_flush_worker_task = None
+    if task is not None:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    orchestrator = _conversation_flush
+    conversation_runtime.clear_conversation_flush_orchestrator()
+    _conversation_flush = None
+    _conversation_flush_components = None
+    if orchestrator is None:
+        return
+    await orchestrator.shutdown_flush(
+        timeout_seconds=SEGMENT_SHUTDOWN_TIMEOUT_SECONDS
+    )
+
+
 async def _reply_fulfillment_worker() -> None:
     """周期恢复中断的回复履约：发送前恢复、承诺推进、告警与小时级清理。"""
     while True:
@@ -300,6 +385,8 @@ async def _stop_reply_fulfillment_worker() -> None:
 
 driver = get_driver()
 driver.on_startup(_start_reply_fulfillment_worker)
+driver.on_startup(_start_conversation_flush_worker)
+driver.on_shutdown(_stop_conversation_flush_worker)
 driver.on_shutdown(_stop_reply_fulfillment_worker)
 
 

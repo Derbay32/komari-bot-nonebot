@@ -911,3 +911,88 @@ def test_fulfillment_config_reads_only_the_chat_config_owner(
     assert not hasattr(fulfillment_config, "global_interaction_enabled")
     assert not hasattr(fulfillment_config, "global_interaction_trigger_size")
     assert not hasattr(chat_module, "get_context_config")
+
+
+@pytest.mark.asyncio
+async def test_conversation_flush_loop_starts_and_flushes_on_shutdown(
+    chat_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TSK-223：生命周期并列启动片段刷盘循环，关闭时先停循环再预算内刷盘。"""
+    lifespan = chat_module.driver._lifespan
+    assert chat_module._start_conversation_flush_worker in lifespan._startup_funcs
+    assert chat_module._stop_conversation_flush_worker in lifespan._shutdown_funcs
+
+    fake_asyncio = _FakeAsyncio()
+    monkeypatch.setattr(chat_module, "asyncio", fake_asyncio)
+    started: list[int] = []
+    flushed: list[float] = []
+
+    class _Orchestrator:
+        async def run_forever(self) -> None:
+            started.append(1)
+            await asyncio.Event().wait()
+
+        async def shutdown_flush(self, timeout_seconds: float = 5.0) -> None:
+            flushed.append(timeout_seconds)
+
+    orchestrator = _Orchestrator()
+    monkeypatch.setattr(
+        chat_module,
+        "get_conversation_flush_orchestrator",
+        lambda: orchestrator,
+    )
+
+    await chat_module._start_conversation_flush_worker()
+    task = chat_module._conversation_flush_worker_task
+    assert task is not None
+    await _wait_for(lambda: started == [1])
+    assert not task.done()
+
+    await chat_module._start_conversation_flush_worker()
+    assert len(fake_asyncio.created_tasks) == 1
+
+    chat_module._conversation_flush = orchestrator
+    chat_module.conversation_runtime.set_conversation_flush_orchestrator(orchestrator)
+    await chat_module._stop_conversation_flush_worker()
+
+    assert chat_module._conversation_flush_worker_task is None
+    assert chat_module._conversation_flush is None
+    assert chat_module.conversation_runtime.get_conversation_flush_orchestrator() is None
+    assert flushed == [5.0]
+    assert task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_conversation_flush_loop_waits_quietly_without_context_store(
+    chat_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """上下文 Redis 未就绪时安静跳过，不构建编排器也不报错。"""
+    fake_asyncio = _FakeAsyncio()
+    monkeypatch.setattr(chat_module, "asyncio", fake_asyncio)
+    monkeypatch.setattr(chat_module, "_conversation_flush", None, raising=False)
+    monkeypatch.setattr(chat_module, "_conversation_flush_components", None, raising=False)
+    errors_logged: list[int] = []
+    monkeypatch.setattr(
+        chat_module,
+        "logger",
+        SimpleNamespace(exception=lambda *_args, **_kwargs: errors_logged.append(1)),
+    )
+
+    class _Store:
+        @staticmethod
+        def get_context_store() -> object | None:
+            return None
+
+    monkeypatch.setattr(chat_module, "context_plugin", _Store())
+
+    assert chat_module.get_conversation_flush_orchestrator() is None
+
+    await chat_module._start_conversation_flush_worker()
+    await _wait_for(lambda: len(fake_asyncio.sleep_calls) == 1)
+    assert fake_asyncio.sleep_calls == [5]
+    assert errors_logged == []
+
+    await chat_module._stop_conversation_flush_worker()
+    assert fake_asyncio.sleep_calls == [5]
