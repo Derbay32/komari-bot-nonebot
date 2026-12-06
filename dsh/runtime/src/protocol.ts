@@ -19,10 +19,10 @@ export const MAX_RESULT_BYTES = 512 * 1024
 export const MAX_FINAL_SUMMARY_CALLBACK_BYTES = MAX_RESULT_BYTES + 1024
 export const MAX_ERROR_MESSAGE_LENGTH = 200
 export const MAX_REASONING_EFFORT_LENGTH = 32
-export const MAX_PROMPT_CHARS = 128 * 1024
 export const MAX_PENDING_CALLBACKS = 16
 export const MAX_CONTROL_ARGS_BYTES = 64 * 1024
-export const MAX_CONTROL_RESULT_BYTES = 512 * 1024
+export const MAX_PROMPT_CONTROL_ARGS_BYTES = 512 * 1024
+export const MAX_CONTROL_RESULT_BYTES = MAX_PROMPT_CONTROL_ARGS_BYTES + 4 * 1024
 const CONTROL_OP_PATTERN = /^[a-z][a-z0-9_.-]{0,63}$/
 
 export type JsonPrimitive = string | number | boolean | null
@@ -39,6 +39,16 @@ export function callbackDataLimit(name: string, kind: TaskKind): number {
   return kind === 'summary' && name === 'summary.final_summary'
     ? MAX_FINAL_SUMMARY_CALLBACK_BYTES
     : MAX_CALLBACK_DATA_BYTES
+}
+
+/**
+ * The trusted per-operation control argument ceiling. Only `prompt.put` admits
+ * long system prompts up to 512 KiB; all other control operations stay at 64 KiB.
+ */
+export function controlArgsLimit(op: string): number {
+  return op === 'prompt.put'
+    ? MAX_PROMPT_CONTROL_ARGS_BYTES
+    : MAX_CONTROL_ARGS_BYTES
 }
 
 export interface TaskBudget {
@@ -254,7 +264,7 @@ export function parseControlRequest(payload: unknown): ControlRequestPayload {
   if (!isPlainObject(payload.args)) throw new ProtocolError('invalid_control_args')
   assertJsonValue(payload.args)
   const serialized = JSON.stringify(payload.args)
-  if (Buffer.byteLength(serialized, 'utf8') > MAX_CONTROL_ARGS_BYTES) {
+  if (Buffer.byteLength(serialized, 'utf8') > controlArgsLimit(op)) {
     throw new ProtocolError('control_args_too_large')
   }
   return Object.freeze({ op, args: deepFreezeJson(payload.args) })

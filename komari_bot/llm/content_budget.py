@@ -94,6 +94,12 @@ def estimate_text_tokens(value: str) -> int:
     return _estimate_tokens(len(value), utf8_length)
 
 
+def validate_utf8_text(value: str, *, label: str) -> str:
+    """校验文本可无损编码为合法 UTF-8（拒绝孤立代理项等非法 Unicode 码位）。"""
+    _encode_utf8(value, label=label)
+    return value
+
+
 def validate_text_budget(
     value: str,
     *,

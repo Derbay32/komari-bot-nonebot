@@ -8,22 +8,33 @@ import pytest
 
 from komari_bot.agent import (
     AgentCallbackRequest,
+    AgentControlRequest,
+    AgentControlResult,
     AgentProtocolError,
     AgentTaskBudget,
     AgentTaskRequest,
+    ControlOperation,
+    JsonValue,
+    ProtocolPayloadTooLargeError,
     TaskKind,
     callback_data_limit,
+    control_args_limit,
+    json_payload,
 )
 from komari_bot.agent.protocol import (
     ReadyFrame,
     decode_server_frame,
     encode_callback_result_error,
+    encode_control,
     encode_frame,
     encode_request,
 )
 from komari_bot.agent.types import (
     MAX_CALLBACK_DATA_BYTES,
+    MAX_CONTROL_ARGS_BYTES,
+    MAX_CONTROL_RESULT_BYTES,
     MAX_FINAL_SUMMARY_CALLBACK_BYTES,
+    MAX_PROMPT_CONTROL_ARGS_BYTES,
     MAX_RESULT_BYTES,
 )
 
@@ -148,3 +159,71 @@ def test_callback_request_data_uses_the_trusted_named_ceiling() -> None:
             data={"content": larger_than_generic},
             task=chat_task,
         )
+
+
+def test_control_args_limit_widens_only_prompt_put_and_headroom_covers_readback() -> None:
+    assert MAX_CONTROL_ARGS_BYTES == 64 * 1024
+    assert MAX_PROMPT_CONTROL_ARGS_BYTES == 512 * 1024
+    assert MAX_CONTROL_RESULT_BYTES == 516 * 1024
+    assert control_args_limit(ControlOperation.PROMPT_PUT) == MAX_PROMPT_CONTROL_ARGS_BYTES
+    for op in ControlOperation:
+        if op is not ControlOperation.PROMPT_PUT:
+            assert control_args_limit(op) == MAX_CONTROL_ARGS_BYTES
+
+    base_args: dict[str, JsonValue] = {"kind": "chat", "value": "", "expectedEtag": "etag-1"}
+    overhead = len(json_payload(base_args))
+    max_prompt = "a" * (MAX_PROMPT_CONTROL_ARGS_BYTES - overhead)
+    max_args: dict[str, JsonValue] = {"kind": "chat", "value": max_prompt, "expectedEtag": "etag-1"}
+    assert len(json_payload(max_args)) == MAX_PROMPT_CONTROL_ARGS_BYTES
+
+    req = AgentControlRequest(operation=ControlOperation.PROMPT_PUT, args=max_args)
+    encoded = encode_control("ctl-max", req)
+    assert encoded.endswith(b"\n")
+
+    with pytest.raises(ProtocolPayloadTooLargeError) as exc_info:
+        AgentControlRequest(
+            operation=ControlOperation.PROMPT_PUT,
+            args={"kind": "chat", "value": f"{max_prompt}a", "expectedEtag": "etag-1"},
+        )
+    assert isinstance(exc_info.value, ValueError)
+
+    small_over = "a" * (MAX_CONTROL_ARGS_BYTES + 1)
+    for op, args in (
+        (ControlOperation.PROVIDERS_PUT, {"provider": "p", "profile": {"note": small_over}, "expectedEtag": "e"}),
+        (ControlOperation.CREDENTIAL_PUT, {"provider": "p", "value": small_over, "expectedEtag": "e"}),
+        (ControlOperation.BINDING_PUT, {"kind": "chat", "provider": "p", "model": small_over, "expectedEtag": "e"}),
+    ):
+        with pytest.raises(ProtocolPayloadTooLargeError):
+            AgentControlRequest(operation=op, args=args)
+
+    # 512 KiB prompt wrapped in control result JSON fits inside 516 KiB headroom.
+    max_prompt_only = "a" * MAX_PROMPT_CONTROL_ARGS_BYTES
+    result_payload: dict[str, JsonValue] = {
+        "prompt": {"kind": "chat", "value": max_prompt_only},
+        "etag": "etag-2",
+        "bindings": {"chat": True, "summary": False},
+    }
+    frame_envelope: dict[str, JsonValue] = {
+        "v": 1,
+        "kind": "control_result",
+        "id": "ctl-read",
+        "payload": {"ok": True, "result": result_payload},
+    }
+    frame_bytes = json_payload(frame_envelope)
+    decoded = decode_server_frame(frame_bytes + b"\n")
+    assert getattr(decoded, "ok", False) is True
+    wrapped = AgentControlResult(value=result_payload)
+    assert wrapped.value["prompt"] == {"kind": "chat", "value": max_prompt_only}
+
+    over_result_payload: dict[str, JsonValue] = {
+        "prompt": {"kind": "chat", "value": "a" * MAX_CONTROL_RESULT_BYTES}
+    }
+    over_frame_envelope: dict[str, JsonValue] = {
+        "v": 1,
+        "kind": "control_result",
+        "id": "ctl-over",
+        "payload": {"ok": True, "result": over_result_payload},
+    }
+    over_frame_bytes = json_payload(over_frame_envelope)
+    with pytest.raises(AgentProtocolError, match="control_result_too_large"):
+        decode_server_frame(over_frame_bytes + b"\n")

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { startHost } from '../dist/host.js'
+import { ManagementError } from '../dist/management.js'
 import type { JsonValue } from '../dist/protocol.js'
 import { fixturePatches, minimalChatTaskData, startModelEndpoint } from './support.js'
 
@@ -528,6 +529,107 @@ test('task admission waits for an idle connection mutation to settle', async () 
     const after = asObject(await mutation)
     assert.equal(asObject(after.provider).displayName, 'After the idle write')
     assert.ok(after.etag !== listed.etag)
+  } finally {
+    await runtime?.close()
+    await endpoint.close()
+    rmSync(profile.root, { recursive: true, force: true })
+  }
+})
+
+test('long prompts past 128 KiB chars save, read back, execute, and invalid prompts fail safely', async () => {
+  const endpoint = await startModelEndpoint([
+    { kind: 'tool', name: 'fixture_complete', args: { value: 'long-prompt-ok' } },
+  ])
+  const profile = emptyProfile()
+  let runtime: Awaited<ReturnType<typeof startHost>> | undefined
+  try {
+    runtime = await startHost({
+      profileDir: profile.profileDir,
+      installAnchor: DSH_PACKAGE,
+      baseConfig: DSH_BASE_CONFIG,
+      dshHome: join(profile.root, 'home'),
+      attachmentRoot: join(profile.root, 'attachments'),
+      extraPatches: fixturePatches(),
+      sendFrame: async (frame) => {
+        if (frame.kind !== 'callback') return
+        runtime?.callbacks.handleResult(frame.id, {
+          ok: true,
+          result: frame.payload.name === 'admission'
+            ? { allow: true }
+            : { ok: true, value: frame.payload.data.value ?? null },
+        })
+      },
+    })
+
+    const empty = asObject(await runtime.management.handle('providers.list', {}))
+    await runtime.management.handle('providers.put', {
+      provider: 'fixture',
+      expectedEtag: empty.etag as string,
+      profile: {
+        api: 'openai-completions',
+        baseURL: endpoint.baseURL,
+        models: [{ id: 'fixture-model', contextWindow: 8192, maxTokens: 128 }],
+      },
+    })
+    const credential = asObject(await runtime.management.handle('credential.get', { provider: 'fixture' }))
+    await runtime.management.handle('credential.put', {
+      provider: 'fixture',
+      value: 'long-prompt-secret',
+      expectedEtag: credential.etag as string,
+    })
+    const binding = asObject(await runtime.management.handle('binding.get', { kind: 'chat' }))
+    await runtime.management.handle('binding.put', {
+      kind: 'chat',
+      provider: 'fixture',
+      model: 'fixture-model',
+      expectedEtag: binding.etag as string,
+    })
+
+    const longChatPrompt = 'p'.repeat(140_000)
+    const longSummaryPrompt = '鞠'.repeat(30_000)
+    const chatBefore = asObject(await runtime.management.handle('prompt.get', { kind: 'chat' }))
+    const chatSaved = asObject(await runtime.management.handle('prompt.put', {
+      kind: 'chat',
+      value: longChatPrompt,
+      expectedEtag: chatBefore.etag as string,
+    }))
+    assert.equal(asObject(chatSaved.prompt).value, longChatPrompt)
+    const chatReadback = asObject(await runtime.management.handle('prompt.get', { kind: 'chat' }))
+    assert.equal(asObject(chatReadback.prompt).value, longChatPrompt)
+
+    const summaryBefore = asObject(await runtime.management.handle('prompt.get', { kind: 'summary' }))
+    const summarySaved = asObject(await runtime.management.handle('prompt.put', {
+      kind: 'summary',
+      value: longSummaryPrompt,
+      expectedEtag: summaryBefore.etag as string,
+    }))
+    assert.equal(asObject(summarySaved.prompt).value, longSummaryPrompt)
+
+    const chatBeforeInvalid = asObject(await runtime.management.handle('prompt.get', { kind: 'chat' }))
+    for (const invalidValue of ['   ', 'bad\ud800prompt', 'bad\udfffprompt']) {
+      await assert.rejects(
+        runtime.management.handle('prompt.put', {
+          kind: 'chat',
+          value: invalidValue,
+          expectedEtag: chatBeforeInvalid.etag as string,
+        }),
+        (error: unknown) => error instanceof ManagementError && error.code === 'invalid_prompt',
+      )
+    }
+    const chatUnchanged = asObject(await runtime.management.handle('prompt.get', { kind: 'chat' }))
+    assert.equal(asObject(chatUnchanged.prompt).value, longChatPrompt)
+    assert.equal(chatUnchanged.etag, chatBeforeInvalid.etag)
+
+    const result = await runtime.service.runTask('long-prompt-request', {
+      task_id: 'long-prompt-task',
+      kind: 'chat',
+      task_data: minimalChatTaskData({ text: 'hello' }),
+      budget: { max_rounds: 3, max_tool_calls_per_round: 4, max_total_tool_calls: 8 },
+    })
+    assert.deepEqual(result, { ok: true, value: 'long-prompt-ok' })
+    assert.equal(endpoint.requests.length, 1)
+    const systemMessage = endpoint.requests[0]?.body.messages?.find((msg) => msg.role === 'system')
+    assert.equal(systemMessage?.content, longChatPrompt)
   } finally {
     await runtime?.close()
     await endpoint.close()

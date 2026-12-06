@@ -2,9 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   callbackDataLimit,
+  controlArgsLimit,
   MAX_CALLBACK_DATA_BYTES,
+  MAX_CONTROL_ARGS_BYTES,
+  MAX_CONTROL_RESULT_BYTES,
   MAX_FINAL_SUMMARY_CALLBACK_BYTES,
   MAX_FRAME_BYTES,
+  MAX_PROMPT_CONTROL_ARGS_BYTES,
   MAX_RESULT_BYTES,
   ProtocolError,
   encodeFrame,
@@ -158,4 +162,60 @@ test('callback result parser default stays generic while the envelope admits the
     () => parseClientFrame(callbackResultLine(tooLarge)),
     /callback_result_too_large/,
   )
+})
+
+test('control_args_limit widens prompt.put to 512 KiB while keeping other ops at 64 KiB', () => {
+  assert.equal(MAX_CONTROL_ARGS_BYTES, 64 * 1024)
+  assert.equal(MAX_PROMPT_CONTROL_ARGS_BYTES, 512 * 1024)
+  assert.equal(MAX_CONTROL_RESULT_BYTES, 516 * 1024)
+  assert.equal(controlArgsLimit('prompt.put'), MAX_PROMPT_CONTROL_ARGS_BYTES)
+  for (const op of ['providers.put', 'credential.put', 'binding.put', 'prompt.get']) {
+    assert.equal(controlArgsLimit(op), MAX_CONTROL_ARGS_BYTES)
+  }
+
+  const promptEnvelopePrefix = '{"kind":"chat","value":"'
+  const promptEnvelopeSuffix = '","expectedEtag":"e1"}'
+  const maxPromptValue = 'a'.repeat(
+    MAX_PROMPT_CONTROL_ARGS_BYTES - Buffer.byteLength(promptEnvelopePrefix + promptEnvelopeSuffix, 'utf8'),
+  )
+  const acceptedPromptFrame = parseClientFrame(JSON.stringify({
+    v: 1,
+    kind: 'control',
+    id: 'ctl-prompt-max',
+    payload: {
+      op: 'prompt.put',
+      args: { kind: 'chat', value: maxPromptValue, expectedEtag: 'e1' },
+    },
+  }))
+  assert.equal(acceptedPromptFrame.kind, 'control')
+
+  assert.throws(
+    () => parseClientFrame(JSON.stringify({
+      v: 1,
+      kind: 'control',
+      id: 'ctl-prompt-over',
+      payload: {
+        op: 'prompt.put',
+        args: { kind: 'chat', value: `${maxPromptValue}a`, expectedEtag: 'e1' },
+      },
+    })),
+    (error: unknown) => error instanceof ProtocolError && error.code === 'control_args_too_large',
+  )
+
+  const overSmallOp = 'a'.repeat(MAX_CONTROL_ARGS_BYTES + 1)
+  for (const [op, args] of [
+    ['providers.put', { provider: 'p', profile: { note: overSmallOp }, expectedEtag: 'e1' }],
+    ['credential.put', { provider: 'p', value: overSmallOp, expectedEtag: 'e1' }],
+    ['binding.put', { kind: 'chat', provider: 'p', model: overSmallOp, expectedEtag: 'e1' }],
+  ] as const) {
+    assert.throws(
+      () => parseClientFrame(JSON.stringify({
+        v: 1,
+        kind: 'control',
+        id: `ctl-over-${op.replaceAll('.', '-')}`,
+        payload: { op, args },
+      })),
+      (error: unknown) => error instanceof ProtocolError && error.code === 'control_args_too_large',
+    )
+  }
 })

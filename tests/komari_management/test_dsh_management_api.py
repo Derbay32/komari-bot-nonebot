@@ -17,7 +17,13 @@ from komari_bot.agent.management import (
     DshProviderListResult,
     DshProviderResult,
 )
-from komari_bot.agent.types import AgentControlError
+from komari_bot.agent.types import (
+    MAX_PROMPT_CONTROL_ARGS_BYTES,
+    AgentControlError,
+    AgentProtocolError,
+    ProtocolPayloadTooLargeError,
+    json_payload,
+)
 from komari_bot.plugins.komari_management.dsh_api import (
     API_PREFIX,
     register_dsh_management_api,
@@ -55,9 +61,12 @@ def _credentials(*, permissions: list[str] | None = None) -> list[dict[str, obje
 class _FakeClient:
     calls: list[tuple[str, tuple[Any, ...]]] = field(default_factory=list)
     fail_with: str | None = None
+    fail_exc: BaseException | None = None
 
     def _record(self, name: str, *args: Any) -> None:
         self.calls.append((name, args))
+        if self.fail_exc is not None:
+            raise self.fail_exc
         if self.fail_with is not None:
             raise AgentControlError(self.fail_with)
 
@@ -518,3 +527,99 @@ async def test_credential_writes_enforce_shared_budget_without_changing_secrets(
         assert error_is_safe
         assert len(client.calls) == 0
         assert len(audit_events) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["chat", "summary"])
+async def test_prompt_writes_allow_long_prompts_beyond_business_budget_and_pipe_64k(
+    app: App,
+    kind: str,
+) -> None:
+    client = _FakeClient()
+    long_cjk = "鞠" * 25_000
+    long_ascii = "p" * 140_000
+    async with app.test_server(asgi=cast("Any", _app(client))) as ctx:
+        http = ctx.get_client()
+        for value in (long_cjk, long_ascii):
+            response = await http.put(
+                f"{API_PREFIX}/prompts/{kind}",
+                headers=_WRITE_HEADERS,
+                json={"value": value},
+            )
+            assert response.status_code == 200
+            assert response.json()["value"] == value
+    assert [call[0] for call in client.calls] == ["put_prompt", "put_prompt"]
+
+
+@pytest.mark.asyncio
+async def test_prompt_writes_reject_blank_invalid_utf8_and_over_512kib_payload(
+    app: App,
+) -> None:
+    client = _FakeClient()
+    audit_events: list[ManagementAuditEvent] = []
+    overhead = len(
+        json_payload({"kind": "chat", "value": "", "expectedEtag": "etag-1"})
+    )
+    max_prompt = "a" * (MAX_PROMPT_CONTROL_ARGS_BYTES - overhead)
+    oversized_prompt = f"{max_prompt}a"
+    sentinel_prefix = "OVERLIMIT-SENTINEL-"
+
+    async with app.test_server(
+        asgi=cast("Any", _app(client, audit_events=audit_events)),
+    ) as ctx:
+        http = ctx.get_client()
+        blank = await http.put(
+            f"{API_PREFIX}/prompts/chat",
+            headers=_WRITE_HEADERS,
+            json={"value": "  \t\n  "},
+        )
+        surrogate = await http.put(
+            f"{API_PREFIX}/prompts/chat",
+            headers={**_WRITE_HEADERS, "Content-Type": "application/json"},
+            data=b'{"value": "bad\\uD800prompt"}',
+        )
+        oversized = await http.put(
+            f"{API_PREFIX}/prompts/chat",
+            headers=_WRITE_HEADERS,
+            json={"value": f"{sentinel_prefix}{oversized_prompt[len(sentinel_prefix):]}"},
+        )
+        at_limit = await http.put(
+            f"{API_PREFIX}/prompts/chat",
+            headers=_WRITE_HEADERS,
+            json={"value": max_prompt},
+        )
+
+    assert blank.status_code == 422
+    assert blank.json()["detail"]["code"] == "invalid_prompt"
+    assert surrogate.status_code == 422
+    assert surrogate.json()["detail"]["code"] == "invalid_prompt"
+    assert oversized.status_code == 413
+    assert oversized.json()["detail"]["code"] == "payload_too_large"
+    assert sentinel_prefix not in oversized.text
+    assert at_limit.status_code == 200
+    assert at_limit.json()["value"] == max_prompt
+    assert len(client.calls) == 1
+    assert [event.outcome for event in audit_events] == ["started", "succeeded"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ProtocolPayloadTooLargeError("too large"),
+        AgentProtocolError("control_args_too_large"),
+    ],
+)
+async def test_protocol_payload_too_large_maps_to_413_instead_of_503(
+    app: App,
+    exc: BaseException,
+) -> None:
+    client = _FakeClient(fail_exc=exc)
+    async with app.test_server(asgi=cast("Any", _app(client))) as ctx:
+        response = await ctx.get_client().put(
+            f"{API_PREFIX}/prompts/chat",
+            headers=_WRITE_HEADERS,
+            json={"value": "valid prompt"},
+        )
+    assert response.status_code == 413
+    assert response.json()["detail"]["code"] == "payload_too_large"

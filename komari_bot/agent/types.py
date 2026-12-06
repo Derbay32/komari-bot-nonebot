@@ -20,7 +20,8 @@ MAX_RESULT_BYTES: Final = 512 * 1024
 MAX_FINAL_SUMMARY_CALLBACK_BYTES: Final = MAX_RESULT_BYTES + 1024
 _FINAL_SUMMARY_CALLBACK_NAME: Final = "summary.final_summary"
 MAX_CONTROL_ARGS_BYTES: Final = 64 * 1024
-MAX_CONTROL_RESULT_BYTES: Final = 512 * 1024
+MAX_PROMPT_CONTROL_ARGS_BYTES: Final = 512 * 1024
+MAX_CONTROL_RESULT_BYTES: Final = MAX_PROMPT_CONTROL_ARGS_BYTES + 4 * 1024
 MAX_BUDGET_VALUE: Final = 1000
 
 _TASK_ID_PATTERN: Final = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
@@ -44,6 +45,10 @@ def callback_data_limit(name: str, kind: TaskKind) -> int:
     return MAX_CALLBACK_DATA_BYTES
 
 
+class ProtocolPayloadTooLargeError(ValueError):
+    """One JSON protocol payload exceeded its byte ceiling."""
+
+
 class ControlOperation(StrEnum):
     """Closed management operations accepted by the private DSH pipe."""
 
@@ -59,6 +64,13 @@ class ControlOperation(StrEnum):
     BINDING_DELETE = "binding.delete"
     PROMPT_GET = "prompt.get"
     PROMPT_PUT = "prompt.put"
+
+
+def control_args_limit(operation: ControlOperation) -> int:
+    """The trusted per-operation control argument ceiling."""
+    if operation is ControlOperation.PROMPT_PUT:
+        return MAX_PROMPT_CONTROL_ARGS_BYTES
+    return MAX_CONTROL_ARGS_BYTES
 
 
 class HostState(StrEnum):
@@ -166,7 +178,7 @@ def copy_json_object(value: Mapping[str, Any], *, max_bytes: int) -> dict[str, J
     encoded = json.dumps(detached, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     if len(encoded) > max_bytes:
         msg = "json object exceeds the protocol budget"
-        raise ValueError(msg)
+        raise ProtocolPayloadTooLargeError(msg)
     return detached
 
 
@@ -273,7 +285,7 @@ class AgentControlRequest:
         if not isinstance(self.operation, ControlOperation):
             msg = "operation must be a trusted ControlOperation"
             raise TypeError(msg)
-        copied = copy_json_object(self.args, max_bytes=MAX_CONTROL_ARGS_BYTES)
+        copied = copy_json_object(self.args, max_bytes=control_args_limit(self.operation))
         object.__setattr__(self, "args", copied)
 
     def to_protocol(self) -> dict[str, JsonValue]:
@@ -319,6 +331,7 @@ __all__ = [
     "MAX_CONTROL_ARGS_BYTES",
     "MAX_CONTROL_RESULT_BYTES",
     "MAX_FINAL_SUMMARY_CALLBACK_BYTES",
+    "MAX_PROMPT_CONTROL_ARGS_BYTES",
     "MAX_RESULT_BYTES",
     "MAX_TASK_DATA_BYTES",
     "MAX_TASK_ID_LENGTH",
@@ -338,9 +351,11 @@ __all__ = [
     "HostReadiness",
     "HostState",
     "JsonValue",
+    "ProtocolPayloadTooLargeError",
     "ReadinessState",
     "TaskKind",
     "callback_data_limit",
+    "control_args_limit",
     "copy_json_object",
     "json_payload",
     "validate_error_code",

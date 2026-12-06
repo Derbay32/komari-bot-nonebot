@@ -20,8 +20,10 @@ from komari_bot.agent import (
     JsonValue,
     ReadinessState,
     TaskKind,
+    json_payload,
 )
 from komari_bot.agent.management import DshManagementClient
+from komari_bot.agent.types import MAX_PROMPT_CONTROL_ARGS_BYTES
 from komari_bot.plugins.komari_management.dsh_api import (
     API_PREFIX,
     register_dsh_management_api,
@@ -653,3 +655,116 @@ async def test_inherited_object_name_is_not_a_configured_provider(
             assert after.json() == before.json()
     finally:
         await host.close()
+
+
+async def test_long_prompts_persist_read_back_execute_and_enforce_512kib_boundary(
+    app: App,
+    tmp_path: Path,
+) -> None:
+    server = ScriptedModelServer()
+    server.start()
+    server.enqueue(
+        ToolCallResponse("fixture_complete", {"value": "long-cjk-ok"}),
+        ToolCallResponse("fixture_complete", {"value": "long-140k-ok"}),
+    )
+    host = host_for(tmp_path / "data")
+    await host.start()
+    try:
+        api_app = _app(host)
+        async with app.test_server(asgi=cast("Any", api_app)) as ctx:
+            http = ctx.get_client()
+            long_cjk_chat = "鞠" * 25_000
+            long_ascii_summary = "s" * 140_000
+            await _configure_model(
+                http,
+                server.base_url,
+                chat_prompt=long_cjk_chat,
+                summary_prompt=long_ascii_summary,
+            )
+
+            chat_read = await http.get(f"{API_PREFIX}/prompts/chat", headers=_AUTH)
+            summary_read = await http.get(f"{API_PREFIX}/prompts/summary", headers=_AUTH)
+            assert chat_read.status_code == 200
+            assert chat_read.json()["value"] == long_cjk_chat
+            assert summary_read.status_code == 200
+            assert summary_read.json()["value"] == long_ascii_summary
+
+            first = await host.execute(_task("long-cjk-task"), _callbacks())
+            assert first.result == {"ok": True, "value": "long-cjk-ok"}
+            assert server.requests[-1].system_text == long_cjk_chat
+
+            # Also verify chat execution past the old 128 KiB character cap.
+            long_ascii_chat = "c" * 140_000
+            updated = await http.put(
+                f"{API_PREFIX}/prompts/chat",
+                headers=_write_headers(chat_read.json()["etag"], "long-chat-140k"),
+                json={"value": long_ascii_chat},
+            )
+            assert updated.status_code == 200
+            assert updated.json()["value"] == long_ascii_chat
+            second = await host.execute(_task("long-ascii-task"), _callbacks())
+            assert second.result == {"ok": True, "value": "long-140k-ok"}
+            assert server.requests[-1].system_text == long_ascii_chat
+
+            # Boundary: exact 512 KiB args succeeds & reads back without control_result_too_large.
+            current_etag = updated.json()["etag"]
+            overhead = len(
+                json_payload(
+                    {"kind": "chat", "value": "", "expectedEtag": current_etag}
+                )
+            )
+            max_prompt = "b" * (MAX_PROMPT_CONTROL_ARGS_BYTES - overhead)
+            at_limit = await http.put(
+                f"{API_PREFIX}/prompts/chat",
+                headers=_write_headers(current_etag, "prompt-at-512kib"),
+                json={"value": max_prompt},
+            )
+            assert at_limit.status_code == 200, at_limit.text
+            assert at_limit.json()["value"] == max_prompt
+            read_max = await http.get(f"{API_PREFIX}/prompts/chat", headers=_AUTH)
+            assert read_max.status_code == 200
+            assert read_max.json()["value"] == max_prompt
+
+            # Boundary + 1 byte -> 413 payload_too_large (not 503), state untouched.
+            saved_etag = read_max.json()["etag"]
+            over_overhead = len(
+                json_payload(
+                    {"kind": "chat", "value": "", "expectedEtag": saved_etag}
+                )
+            )
+            over_prompt = "b" * (MAX_PROMPT_CONTROL_ARGS_BYTES - over_overhead + 1)
+            over_resp = await http.put(
+                f"{API_PREFIX}/prompts/chat",
+                headers=_write_headers(saved_etag, "prompt-over-512kib"),
+                json={"value": over_prompt},
+            )
+            assert over_resp.status_code == 413
+            assert over_resp.json()["detail"]["code"] == "payload_too_large"
+
+            # Blank & invalid UTF-8 -> 422 invalid_prompt, state untouched.
+            blank_resp = await http.put(
+                f"{API_PREFIX}/prompts/chat",
+                headers=_write_headers(saved_etag, "prompt-blank"),
+                json={"value": "   "},
+            )
+            assert blank_resp.status_code == 422
+            assert blank_resp.json()["detail"]["code"] == "invalid_prompt"
+
+            surrogate_resp = await http.put(
+                f"{API_PREFIX}/prompts/chat",
+                headers={
+                    **_write_headers(saved_etag, "prompt-surrogate"),
+                    "Content-Type": "application/json",
+                },
+                data=b'{"value": "bad\\uD800prompt"}',
+            )
+            assert surrogate_resp.status_code == 422
+            assert surrogate_resp.json()["detail"]["code"] == "invalid_prompt"
+
+            after_failures = await http.get(f"{API_PREFIX}/prompts/chat", headers=_AUTH)
+            assert after_failures.status_code == 200
+            assert after_failures.json()["value"] == max_prompt
+            assert after_failures.json()["etag"] == saved_etag
+    finally:
+        await host.close()
+        server.close()

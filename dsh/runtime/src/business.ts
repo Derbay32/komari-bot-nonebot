@@ -25,7 +25,6 @@ import {
   callbackDataLimit,
   deepFreezeJson,
   isPlainObject,
-  MAX_PROMPT_CHARS,
   MAX_RESULT_BYTES,
   type AdmissionPurpose,
   type CallbackPayload,
@@ -508,7 +507,6 @@ export default class KomariAgentRuntime extends Service {
     const binding = this.resolveBinding(request.kind)
     const prompt = binding.prompt ?? ''
     if (prompt.trim().length === 0) throw new TaskFailure('binding_unconfigured')
-    if (prompt.length > MAX_PROMPT_CHARS) throw new TaskFailure('invalid_binding')
     const provider = (binding.provider ?? '').trim()
     const model = (binding.model ?? '').trim()
     if (provider.length === 0 || model.length === 0) throw new TaskFailure('binding_unconfigured')

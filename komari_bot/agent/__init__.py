@@ -20,9 +20,12 @@ from .types import (
     HostReadiness,
     HostState,
     JsonValue,
+    ProtocolPayloadTooLargeError,
     ReadinessState,
     TaskKind,
     callback_data_limit,
+    control_args_limit,
+    json_payload,
 )
 
 __all__ = [
@@ -43,7 +46,10 @@ __all__ = [
     "HostReadiness",
     "HostState",
     "JsonValue",
+    "ProtocolPayloadTooLargeError",
     "ReadinessState",
     "TaskKind",
     "callback_data_limit",
+    "control_args_limit",
+    "json_payload",
 ]

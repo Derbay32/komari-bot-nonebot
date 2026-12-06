@@ -12,13 +12,13 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 from .types import (
-    MAX_CONTROL_ARGS_BYTES,
     MAX_CONTROL_RESULT_BYTES,
     AgentControlRequest,
     AgentProtocolError,
     AgentTaskRequest,
     JsonValue,
     TaskKind,
+    control_args_limit,
     json_payload,
     validate_error_code,
     validate_json_value,
@@ -63,9 +63,9 @@ def encode_request(request_id: str, request: AgentTaskRequest) -> bytes:
 
 def encode_control(control_id: str, request: AgentControlRequest) -> bytes:
     """Serialize one trusted management operation; no arbitrary paths or strings."""
-    payload = request.to_protocol()
-    if len(json_payload(payload)) > MAX_CONTROL_ARGS_BYTES:
+    if len(json_payload(dict(request.args))) > control_args_limit(request.operation):
         raise AgentProtocolError("control_args_too_large")
+    payload = request.to_protocol()
     return encode_frame("control", control_id, payload)
 
 

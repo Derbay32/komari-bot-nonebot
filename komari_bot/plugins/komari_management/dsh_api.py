@@ -20,11 +20,21 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette import status
 
+from komari_bot.agent import (
+    AgentControlError,
+    AgentHostUnavailableError,
+    AgentProtocolError,
+    ControlOperation,
+    ProtocolPayloadTooLargeError,
+    control_args_limit,
+    json_payload,
+)
 from komari_bot.llm.content_budget import (
     CONTENT_TEXT_BUDGET,
     ContentValidationError,
     validate_json_budget,
     validate_text_budget,
+    validate_utf8_text,
 )
 from komari_bot.management.management_api import (
     ManagementPrincipal,
@@ -77,6 +87,7 @@ _SAFE_MESSAGES: dict[str, str] = {
     "revision_conflict": "The resource changed since it was read; read it again.",
     "active_tasks": "A connection mutation cannot run while a task is live.",
     "provider_in_use": "The provider is still selected by a model binding.",
+    "payload_too_large": "The management payload exceeds the maximum allowed size.",
     "unavailable": "DSH management is unavailable.",
 }
 _STATUS_BY_CODE: dict[str, int] = {
@@ -90,6 +101,7 @@ _STATUS_BY_CODE: dict[str, int] = {
     "revision_conflict": status.HTTP_409_CONFLICT,
     "active_tasks": status.HTTP_409_CONFLICT,
     "provider_in_use": status.HTTP_409_CONFLICT,
+    "payload_too_large": status.HTTP_413_CONTENT_TOO_LARGE,
     "unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
 }
 
@@ -270,13 +282,25 @@ class _SanitizedAPIRoute(APIRoute):
         async def sanitized(request: Request) -> Response:
             try:
                 return await original(request)
-            except RequestValidationError:
+            except RequestValidationError as exc:
+                errors = exc.errors()
+                code = "invalid_request"
+                if (
+                    request.url.path.startswith(f"{API_PREFIX}/prompts/")
+                    and errors
+                    and all(
+                        err.get("loc") == ("body", "value")
+                        and err.get("type") in {"string_unicode", "string_too_short"}
+                        for err in errors
+                    )
+                ):
+                    code = "invalid_prompt"
                 return JSONResponse(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     content={
                         "detail": {
-                            "code": "invalid_request",
-                            "message": "The management request is invalid.",
+                            "code": code,
+                            "message": _SAFE_MESSAGES[code],
                         },
                     },
                 )
@@ -309,17 +333,17 @@ def _raise_control_error(error: Exception) -> None:
 
 
 async def _safe[T](awaitable: Awaitable[T]) -> T:
-    from komari_bot.agent import (
-        AgentControlError,
-        AgentHostUnavailableError,
-        AgentProtocolError,
-    )
-
     try:
         return await awaitable
     except AgentControlError as exc:
         _raise_control_error(exc)
-    except (AgentHostUnavailableError, AgentProtocolError):
+    except ProtocolPayloadTooLargeError:
+        raise _invalid("payload_too_large") from None
+    except AgentProtocolError as exc:
+        if exc.code == "control_args_too_large":
+            raise _invalid("payload_too_large") from None
+        raise _unavailable() from None
+    except AgentHostUnavailableError:
         raise _unavailable() from None
     except HTTPException:
         raise
@@ -807,14 +831,19 @@ def create_dsh_router(
         if not payload.value.strip():
             raise _invalid("invalid_prompt")
         try:
-            validate_text_budget(
-                payload.value,
-                label="系统提示词",
-                budget=CONTENT_TEXT_BUDGET,
-            )
+            validate_utf8_text(payload.value, label="系统提示词")
         except ContentValidationError:
             raise _invalid("invalid_prompt") from None
         expected = _parse_if_match(if_match)
+        prompt_args: dict[str, JsonValue] = {
+            "kind": task_kind,
+            "value": payload.value,
+            "expectedEtag": expected,
+        }
+        if len(json_payload(prompt_args)) > control_args_limit(
+            ControlOperation.PROMPT_PUT
+        ):
+            raise _invalid("payload_too_large")
         async with management_audit_span(
             principal=principal,
             request_id=request_id,

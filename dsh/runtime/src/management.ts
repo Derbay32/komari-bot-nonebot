@@ -23,7 +23,6 @@ import type KomariAgentRuntime from './business.js'
 import { TaskMutationConflict } from './gate.js'
 import {
   isPlainObject,
-  MAX_PROMPT_CHARS,
   MAX_RESULT_BYTES,
   type JsonValue,
   type TaskKind,
@@ -103,6 +102,20 @@ type JsonObject = { readonly [key: string]: JsonValue }
 
 function objectOrEmpty(value: unknown): Record<string, unknown> {
   return isPlainObject(value) ? value : {}
+}
+
+function isWellFormedString(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < value.length ? value.charCodeAt(index + 1) : 0
+      if (next < 0xdc00 || next > 0xdfff) return false
+      index += 1
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return false
+    }
+  }
+  return true
 }
 
 function stringField(value: unknown, code: ManagementErrorCode, max: number): string {
@@ -746,8 +759,14 @@ export class DshManagementService {
   private async putPrompt(args: Record<string, JsonValue>): Promise<ControlResult> {
     allowedKeys(args, ['kind', 'value', 'expectedEtag'], 'invalid_request')
     const kind = taskKind(args.kind)
-    const value = stringField(args.value, 'invalid_prompt', MAX_PROMPT_CHARS)
-    if (value.trim().length === 0) throw new ManagementError('invalid_prompt')
+    if (
+      typeof args.value !== 'string'
+      || args.value.trim().length === 0
+      || !isWellFormedString(args.value)
+    ) {
+      throw new ManagementError('invalid_prompt')
+    }
+    const value = args.value
     const expected = expectedEtag(args.expectedEtag)
     const { descriptor, bindings } = this.agentNamespace()
     const before = objectOrEmpty(bindings[kind])
