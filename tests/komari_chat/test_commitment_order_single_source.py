@@ -19,7 +19,6 @@ KNOWN_COMMITMENT_TYPES = (
     "proactive_reply_confirmation",
     "favorability_adjustment",
     "assistant_reply_history",
-    "hindsight_memory",
 )
 
 
@@ -27,7 +26,7 @@ def test_domain_exports_commitment_order_derived_from_types() -> None:
     """验收标准 1：领域模块公开 COMMITMENT_ORDER 并加入 __all__。
 
     内容必须是 ``{t: i for i, t in enumerate(COMMITMENT_TYPES)}``，
-    键集合恰为四个已知承诺类型。
+    键集合恰为三个现役承诺类型。
     """
     assert "COMMITMENT_ORDER" in reply_fulfillment_domain.__all__
 
@@ -64,7 +63,7 @@ def test_workflow_reuses_domain_commitment_order() -> None:
 def test_commitment_order_get_sort_keeps_fixed_sequence() -> None:
     """验收标准 4（防漂移锚点）：按 .get 规则排序保持固定顺序。
 
-    打乱顺序的四个承诺类型按
+    打乱顺序的三个承诺类型按
     ``COMMITMENT_ORDER.get(t, len(COMMITMENT_ORDER))`` 排序后必须
     等于 ``COMMITMENT_TYPES`` 的固定顺序；未知类型按兜底序号排到
     已知类型之后（仓储与服务模块的排序键共用同一规则）。本锚点用

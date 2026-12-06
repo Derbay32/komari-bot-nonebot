@@ -14,9 +14,9 @@ from komari_bot.plugins.komari_chat.reply_fulfillment_domain import (
     COMMITMENT_TYPES,
     ReplyFulfillmentConflictError,
 )
-from tests.komari_chat.hindsight_commitment_support import (
-    HindsightServiceDouble,
-    memory_payload,
+from tests.komari_chat.fulfillment_commitment_support import (
+    ConversationOrchestratorDouble,
+    assistant_history_payload,
 )
 
 if TYPE_CHECKING:
@@ -365,13 +365,7 @@ def _payloads() -> dict[str, dict[str, Any]]:
             "delta": 1,
             "reason": "正常互动",
         },
-        "assistant_reply_history": {
-            "group_id": "group-1",
-            "bot_nickname": "小鞠",
-            "reply_content": "回复正文",
-            "reply_timestamp": 2.0,
-        },
-        "hindsight_memory": memory_payload(),
+        "assistant_reply_history": assistant_history_payload(),
     }
 
 
@@ -397,21 +391,14 @@ def _workflow(
     redis = _Redis(events)
     proactive = _ProactiveReservation(events)
     user_data = _UserData(events)
-    memory = HindsightServiceDouble()
-    original_retain_hook = memory.retain_hook
-
-    async def _retain_hook(request: Any, submission_guard: Any) -> None:
-        events.append("hindsight_memory")
-        await original_retain_hook(request, submission_guard)
-
-    memory.retain_hook = _retain_hook  # type: ignore[method-assign]
+    buffer = ConversationOrchestratorDouble()
     workflow = module.ReplyCommitmentWorkflow(
         repository=repository,
         redis=redis,
         proactive_reservation=proactive,
         user_data=user_data,
         config_getter=config_getter or (lambda: config),
-        hindsight_memory=memory,
+        conversation_orchestrator=buffer,
     )
     return workflow, events, redis, proactive, user_data
 
@@ -501,7 +488,6 @@ async def test_transient_failure_does_not_block_siblings_and_retries_only_missin
     assert "内部细节" not in failed.last_error_code
     assert repository.has_lease("reply-retry") is False
     assert redis.assistant_calls == 1
-    assert len(workflow.hindsight_memory.retain_calls) == 1
 
     user_data.error = None
     repository.make_retries_due("reply-retry")
@@ -544,7 +530,6 @@ async def test_multiple_failures_keep_independent_budgets_and_use_latest_policy(
     assert proactive_child.attempt_count == 1
     assert assistant_child.attempt_count == 1
     assert repository.snapshot("reply-multi-retry", "favorability_adjustment").completed
-    assert repository.snapshot("reply-multi-retry", "hindsight_memory").completed
 
     config.reply_fulfillment_max_attempts = 1
     config.reply_fulfillment_retry_base_seconds = 10
@@ -639,11 +624,9 @@ async def test_invalid_payload_enters_disposition_without_blocking_later_commitm
     assert child.last_error_code == "invalid_payload"
     assert child.payload is not None
     assert redis.assistant_calls == 0
-    assert len(workflow.hindsight_memory.retain_calls) == 1
     assert events == [
         "proactive_reply_confirmation",
         "favorability_adjustment",
-        "hindsight_memory",
     ]
     assert repository.parent_completed("reply-invalid") is False
 
@@ -759,7 +742,6 @@ async def test_lease_loss_stops_the_executor_and_idempotent_recovery_finishes(
     )
     assert repository.failure_policies == []
     assert redis.assistant_calls == 0
-    assert len(workflow.hindsight_memory.retain_calls) == 0
 
     events.clear()
     assert await workflow.recover_pending() == 1
@@ -767,7 +749,6 @@ async def test_lease_loss_stops_the_executor_and_idempotent_recovery_finishes(
     assert events == [
         "favorability_adjustment",
         "assistant_reply_history",
-        "hindsight_memory",
     ]
     assert proactive.calls == 1
     assert user_data.calls == 2
@@ -799,9 +780,7 @@ async def test_completion_mark_unknown_backs_off_item_and_continues_batch(
     assert repository.snapshot(
         "reply-mark-unknown", "assistant_reply_history"
     ).completed
-    assert repository.snapshot("reply-mark-unknown", "hindsight_memory").completed
     assert redis.assistant_calls == 2
-    assert len(workflow.hindsight_memory.retain_calls) == 2
     assert repository.parent_completed("reply-mark-unknown") is False
     assert repository.has_lease("reply-mark-unknown") is False
     assert repository.parent_completed("reply-after-unknown") is True
@@ -947,7 +926,6 @@ async def test_cancellation_propagates_without_failure_budget_and_can_recover(
     assert events == [
         "favorability_adjustment",
         "assistant_reply_history",
-        "hindsight_memory",
     ]
 
 
@@ -958,7 +936,6 @@ async def test_only_delivered_fulfillments_run_their_frozen_subset(
     repository = _CommitmentRepository()
     core_payloads = _payloads()
     core_payloads.pop("proactive_reply_confirmation")
-    core_payloads.pop("hindsight_memory")
     repository.seed(
         "reply-pending-confirmation",
         delivery_state="PENDING_CONFIRMATION",
@@ -979,7 +956,6 @@ async def test_only_delivered_fulfillments_run_their_frozen_subset(
         "assistant_reply_history",
     ]
     assert proactive.calls == 0
-    assert len(workflow.hindsight_memory.retain_calls) == 0
     assert repository.parent_completed("reply-core-only") is True
     assert repository.parent_completed("reply-pending-confirmation") is False
 

@@ -59,7 +59,6 @@ def _pending(fid: str) -> tuple[Any, fas.ReservationHandoff]:
         reply_timestamp=2.0,
         proactive_reservation_id="r1",
         proactive_handoff=off,
-        hindsight_target_fingerprint="a" * 64,
     )
     return p, off
 

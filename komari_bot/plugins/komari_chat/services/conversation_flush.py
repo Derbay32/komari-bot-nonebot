@@ -223,7 +223,11 @@ class ConversationFlushOrchestrator:
         references: Sequence[str] = (),
         reference_excerpt: str | None = None,
     ) -> bool:
-        """把一条已确认送达的角色回复并入该群活跃片段（按履约 ID 幂等）。"""
+        """把一条已确认送达的角色回复并入该群活跃片段（按履约 ID 幂等）。
+
+        与用户消息不同，这是已冻结的送达后承诺：Redis 写入失败一律上抛，由
+        承诺机制退避重试；重复并入同一履约时返回 ``False``。
+        """
         entry = ConversationEntry(
             kind="role",
             event_key=f"reply:{fulfillment_id}",
@@ -295,6 +299,10 @@ class ConversationFlushOrchestrator:
             raise
         except Exception as exc:
             self._diagnose("append_failed", group_id, error_code=type(exc).__name__)
+            if entry.kind == "role":
+                # 已确认送达的角色回复属于持久承诺：故障必须上抛由承诺退避
+                # 重试，不能当作「本次不入缓冲」静默丢弃。
+                raise
             return False
         if outcome.sealed:
             self.notify()

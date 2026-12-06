@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -17,39 +15,11 @@ import pytest
 from komari_bot.plugins.komari_chat.repositories.reply_fulfillment_repository import (
     AssistantReplyHistoryPayload,
     FavorabilityAdjustmentPayload,
-    HindsightMemoryPayload,
     ProactiveReplyConfirmationPayload,
     ReplyCommitmentInput,
     ReplyFulfillmentDraft,
     ReplyFulfillmentRepository,
 )
-from komari_bot.plugins.komari_memory.services.hindsight_retain import (
-    HindsightRetainRequest,
-)
-
-
-def _memory_payload(fulfillment_id: str) -> HindsightMemoryPayload:
-    request = HindsightRetainRequest.create(
-        target_fingerprint="a" * 64,
-        source_id=f"reply:{fulfillment_id}",
-        content=json.dumps(
-            {"reply_content": "持久化的角色回复"},
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ),
-        timestamp=datetime.fromtimestamp(123.5, UTC),
-        metadata={"bot_nickname": "小鞠"},
-    )
-    return HindsightMemoryPayload(
-        request=json.dumps(
-            request.to_json(),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-    )
-
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -119,11 +89,8 @@ def _draft(fulfillment_id: str) -> ReplyFulfillmentDraft:
                     bot_nickname="小鞠",
                     reply_content="持久化的角色回复",
                     reply_timestamp=123.5,
+                    reply_to_message_id="message-target-1",
                 ),
-            ),
-            ReplyCommitmentInput(
-                commitment_type="hindsight_memory",
-                payload=_memory_payload(fulfillment_id),
             ),
         ),
     )

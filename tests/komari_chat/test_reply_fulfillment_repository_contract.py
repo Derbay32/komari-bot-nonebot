@@ -6,11 +6,15 @@ import json
 from contextlib import asynccontextmanager
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from tests.komari_chat.hindsight_commitment_support import memory_payload
+from tests.komari_chat.fulfillment_commitment_support import (
+    assistant_history_payload,
+    legacy_assistant_history_payload,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -29,7 +33,6 @@ def test_commitment_inputs_use_fixed_typed_payloads() -> None:
         "proactive_reply_confirmation",
         "favorability_adjustment",
         "assistant_reply_history",
-        "hindsight_memory",
     }
 
     assert set(module.COMMITMENT_TYPES) == expected_types
@@ -57,20 +60,35 @@ def test_commitment_inputs_use_fixed_typed_payloads() -> None:
         )
 
 
-def test_hindsight_payload_requires_one_canonical_serialized_request() -> None:
-    """The memory payload stores one canonical JSON object and nothing else."""
+def test_retired_hindsight_commitment_is_not_registered() -> None:
+    """The delivered-reply memory obligation is no longer a commitment type."""
     module = _repository_module()
-    request = memory_payload("reply:1")["request"]
-    payload = module.HindsightMemoryPayload(request=request)
 
-    assert payload.to_json() == {"request": request}
+    assert "hindsight_memory" not in module.COMMITMENT_TYPES
+    assert not hasattr(module, "HindsightMemoryPayload")
+    with pytest.raises((TypeError, ValueError)):
+        module.ReplyCommitmentInput(
+            commitment_type="hindsight_memory",
+            payload=cast("Any", SimpleNamespace(to_json=dict)),
+        )
 
-    with pytest.raises((TypeError, ValueError)):
-        module.HindsightMemoryPayload(request="[]")
-    with pytest.raises((TypeError, ValueError)):
-        module.HindsightMemoryPayload(request='{ "version": 1 }')
-    with pytest.raises(TypeError):
-        module.HindsightMemoryPayload(request=cast("Any", 1))
+
+def test_legacy_history_payload_without_the_reply_target_hint_still_parses() -> None:
+    """Rows frozen before the optional field existed keep executing."""
+    module = _repository_module()
+
+    payload = module.AssistantReplyHistoryPayload(
+        **legacy_assistant_history_payload()
+    )
+
+    assert payload.reply_to_message_id is None
+    assert payload.to_json() == {
+        **legacy_assistant_history_payload(),
+        "reply_to_message_id": None,
+    }
+    assert module.AssistantReplyHistoryPayload(
+        **assistant_history_payload()
+    ).reply_to_message_id == "message-1"
 
 
 def test_draft_requires_fixed_core_commitments_in_domain_order() -> None:
@@ -93,12 +111,6 @@ def test_draft_requires_fixed_core_commitments_in_domain_order() -> None:
             reply_timestamp=2.0,
         ),
     )
-    memory = module.ReplyCommitmentInput(
-        commitment_type="hindsight_memory",
-        payload=module.HindsightMemoryPayload(
-            request=memory_payload("reply:1")["request"]
-        ),
-    )
     fields = {
         "fulfillment_id": "reply-1",
         "payload_hash": "a" * 64,
@@ -114,20 +126,19 @@ def test_draft_requires_fixed_core_commitments_in_domain_order() -> None:
 
     valid = module.ReplyFulfillmentDraft(
         **fields,
-        commitments=(favorability, history, memory),
+        commitments=(favorability, history),
     )
     assert [item.commitment_type for item in valid.commitments] == [
         "favorability_adjustment",
         "assistant_reply_history",
-        "hindsight_memory",
     ]
 
     with pytest.raises(ValueError, match="必须包含"):
-        module.ReplyFulfillmentDraft(**fields, commitments=(favorability, memory))
+        module.ReplyFulfillmentDraft(**fields, commitments=(history,))
     with pytest.raises(ValueError, match="固定顺序"):
         module.ReplyFulfillmentDraft(
             **fields,
-            commitments=(memory, history, favorability),
+            commitments=(history, favorability),
         )
 
 

@@ -213,7 +213,7 @@ def test_generates_only_through_host_after_exactly_one_recall_and_verifies_resul
     assert result.content == "正文"
     assert result.favorability_delta == 2
     assert result.favorability_reason == "开心"
-    assert result.hindsight_target_fingerprint is None
+    assert not hasattr(result, "hindsight_target_fingerprint")
     assert len(memory.recall_calls) == 1
     assert "当前消息" in memory.recall_calls[0]
     assert len(host.requests) == 1

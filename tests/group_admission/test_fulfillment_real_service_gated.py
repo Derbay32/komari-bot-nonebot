@@ -30,16 +30,12 @@ import pytest
 from komari_bot.plugins.komari_chat.reply_fulfillment_domain import (
     AssistantReplyHistoryPayload,
     FavorabilityAdjustmentPayload,
-    HindsightMemoryPayload,
     ProactiveReplyConfirmationPayload,
     ReplyCommitmentInput,
     ReplyFulfillmentDraft,
 )
 from komari_bot.plugins.komari_chat.repositories.reply_fulfillment_repository import (
     ReplyFulfillmentRepository,
-)
-from tests.komari_chat.hindsight_commitment_support import (
-    serialized_retain_request,
 )
 
 POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
@@ -90,23 +86,7 @@ def _draft(fulfillment_id: str) -> ReplyFulfillmentDraft:
                     bot_nickname="小鞠",
                     reply_content="正文",
                     reply_timestamp=2.0,
-                ),
-            ),
-            ReplyCommitmentInput(
-                commitment_type="hindsight_memory",
-                payload=HindsightMemoryPayload(
-                    request=serialized_retain_request(
-                        fulfillment_id=fulfillment_id,
-                        reply_content="正文",
-                        group_id="group-1",
-                        bot_self_id="bot-1",
-                        adapter_name="onebot.v11",
-                        trigger_message_id=f"message-{fulfillment_id}",
-                        trigger_user_id="user-1",
-                        reply_target_message_id="target-1",
-                        generated_at=2.0,
-                        bot_nickname="小鞠",
-                    ),
+                    reply_to_message_id="target-1",
                 ),
             ),
         ),

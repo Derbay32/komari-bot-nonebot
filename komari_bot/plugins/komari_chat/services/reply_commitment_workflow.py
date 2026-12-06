@@ -1,9 +1,13 @@
 """送达后承诺执行器（独立兑现）与终态两阶段清理。
 
 TSK-82：回复确认送达后，在单一父租约内按固定顺序串行尝试冻结的
-四项送达后承诺：主动回复确认、好感度调整、角色回复历史、互动历史。
+三项送达后承诺：主动回复确认、好感度调整、角色回复历史。
 单项失败独立保存尝试、退避、稳定错误码与完成时间，失败不阻塞其他
 当前到期项；只有全部适用子项完成才完成父履约。
+
+TSK-225：角色回复历史不再冻结并提交独立的 Hindsight 请求；它把已确认
+送达的回复并入发起群自己的对话片段，与用户消息合并为同一份可读对白，
+由后台刷盘编排器异步提交。
 
 TSK-83：履约进入完成/未送达终态并超过身份保护期后，
 ``cleanup_terminal_fulfillments`` 先清除 Redis 防重证据与好感度账本，
@@ -19,7 +23,6 @@ TSK-87：本模块已接线生产正常路径：聊天入口送达持久化后�
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Protocol
@@ -29,21 +32,17 @@ from nonebot import logger
 from redis.exceptions import RedisError
 
 from komari_bot.context.redis_store import MessageSchema
-from komari_bot.plugins.komari_memory import (
-    HindsightRetainRequest,
-    HindsightUnavailableError,
-)
 
 from ..reply_fulfillment_domain import (
     _COMMITMENT_PAYLOAD_TYPES,
     COMMITMENT_ORDER,
-    HindsightMemoryPayload,
     ReplyFulfillmentConflictError,
 )
 from .admission_gate import (
     reply_fulfillment_cleanup_authorized,
     reply_fulfillment_finalization_granted,
 )
+from .conversation_runtime import get_conversation_flush_orchestrator
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -146,26 +145,18 @@ class _CommitmentExecutorRepository(Protocol):
     ) -> dict[str, Any] | None: ...
 
 
-def _build_payload(
-    commitment_type: str,
-    raw: object,
-) -> tuple[Any, HindsightRetainRequest | None]:
+def _build_payload(commitment_type: str, raw: object) -> Any:
     """把持久载荷构造成冻结领域值对象（invalid_payload 的分类点）。
 
     在调用下游之前完成解析；解析失败属于载荷/JSON 字段校验错误，
     与下游调用抛出的 ``TypeError``（protocol_violation）严格区分。
-    Hindsight 记忆载荷在同一处经官方 ``HindsightRetainRequest.from_json``
-    严格重建，损坏的持久请求在触达 SDK 之前即成为永久 ``invalid_payload``。
+    存量载荷缺失新增的可选字段时由冻结值对象取默认值，不报错。
     """
     payload_type = _COMMITMENT_PAYLOAD_TYPES.get(commitment_type)
     if payload_type is None or not isinstance(raw, dict):
         msg = "承诺载荷必须是冻结值对象可解析的 JSON 对象"
         raise TypeError(msg)
-    payload = payload_type(**raw)
-    retain_request: HindsightRetainRequest | None = None
-    if isinstance(payload, HindsightMemoryPayload):
-        retain_request = HindsightRetainRequest.from_json(json.loads(payload.request))
-    return payload, retain_request
+    return payload_type(**raw)
 
 
 def _classify_error(error: BaseException) -> tuple[bool, str]:
@@ -178,11 +169,6 @@ def _classify_error(error: BaseException) -> tuple[bool, str]:
     isinstance 类型映射。判定不读异常正文、不读异常类名，也无需
     在模块导入期 require 任何下游插件（error_code 鸭子类型读取）。
     """
-    if isinstance(error, HindsightUnavailableError):
-        # 只使用调用方已经归一化的固定原因码，绝不读取异常正文。
-        if error.reason_code == "document_conflict":
-            return True, "idempotency_conflict"
-        return False, str(error.reason_code)
     error_code = getattr(error, "error_code", None)
     if isinstance(error_code, str):
         permanent = error_code in {"idempotency_conflict", "protocol_violation"}
@@ -218,14 +204,18 @@ class ReplyCommitmentWorkflow:
         user_data: Any,
         config_getter: Callable[[], Any],
         *,
-        hindsight_memory: Any | None = None,
+        conversation_orchestrator: Any | None = None,
+        conversation_orchestrator_getter: Callable[[], Any | None] | None = None,
     ) -> None:
         self.repository = repository
         self.redis = redis
         self.proactive_reservation = proactive_reservation
         self.user_data = user_data
         self.config_getter = config_getter
-        self.hindsight_memory = hindsight_memory
+        self.conversation_orchestrator = conversation_orchestrator
+        self._conversation_orchestrator_getter = (
+            conversation_orchestrator_getter or get_conversation_flush_orchestrator
+        )
         self._owner_token = f"commit-{uuid.uuid4().hex}"
         # 父归属缺失的安全持有告警去重（单 worker 部署，进程内即可）。
         self._held_warnings: set[str] = set()
@@ -480,7 +470,7 @@ class ReplyCommitmentWorkflow:
         """
         commitment_type = str(row["commitment_type"])
         try:
-            payload, retain_request = _build_payload(commitment_type, row["payload"])
+            payload = _build_payload(commitment_type, row["payload"])
         except (TypeError, ValueError):
             if lease_lost.is_set():
                 return await self._mark_failed(
@@ -501,19 +491,7 @@ class ReplyCommitmentWorkflow:
                 commitment_type,
                 payload,
                 claimed,
-                retain_request,
                 parent_group_id,
-            )
-        except HindsightUnavailableError as error:
-            if error.reason_code == "submission_not_admitted":
-                # 最终同步 guard 在 preflight await 之后拒绝：安全持有该
-                # 义务，不写完成标记、不消费失败预算，等待下一次裁决。
-                return False
-            return await self._mark_row_failure(
-                fulfillment_id,
-                commitment_type,
-                error,
-                lease_lost,
             )
         except asyncio.CancelledError:
             raise
@@ -632,17 +610,15 @@ class ReplyCommitmentWorkflow:
         commitment_type: str,
         payload: Any,
         claimed: dict[str, Any] | None,
-        retain_request: HindsightRetainRequest | None,
         parent_group_id: str | None,
     ) -> None:
         """串行调用对应下游承诺能力；外部副作用依赖既有幂等 ID 恢复。
 
         未解决履约的 Redis 防重证据持久保留（不传 TTL），由终态清理
         在保护期结束后显式删除，避免旧固定 TTL 失效后人工续跑重复
-        副作用。Hindsight 记忆只把准备阶段冻结的请求提交给共享调用侧；
-        目标指纹不符、配置变化或凭据轮换都由该调用侧按冻结目标裁决，
-        绝不从当前配置重建正文或改投其他地址/记忆库。
+        副作用。``parent_group_id`` 只用于父归属诊断，不参与下游选择。
         """
+        del parent_group_id
         if commitment_type == "proactive_reply_confirmation":
             await self.proactive_reservation.confirm(
                 payload.group_id,
@@ -673,46 +649,50 @@ class ReplyCommitmentWorkflow:
                 operation_id=fulfillment_id,
                 dedupe_ttl_seconds=None,
             )
+            # TSK-225：近期上下文写入后把同一条已确认送达回复并入该群自己的
+            # 对话片段。Redis 故障必须上抛，由承诺机制退避重试：下轮近期
+            # 上下文按 operation_id 幂等跳过，片段写入按
+            # ``reply:<fulfillment_id>`` 幂等补写，准确并入一次且无重复。
+            await self._append_conversation_reply(fulfillment_id, payload)
             # TSK-187：既有记忆历史写入**成功**之后，才把已确认送达回复
             # 尽力吸收进判定自有近期上下文；它不是新的持久业务承诺。
             await self._observe_confirmed_delivery(payload, claimed)
             return
-        if commitment_type == "hindsight_memory":
-            if retain_request is None:
-                msg = "Hindsight 记忆承诺缺少冻结请求"
-                raise TypeError(msg)
-            await self._retain_memory(retain_request, parent_group_id)
-            return
         msg = f"不支持的承诺类型: {commitment_type!r}"
         raise TypeError(msg)
 
-    async def _retain_memory(
+    async def _append_conversation_reply(
         self,
-        request: HindsightRetainRequest,
-        parent_group_id: str | None,
+        fulfillment_id: str,
+        payload: Any,
     ) -> None:
-        """Submit exactly one frozen retain through the accepted shared caller.
+        """把已确认送达的角色回复并入发起群自己的对话片段。
 
-        The caller opens a task session pinned to the frozen target
-        fingerprint, so a rotated credential is allowed while a changed
-        endpoint or bank is refused before any SDK I/O. The synchronous
-        ``FACT_FINALIZATION`` guard is supplied for both the preflight and the
-        final submission gate; a denial after the awaited preflight surfaces
-        as ``submission_not_admitted`` and is held by the executor without
-        consuming a retry attempt.
+        编排器未注入且进程内也未登记时（隔离单测、上下文 Redis 未就绪）
+        安静跳过：近期上下文写入仍保持既有幂等语义，不伪造缓冲写入。
+        编排器可用时异常一律上抛，绝不吞掉 Redis 故障：吞掉会让片段永久
+        缺失角色发言且无重试。
         """
-        service = self.hindsight_memory
-        if service is None:
-            raise HindsightUnavailableError("configuration_unavailable")
-        async with service.open_session(
-            expected_target_fingerprint=request.target_fingerprint
-        ) as session:
-            await session.retain(
-                request,
-                submission_guard=lambda: (
-                    reply_fulfillment_finalization_granted(group_id=parent_group_id)
-                ),
+        orchestrator = self.conversation_orchestrator
+        if orchestrator is None:
+            orchestrator = self._conversation_orchestrator_getter()
+        if orchestrator is None:
+            logger.debug(
+                "[KomariChat] 群对话缓冲未就绪，本次不入片段: fulfillment={}",
+                fulfillment_id,
             )
+            return
+        reply_to_message_id = payload.reply_to_message_id
+        await orchestrator.append_assistant_reply(
+            group_id=payload.group_id,
+            fulfillment_id=fulfillment_id,
+            body=payload.reply_content,
+            timestamp=payload.reply_timestamp,
+            role_name=payload.bot_nickname,
+            references=(
+                (reply_to_message_id,) if reply_to_message_id is not None else ()
+            ),
+        )
 
     async def _observe_confirmed_delivery(
         self,

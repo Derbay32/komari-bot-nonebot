@@ -441,7 +441,6 @@ async def _world(
                 content="回复正文",
                 favorability_delta=0,
                 favorability_reason="测试",
-                hindsight_target_fingerprint="a" * 64,
             )
 
         memory_config = SimpleNamespace(

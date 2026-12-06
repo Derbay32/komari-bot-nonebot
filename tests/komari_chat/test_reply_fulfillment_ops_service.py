@@ -535,3 +535,48 @@ def test_ops_public_methods_do_not_accept_internal_payload_or_owner_tokens(
     ):
         method = getattr(ops_module.ReplyFulfillmentOpsService, method_name)
         assert forbidden.isdisjoint(inspect.signature(method).parameters)
+
+
+@pytest.mark.asyncio
+async def test_legacy_hindsight_commitment_is_projected_read_only_and_sorted_last(
+    ops_module: Any,
+) -> None:
+    """存量 ``hindsight_memory`` 子行只读展示，排序落到末尾且续跑被拒。"""
+    service, repository, _proactive = _service(ops_module)
+    row = _record(
+        "reply-legacy-hindsight",
+        delivery_state="DELIVERED",
+        failed="hindsight_memory",
+    )
+    row["commitments"].append(
+        {
+            "commitment_type": "hindsight_memory",
+            "state": "FAILED",
+            "attempt_count": 3,
+            "next_retry_at": None,
+            "last_error_code": "bank_unavailable",
+            "completed_at": None,
+            "payload": {"request": '{"ceiling":"legacy-canary"}'},
+        }
+    )
+    repository.seed(row)
+
+    detail = await service.get_fulfillment("reply-legacy-hindsight")
+
+    assert detail is not None
+    assert [item["commitment_type"] for item in detail["commitments"]] == [
+        "proactive_reply_confirmation",
+        "favorability_adjustment",
+        "assistant_reply_history",
+        "interaction_history",
+        "hindsight_memory",
+    ]
+    assert "legacy-canary" not in repr(detail)
+    assert "request" not in repr(detail["commitments"])
+
+    with pytest.raises(ops_module.ReplyFulfillmentOpsValidationError):
+        await service.resume_commitment(
+            "reply-legacy-hindsight",
+            commitment_type="hindsight_memory",
+        )
+    assert repository.resume_calls == []

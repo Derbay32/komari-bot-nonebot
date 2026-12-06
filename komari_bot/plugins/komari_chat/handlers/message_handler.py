@@ -143,7 +143,6 @@ class PendingReply:
     fulfillment_id: str
     request_trace_id: str
     reply_timestamp: float
-    hindsight_target_fingerprint: str
     proactive_reservation_id: str | None = None
     proactive_handoff: ReservationHandoff | None = None
     reaction_sent: bool = False
@@ -1173,8 +1172,9 @@ class MessageHandler:
         """Run the read/generate core with a supplied task memory session.
 
         Ordinary chat supplies its candidate session; standalone debug opens
-        its own session. Annotate the result from that same active session,
-        never from model arguments or a later configuration read.
+        its own session. The session stays open for the whole generation but no
+        remote memory target is annotated onto the result: a confirmed delivery
+        later merges the reply into the group's own conversation segment.
         """
         try:
             if not effect_business_admitted(group_id=message.group_id):
@@ -1185,7 +1185,7 @@ class MessageHandler:
                     active_session = await session_stack.enter_async_context(
                         self.hindsight_memory.open_session()
                     )
-                reply_result = await self._generate_reply_with_session(
+                return await self._generate_reply_with_session(
                     message=message,
                     recent_messages=recent_messages,
                     image_urls=image_urls,
@@ -1196,10 +1196,6 @@ class MessageHandler:
                     bot_nickname=bot_nickname,
                     caller_is_superuser=caller_is_superuser,
                     recall_session=active_session,
-                )
-                return replace(
-                    reply_result,
-                    hindsight_target_fingerprint=active_session.target_fingerprint,
                 )
         except Exception:
             # TSK-196/TSK-200：委托核心的敏感图片 locals 已由其单点安全抛出点
@@ -1469,23 +1465,6 @@ class MessageHandler:
                     ),
                 )
 
-            hindsight_target_fingerprint = reply_result.hindsight_target_fingerprint
-            if not hindsight_target_fingerprint:
-                logger.warning(
-                    "[KomariChat] 回复缺少 Hindsight 目标指纹，按生成失败处理"
-                )
-                return (
-                    None,
-                    stored,
-                    ReplyFailureInfo(
-                        stage="generate",
-                        error_type="HindsightTargetFingerprintMissingError",
-                        summary="回复缺少 Hindsight 目标指纹",
-                        request_trace_id=request_trace_id,
-                        reaction_sent=reaction_sent,
-                    ),
-                )
-
             # === 生成完成：内联一次续租裁决，成功后才移交窄凭据 ===
             if lease is not None:
                 try:
@@ -1540,7 +1519,6 @@ class MessageHandler:
                 fulfillment_id=self._reply_fulfillment_id(message),
                 request_trace_id=request_trace_id,
                 reply_timestamp=time.time(),
-                hindsight_target_fingerprint=hindsight_target_fingerprint,
                 proactive_reservation_id=reservation_id,
                 proactive_handoff=handoff,
                 reaction_sent=reaction_sent,
