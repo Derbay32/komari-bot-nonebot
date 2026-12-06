@@ -1141,6 +1141,7 @@ class MessageHandler:
         reply_context_requested: bool,
         reply_context_refetched: bool,
         request_trace_id: str,
+        bot_nickname: str | None = None,
         caller_is_superuser: bool = False,
         recall_session: HindsightRecallSession | None = None,
     ) -> ReplyResult:
@@ -1167,6 +1168,7 @@ class MessageHandler:
                     reply_context_requested=reply_context_requested,
                     reply_context_refetched=reply_context_refetched,
                     request_trace_id=request_trace_id,
+                    bot_nickname=bot_nickname,
                     caller_is_superuser=caller_is_superuser,
                     recall_session=active_session,
                 )
@@ -1192,6 +1194,7 @@ class MessageHandler:
         reply_context_refetched: bool,
         request_trace_id: str,
         recall_session: HindsightRecallSession,
+        bot_nickname: str | None = None,
         caller_is_superuser: bool = False,
     ) -> ReplyResult:
         """Generate one text chat candidate through the shared DSH service.
@@ -1218,6 +1221,11 @@ class MessageHandler:
         if dsh_chat is None:
             dsh_chat = DshChatService()
             self.dsh_chat = dsh_chat
+        resolved_bot_nickname = (
+            bot_nickname
+            if bot_nickname is not None
+            else get_context_config().bot_nickname
+        )
         try:
             return await dsh_chat.generate(
                 message=message,
@@ -1226,6 +1234,7 @@ class MessageHandler:
                 recall_session=recall_session,
                 request_trace_id=request_trace_id,
                 config=get_config(),
+                bot_nickname=resolved_bot_nickname,
                 caller_is_superuser=caller_is_superuser,
                 image_urls=image_urls,
             )
@@ -1361,6 +1370,7 @@ class MessageHandler:
                     reply_context_requested=reply_context_requested,
                     reply_context_refetched=reply_context_refetched,
                     request_trace_id=request_trace_id,
+                    bot_nickname=context_config.bot_nickname,
                     caller_is_superuser=caller_is_superuser,
                     recall_session=recall_session,
                 )

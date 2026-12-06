@@ -11,7 +11,9 @@ import pytest
 
 from komari_bot.agent import AgentTaskError
 from komari_bot.context.redis_store import MessageSchema
+from komari_bot.plugins.komari_chat.config_schema import KomariChatConfigSchema
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
+from komari_bot.plugins.komari_context import KomariContextConfigSchema
 from tests.komari_agent.dsh_test_support import (
     MAIN_HOST_SCRIPT,
     ToolCallResponse,
@@ -44,9 +46,8 @@ def _message(index: int, *, content: str | None = None) -> MessageSchema:
     )
 
 
-def _config() -> SimpleNamespace:
-    return SimpleNamespace(
-        bot_nickname="小鞠",
+def _config() -> KomariChatConfigSchema:
+    return KomariChatConfigSchema(
         knowledge_enabled=False,
         knowledge_limit=3,
         agent_max_rounds=4,
@@ -61,6 +62,10 @@ def _config() -> SimpleNamespace:
         vision_image_download_read_timeout_seconds=30.0,
         vision_image_download_total_timeout_seconds=45.0,
     )
+
+
+def _context_config() -> KomariContextConfigSchema:
+    return KomariContextConfigSchema(bot_nickname="小鞠")
 
 
 async def _favorability(_uid: str) -> object:
@@ -135,6 +140,7 @@ async def test_real_dsh_chat_preset_returns_validated_candidate(
             recall_session=fake_recall_session(memory),
             request_trace_id="chat-real-1",
             config=_config(),
+            bot_nickname="小鞠",
             caller_is_superuser=False,
             image_urls=None,
         )
@@ -220,7 +226,7 @@ async def test_real_dsh_result_enters_existing_pending_fulfillment_seam(
         lambda: SimpleNamespace(max_favorability_delta_per_reply=3),
     )
     monkeypatch.setattr(handler_module, "get_config", _config)
-    monkeypatch.setattr(handler_module, "get_context_config", _config)
+    monkeypatch.setattr(handler_module, "get_context_config", _context_config)
 
     async with running_dsh(
         tmp_path,
@@ -304,7 +310,7 @@ async def test_real_dsh_debug_uses_same_preset_without_side_effects(
         lambda: SimpleNamespace(max_favorability_delta_per_reply=3),
     )
     monkeypatch.setattr(handler_module, "get_config", _config)
-    monkeypatch.setattr(handler_module, "get_context_config", _config)
+    monkeypatch.setattr(handler_module, "get_context_config", _context_config)
 
     async with running_dsh(
         tmp_path,
@@ -390,6 +396,7 @@ async def _run_service_until_terminal(
                 recall_session=session,
                 request_trace_id="chat-admission-submit",
                 config=_config(),
+                bot_nickname="小鞠",
             )
         request_count = len(server.requests)
     assert memory.retain_calls == []
@@ -513,6 +520,7 @@ async def test_real_dsh_all_query_tools_share_session_and_frozen_limits(
             recall_session=session,
             request_trace_id="chat-query-real-1",
             config=config,
+            bot_nickname="小鞠",
             caller_is_superuser=False,
             image_urls=None,
         )
@@ -626,6 +634,7 @@ async def test_real_dsh_rejects_model_target_fields_before_the_query_backend(
             recall_session=session,
             request_trace_id="chat-query-invalid-1",
             config=_config(),
+            bot_nickname="小鞠",
             caller_is_superuser=False,
             image_urls=None,
         )
@@ -697,6 +706,7 @@ async def test_real_dsh_disabled_query_tool_cannot_be_called_by_name(
             recall_session=session,
             request_trace_id="chat-query-disabled-1",
             config=config,
+            bot_nickname="小鞠",
             caller_is_superuser=False,
             image_urls=None,
         )
@@ -772,6 +782,7 @@ async def test_real_dsh_on_demand_memory_failure_is_terminal(
                 recall_session=session,
                 request_trace_id="chat-query-memory-failure-1",
                 config=_config(),
+                bot_nickname="小鞠",
                 caller_is_superuser=False,
                 image_urls=None,
             )
@@ -840,6 +851,7 @@ async def test_real_dsh_cancellation_while_query_backend_waits_releases_task(
                 recall_session=first_session,
                 request_trace_id="chat-query-cancel-1",
                 config=_config(),
+                bot_nickname="小鞠",
                 caller_is_superuser=False,
                 image_urls=None,
             )
@@ -859,6 +871,7 @@ async def test_real_dsh_cancellation_while_query_backend_waits_releases_task(
             recall_session=second_session,
             request_trace_id="chat-query-cancel-2",
             config=_config(),
+            bot_nickname="小鞠",
             caller_is_superuser=False,
             image_urls=None,
         )
@@ -928,6 +941,7 @@ async def test_real_dsh_query_effect_rechecks_group_admission(
                 recall_session=session,
                 request_trace_id="chat-query-admission-1",
                 config=_config(),
+                bot_nickname="小鞠",
                 caller_is_superuser=False,
                 image_urls=None,
             )
@@ -996,6 +1010,7 @@ async def test_real_dsh_over_limit_search_query_is_rejected_and_still_counted(
                 recall_session=session,
                 request_trace_id="chat-query-over-limit-1",
                 config=config,
+                bot_nickname="小鞠",
                 caller_is_superuser=False,
                 image_urls=None,
             )
@@ -1063,6 +1078,7 @@ async def test_real_dsh_malformed_fetch_url_is_correctable_then_completes(
             recall_session=session,
             request_trace_id="chat-query-bad-url-1",
             config=config,
+            bot_nickname="小鞠",
             caller_is_superuser=False,
             image_urls=None,
         )
@@ -1138,6 +1154,7 @@ async def test_real_dsh_malformed_fetch_url_consumes_budget(
                 recall_session=session,
                 request_trace_id="chat-query-bad-url-budget-1",
                 config=config,
+                bot_nickname="小鞠",
                 caller_is_superuser=False,
                 image_urls=None,
             )

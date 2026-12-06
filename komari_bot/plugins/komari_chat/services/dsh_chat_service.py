@@ -57,12 +57,19 @@ if TYPE_CHECKING:
 class ChatConfigLike(Protocol):
     """Trusted config facts read once at task start."""
 
-    bot_nickname: str
     knowledge_enabled: bool
     knowledge_limit: int
     agent_max_rounds: int
     agent_max_tool_calls_per_round: int
     agent_max_total_tool_calls: int
+    vision_image_download_max_count: int
+    vision_image_download_max_bytes: int
+    vision_image_download_total_max_bytes: int
+    vision_image_download_max_pixels: int
+    vision_image_download_concurrency: int
+    vision_image_download_connect_timeout_seconds: float
+    vision_image_download_read_timeout_seconds: float
+    vision_image_download_total_timeout_seconds: float
 
 
 class UserDataConfigLike(Protocol):
@@ -205,7 +212,8 @@ class DshChatService:
         reply_context: ReplyContext | None,
         recall_session: HindsightRecallSession,
         request_trace_id: str,
-        config: object,
+        config: ChatConfigLike,
+        bot_nickname: str,
         caller_is_superuser: bool = False,
         image_urls: Sequence[str] | None = None,
     ) -> ReplyResult:
@@ -218,6 +226,7 @@ class DshChatService:
 
         frozen = _freeze_chat_task_config(
             config,
+            bot_nickname=bot_nickname,
             search_available=self._search_available_getter,
             fetch_available=self._fetch_available_getter,
         )
@@ -509,19 +518,20 @@ class DshChatService:
 
 
 def _freeze_chat_task_config(
-    config: object,
+    config: ChatConfigLike,
     *,
+    bot_nickname: str,
     search_available: AvailabilityGetter,
     fetch_available: AvailabilityGetter,
 ) -> FrozenChatTaskConfig:
-    chat_config = cast("ChatConfigLike", config)
     try:
         budget = ChatTaskBudget.from_config(config)
-        bot_nickname = chat_config.bot_nickname
-        knowledge_enabled = bool(chat_config.knowledge_enabled)
-        knowledge_limit = chat_config.knowledge_limit
+        knowledge_enabled = bool(config.knowledge_enabled)
+        knowledge_limit = config.knowledge_limit
         image_policy = ImageDownloadPolicy.from_config(config)
     except AttributeError:
+        raise ChatTaskBudgetError from None
+    if not isinstance(bot_nickname, str):
         raise ChatTaskBudgetError from None
     if (
         isinstance(knowledge_limit, bool)
@@ -539,7 +549,7 @@ def _freeze_chat_task_config(
         raise ChatFavorabilityReadError from None
     return FrozenChatTaskConfig(
         budget=budget,
-        bot_nickname=str(bot_nickname),
+        bot_nickname=bot_nickname,
         knowledge_enabled=knowledge_enabled,
         knowledge_limit=knowledge_limit,
         max_favorability_delta=raw_cap,

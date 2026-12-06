@@ -15,10 +15,12 @@ from PIL import Image
 
 from komari_bot.agent import AgentHost, AgentTaskError, AgentTaskResult
 from komari_bot.context.redis_store import MessageSchema
+from komari_bot.plugins.komari_chat.config_schema import KomariChatConfigSchema
 from komari_bot.plugins.komari_chat.services.image_downloader import (
     ImageDownloadPolicy,
 )
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
+from komari_bot.plugins.komari_context import KomariContextConfigSchema
 from tests.komari_chat.hindsight_recall_support import (
     FakeHindsightMemory,
     fake_recall_session,
@@ -49,9 +51,8 @@ def _data_uri(data: bytes, media_type: str = "image/png") -> str:
     return f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
 
 
-def _config(**overrides: object) -> SimpleNamespace:
-    values: dict[str, object] = {
-        "bot_nickname": "小鞠",
+def _config(**overrides: Any) -> KomariChatConfigSchema:
+    values: dict[str, Any] = {
         "knowledge_enabled": False,
         "knowledge_limit": 3,
         "agent_max_rounds": 5,
@@ -67,7 +68,11 @@ def _config(**overrides: object) -> SimpleNamespace:
         "vision_image_download_total_timeout_seconds": 45.0,
     }
     values.update(overrides)
-    return SimpleNamespace(**values)
+    return KomariChatConfigSchema(**values)
+
+
+def _context_config() -> KomariContextConfigSchema:
+    return KomariContextConfigSchema(bot_nickname="小鞠")
 
 
 def _message(index: int = 0, content: str = "看看图片") -> MessageSchema:
@@ -375,6 +380,7 @@ def test_service_sends_only_closed_descriptors_and_reads_bounded_chunks(
             recall_session=fake_recall_session(memory),
             request_trace_id="chat-native-service-1",
             config=_config(),
+            bot_nickname="小鞠",
             image_urls=[_RAW_CURRENT],
         )
     )
@@ -422,6 +428,7 @@ def test_service_all_downloads_failed_stops_before_host(
                 ),
                 request_trace_id="chat-native-service-2",
                 config=_config(),
+                bot_nickname="小鞠",
                 image_urls=[_RAW_CURRENT],
             )
         )
@@ -465,6 +472,7 @@ def test_service_maps_verified_image_task_failures_to_safe_summary(
                 ),
                 request_trace_id="chat-native-service-3",
                 config=_config(),
+                bot_nickname="小鞠",
                 image_urls=[_RAW_CURRENT],
             )
         )
@@ -501,6 +509,7 @@ def test_service_keeps_invalid_transport_distinct_from_image_provider_failure(
                 ),
                 request_trace_id="chat-native-service-4",
                 config=_config(),
+                bot_nickname="小鞠",
                 image_urls=[_RAW_CURRENT],
             )
         )
@@ -537,6 +546,7 @@ def test_partial_download_failure_success_attaches_safe_summary(
             ),
             request_trace_id="chat-native-partial-1",
             config=_config(),
+            bot_nickname="小鞠",
             image_urls=[_RAW_CURRENT],
         )
     )
@@ -579,6 +589,7 @@ def test_partial_download_plus_model_failure_counts_total(
                 ),
                 request_trace_id="chat-native-partial-2",
                 config=_config(),
+                bot_nickname="小鞠",
                 image_urls=[_RAW_CURRENT],
             )
         )
@@ -610,6 +621,7 @@ def test_generic_task_error_with_images_is_not_wrapped_as_image_failure(
                 ),
                 request_trace_id="chat-native-generic-1",
                 config=_config(),
+                bot_nickname="小鞠",
                 image_urls=[_RAW_CURRENT],
             )
         )
@@ -639,6 +651,7 @@ def test_text_only_generic_task_error_is_not_wrapped(
                 ),
                 request_trace_id="chat-native-generic-2",
                 config=_config(),
+                bot_nickname="小鞠",
                 image_urls=None,
             )
         )
@@ -680,6 +693,7 @@ def test_download_policy_is_frozen_before_recall(
             recall_session=cast("Any", session),
             request_trace_id="chat-native-freeze-1",
             config=config,
+            bot_nickname="小鞠",
             image_urls=[_RAW_CURRENT, "https://example.invalid/third"],
         )
     )
@@ -721,7 +735,7 @@ def test_debug_image_failure_clears_handler_and_service_frame_locals(
     handler._reaction_tasks = set()
     handler.dsh_chat = _service(host)
     monkeypatch.setattr(handler_module, "get_config", lambda: _config())
-    monkeypatch.setattr(handler_module, "get_context_config", lambda: _config())
+    monkeypatch.setattr(handler_module, "get_context_config", lambda: _context_config())
 
     with pytest.raises(failure_module.ImageUnderstandingFailureError) as excinfo:
         asyncio.run(
@@ -779,6 +793,7 @@ def test_native_service_logs_do_not_expose_urls_or_payloads(
                 ),
                 request_trace_id="chat-native-logs-1",
                 config=_config(),
+                bot_nickname="小鞠",
                 image_urls=[_RAW_CURRENT],
             )
         )
@@ -831,6 +846,7 @@ def test_cancellation_during_download_closes_task_owned_resources(
                 ),
                 request_trace_id="chat-native-cancel-1",
                 config=_config(),
+                bot_nickname="小鞠",
                 image_urls=[_RAW_CURRENT],
             )
         )

@@ -154,6 +154,7 @@ def test_prompt_builder_passes_canonical_context_to_binding_lookup(
                 message=_message(0, group_id=group_id), recent_messages=[],
                 reply_context=None, recall_session=cast("Any", session),
                 request_trace_id="binding-test", config=_config(),
+                bot_nickname="小鞠",
             ))
     assert calls == ["114514", "200000"]
     assert "群内角色" in str(host.requests[0].task_data)

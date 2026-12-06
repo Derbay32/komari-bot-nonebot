@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 from importlib import import_module
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
+from komari_bot.agent import AgentHost, AgentTaskResult
 from komari_bot.context.redis_store import MessageSchema
 from komari_bot.plugins.komari_chat.config_schema import KomariChatConfigSchema
+from komari_bot.plugins.komari_context import KomariContextConfigSchema
 from tests.komari_chat.hindsight_recall_support import (
     FakeHindsightMemory,
     fake_recall_session,
@@ -251,3 +253,124 @@ def test_handler_reports_dsh_task_failure_as_reply_failure(
     assert failure.stage == "generate"
     assert failure.error_type == "RuntimeError"
     assert "callback_failed" in (failure.summary or "")
+
+
+@pytest.mark.parametrize("entry", ["normal", "debug"])
+def test_real_chat_and_context_configs_pass_bot_nickname_without_budget_error(
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+) -> None:
+    service_module = import_module(
+        "komari_bot.plugins.komari_chat.services.dsh_chat_service"
+    )
+    chat_config = KomariChatConfigSchema()
+    context_config = KomariContextConfigSchema(bot_nickname="小鞠测试")
+    assert not hasattr(chat_config, "bot_nickname")
+
+    class _RealServiceHost:
+        def __init__(self) -> None:
+            self.requests: list[Any] = []
+
+        async def execute(
+            self, request: Any, callbacks: dict[str, Any]
+        ) -> AgentTaskResult:
+            self.requests.append(request)
+            await callbacks["chat.submit_final_response"](
+                SimpleNamespace(
+                    name="chat.submit_final_response",
+                    data={"content": "真实配置回复"},
+                )
+            )
+            await callbacks["chat.submit_favorability"](
+                SimpleNamespace(
+                    name="chat.submit_favorability",
+                    data={"delta": 0, "reason": "正常"},
+                )
+            )
+            return AgentTaskResult(
+                task_id=request.task_id,
+                kind=request.kind,
+                result={
+                    "content": "真实配置回复",
+                    "favorability_delta": 0,
+                    "favorability_reason": "正常",
+                },
+            )
+
+    async def _empty_knowledge(**_kwargs: object) -> list[object]:
+        return []
+
+    async def _empty_uid(_uid: str) -> list[object]:
+        return []
+
+    async def _favorability(_uid: str) -> object:
+        return SimpleNamespace(
+            user_id="user-1",
+            favorability=10,
+            stage_index=1,
+            stage_name="熟悉",
+            stage_prompt="关系逐渐熟悉。",
+        )
+
+    host = _RealServiceHost()
+    real_service = service_module.DshChatService(
+        host_getter=lambda: cast("AgentHost", host),
+        knowledge_search=_empty_knowledge,
+        uid_search=_empty_uid,
+        favorability_getter=_favorability,
+        group_bindings_getter=lambda _group_id: {},
+        search_available_getter=lambda: False,
+        fetch_available_getter=lambda: False,
+    )
+    handler = message_handler_module.MessageHandler.__new__(
+        message_handler_module.MessageHandler
+    )
+    handler.redis = _FakeRedis()
+    handler.hindsight_memory = FakeHindsightMemory()
+    handler._reaction_tasks = set()
+    handler.dsh_chat = real_service
+    monkeypatch.setattr(message_handler_module, "get_config", lambda: chat_config)
+    monkeypatch.setattr(
+        message_handler_module, "get_context_config", lambda: context_config
+    )
+    monkeypatch.setattr(
+        service_module,
+        "_user_data_config",
+        lambda: SimpleNamespace(max_favorability_delta_per_reply=5),
+    )
+
+    if entry == "debug":
+        result = asyncio.run(
+            handler.generate_debug_reply(
+                group_id="group-1",
+                user_id="user-1",
+                user_nickname="测试用户",
+                content="测试真实配置",
+                request_trace_id="debug-real-config-1",
+            )
+        )
+        assert result.reply == "真实配置回复"
+    else:
+        pending, _stored, failure = asyncio.run(
+            handler._attempt_reply(
+                bot_self_id="bot-1",
+                adapter_name="OneBot V11",
+                message=_make_message(),
+                reply_to_message_id="msg-1",
+                image_urls=None,
+                reply_context=None,
+                reply_context_requested=False,
+                reply_context_refetched=False,
+                force_reply=True,
+                reason="platform_summon",
+                recall_session=fake_recall_session(handler.hindsight_memory),
+                store_current=True,
+            )
+        )
+        assert failure is None
+        assert pending is not None
+        assert pending.reply == "真实配置回复"
+        assert pending.bot_nickname == "小鞠测试"
+
+    assert len(host.requests) == 1
+    assert host.requests[0].task_data["facts"]["bot_nickname"] == "小鞠测试"

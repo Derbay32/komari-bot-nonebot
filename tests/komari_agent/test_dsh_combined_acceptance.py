@@ -252,6 +252,7 @@ class _Lane:
             ),
             request_trace_id=name,
             config=_config(),
+            bot_nickname="小鞠",
             image_urls=[_SOURCE] if name == "image" else None,
         )
 

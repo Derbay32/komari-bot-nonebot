@@ -17,6 +17,7 @@ from komari_bot.agent import (
     TaskKind,
 )
 from komari_bot.context.redis_store import MessageSchema
+from komari_bot.plugins.komari_chat.config_schema import KomariChatConfigSchema
 from komari_bot.plugins.komari_chat.services.dsh_chat_service import DshChatService
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
 from komari_bot.plugins.komari_memory import HindsightUnavailableError
@@ -59,9 +60,8 @@ def _message(
     )
 
 
-def _config() -> SimpleNamespace:
-    return SimpleNamespace(
-        bot_nickname="小鞠",
+def _config() -> KomariChatConfigSchema:
+    return KomariChatConfigSchema(
         knowledge_enabled=True,
         knowledge_limit=3,
         agent_max_rounds=5,
@@ -173,6 +173,7 @@ def _generate(service: DshChatService, session: FakeRecallSession, context: Repl
         recall_session=cast("HindsightRecallSession", session),
         request_trace_id="chat-1",
         config=_config(),
+        bot_nickname="小鞠",
         caller_is_superuser=False,
         image_urls=image_urls,
     )
@@ -275,6 +276,7 @@ def test_empty_redis_still_recalls_and_uses_media_only_marker() -> None:
             recall_session=cast("HindsightRecallSession", session),
             request_trace_id="chat-empty",
             config=_config(),
+            bot_nickname="小鞠",
             caller_is_superuser=False,
             image_urls=None,
         )
@@ -387,6 +389,7 @@ def test_uid_enrichment_remains_independent_when_vector_knowledge_is_disabled() 
             recall_session=cast("HindsightRecallSession", session),
             request_trace_id="chat-uid",
             config=config,
+            bot_nickname="小鞠",
             caller_is_superuser=False,
             image_urls=None,
         )
@@ -617,6 +620,7 @@ def test_mandatory_quote_identity_budget_failure_never_calls_recall() -> None:
                 recall_session=cast("HindsightRecallSession", session),
                 request_trace_id="chat-budget-quote",
                 config=_config(),
+                bot_nickname="小鞠",
             )
         )
 
@@ -647,6 +651,7 @@ def test_twenty_selected_model_rows_survive_while_recall_uses_ten() -> None:
             recall_session=cast("HindsightRecallSession", session),
             request_trace_id="chat-context-20",
             config=_config(),
+            bot_nickname="小鞠",
         )
     )
 

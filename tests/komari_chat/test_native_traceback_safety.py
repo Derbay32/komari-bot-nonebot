@@ -21,6 +21,7 @@ from tests.komari_chat.hindsight_recall_support import (
 )
 from tests.komari_chat.test_native_image_transport import (
     _config,
+    _context_config,
     _FakeDownloader,
     _ImageHost,
     _png,
@@ -207,7 +208,7 @@ def test_all_download_failure_and_debug_frames_have_no_canaries(
     monkeypatch.setattr(
         message_handler_module,
         "get_context_config",
-        lambda: _config(),
+        lambda: _context_config(),
     )
     _patch_no_store_recall(monkeypatch)
     downloader = _FakeDownloader({_URL: None, _URL_B: None})
@@ -244,7 +245,7 @@ def test_terminal_provider_failure_and_projection_failure_frames_are_safe(
     monkeypatch.setattr(
         message_handler_module,
         "get_context_config",
-        lambda: _config(),
+        lambda: _context_config(),
     )
     monkeypatch.setattr(
         message_handler_module,

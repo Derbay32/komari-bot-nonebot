@@ -14,6 +14,7 @@ import pytest
 from PIL import Image
 
 from komari_bot.context.redis_store import MessageSchema
+from komari_bot.plugins.komari_chat.config_schema import KomariChatConfigSchema
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
 from tests.komari_agent.dsh_test_support import (
     MAIN_HOST_SCRIPT,
@@ -49,9 +50,8 @@ _QUOTED_URL = "https://example.invalid/private/quoted-source?token=quoted-secret
 _CURRENT_URL = "https://example.invalid/private/current-source?token=current-secret"
 
 
-def _config() -> SimpleNamespace:
-    return SimpleNamespace(
-        bot_nickname="小鞠",
+def _config() -> KomariChatConfigSchema:
+    return KomariChatConfigSchema(
         knowledge_enabled=False,
         knowledge_limit=3,
         agent_max_rounds=4,
@@ -216,6 +216,7 @@ async def test_real_dsh_native_images_use_bounded_chunks_and_source_order(
             ),
             request_trace_id="chat-native-real-1",
             config=_config(),
+            bot_nickname="小鞠",
             image_urls=[_CURRENT_URL],
         )
 
@@ -320,6 +321,7 @@ async def test_real_dsh_all_four_supported_rasters_are_officially_normalized(
             ),
             request_trace_id="chat-native-real-2",
             config=_config(),
+            bot_nickname="小鞠",
             image_urls=list(urls.values()),
         )
 
@@ -378,6 +380,7 @@ async def test_text_only_route_receives_official_placeholder_without_a_probe(
             ),
             request_trace_id="chat-native-real-text-only",
             config=_config(),
+            bot_nickname="小鞠",
             image_urls=[_CURRENT_URL],
         )
 
@@ -449,6 +452,7 @@ async def test_terminal_image_model_failure_maps_to_safe_summary(
                 ),
                 request_trace_id="chat-native-real-provider-fail",
                 config=_config(),
+                bot_nickname="小鞠",
                 image_urls=[_CURRENT_URL],
             )
 
@@ -523,6 +527,7 @@ async def test_transient_image_provider_retry_success_does_not_emit_summary(
             ),
             request_trace_id="chat-native-real-retry",
             config=_config(),
+            bot_nickname="小鞠",
             image_urls=[_CURRENT_URL],
         )
 
@@ -577,6 +582,7 @@ async def test_cancellation_during_image_model_request_releases_owned_cache(
                 ),
                 request_trace_id="chat-native-real-cancel",
                 config=_config(),
+                bot_nickname="小鞠",
                 image_urls=[_CURRENT_URL],
             )
         )
@@ -645,6 +651,7 @@ async def test_text_only_placeholder_route_http_failure_stays_generic(
                 ),
                 request_trace_id="chat-native-real-text-only-fail",
                 config=_config(),
+                bot_nickname="小鞠",
                 image_urls=[_CURRENT_URL],
             )
 
