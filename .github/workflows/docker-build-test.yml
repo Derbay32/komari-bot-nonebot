@@ -1,7 +1,6 @@
 name: 容器构建测试
 
 on:
-  push:
   workflow_dispatch:
 
 permissions:
