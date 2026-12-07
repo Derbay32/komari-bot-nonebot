@@ -1,0 +1,78 @@
+name: 容器构建测试
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  docker-build-test:
+    name: 构建并冒烟验证容器镜像
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v6
+
+      - name: 设置 Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 构建容器镜像（不推送）
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: komari-bot:ci-build-test
+          cache-from: type=gha,scope=docker-build-test
+          cache-to: type=gha,mode=max,scope=docker-build-test
+
+      - name: 容器内运行时冒烟测试
+        run: |
+          docker run --rm -i --entrypoint python komari-bot:ci-build-test - <<'PY'
+          from __future__ import annotations
+
+          import asyncio
+          import json
+          import tempfile
+          import tomllib
+          from pathlib import Path
+
+          from komari_bot.agent import AgentHost, HostState
+
+
+          async def main() -> None:
+              app_root = Path("/app")
+              dsh_root = app_root / "dsh"
+
+              assert not (dsh_root / "runtime" / "node_modules" / "typescript").exists()
+              assert not (dsh_root / "runtime" / "node_modules" / "@types").exists()
+
+              bot_version = tomllib.loads(
+                  (app_root / "pyproject.toml").read_text(encoding="utf-8")
+              )["project"]["version"]
+              for rel in ("package.json", "runtime/package.json", "bundle/package.json"):
+                  manifest = json.loads((dsh_root / rel).read_text(encoding="utf-8"))
+                  assert manifest["version"] == bot_version, f"{rel} version mismatch"
+
+              with tempfile.TemporaryDirectory(prefix="komari-docker-smoke-") as tmp:
+                  host = AgentHost(
+                      runtime_root=dsh_root,
+                      data_dir=Path(tmp),
+                      node_executable="/usr/local/bin/node",
+                  )
+                  try:
+                      await host.start()
+                      assert host.state is HostState.READY
+                  finally:
+                      await host.close()
+
+
+          asyncio.run(main())
+          print("Container build smoke test passed.")
+          PY
