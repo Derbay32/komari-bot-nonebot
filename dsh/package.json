@@ -1,6 +1,6 @@
 {
   "name": "@komari-bot/dsh-app",
-  "version": "0.1.0",
+  "version": "2.0.0-rc.1",
   "private": true,
   "description": "Isolated Node runtime for the komari-bot DSH agent boundary",
   "type": "module",

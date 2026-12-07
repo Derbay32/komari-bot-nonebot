@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import signal
+import tomllib
 from typing import TYPE_CHECKING
 
 import pytest
@@ -23,7 +24,9 @@ from komari_bot.agent import (
     TaskKind,
 )
 from komari_bot.agent.types import MAX_CALLBACK_DATA_BYTES
+from komari_bot.core.project_paths import PROJECT_ROOT
 from tests.komari_agent.dsh_test_support import (
+    DSH_ROOT,
     MAIN_HOST_SCRIPT,
     EmptyResponse,
     HangResponse,
@@ -648,3 +651,17 @@ async def test_task_failure_logs_sanitized_codes_at_debug_level(
     )
     assert "raw provider secret body" not in caplog.text
     assert "https://secret.example/v1" not in caplog.text
+
+
+def test_dsh_package_versions_match_bot_version() -> None:
+    pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    bot_version = pyproject["project"]["version"]
+    assert isinstance(bot_version, str) and bot_version
+
+    for manifest_path in (
+        DSH_ROOT / "package.json",
+        DSH_ROOT / "runtime" / "package.json",
+        DSH_ROOT / "bundle" / "package.json",
+    ):
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["version"] == bot_version

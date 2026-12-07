@@ -4,6 +4,7 @@
  * stdout carries protocol frames only. stderr carries ordinary sanitized
  * application logging. No listening port and no shell subprocess are created.
  */
+import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,7 +28,13 @@ import {
 import { ManagementError } from './management.js'
 import { TaskFailure } from './business.js'
 
-const HOST_VERSION = '0.1.0'
+const RUNTIME_PACKAGE = JSON.parse(
+  readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+) as { readonly version?: unknown }
+const HOST_VERSION =
+  typeof RUNTIME_PACKAGE.version === 'string' && RUNTIME_PACKAGE.version.length > 0
+    ? RUNTIME_PACKAGE.version
+    : '0.0.0'
 const SHUTDOWN_DRAIN_MS = 10_000
 
 export interface RunOptions {
