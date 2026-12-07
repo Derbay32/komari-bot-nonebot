@@ -4,13 +4,14 @@
   "private": true,
   "description": "Isolated Node runtime for the komari-bot DSH agent boundary",
   "type": "module",
+  "packageManager": "pnpm@12.16.1",
   "engines": {
     "node": ">=24.9.0"
   },
   "scripts": {
-    "build": "npm --prefix runtime run build",
-    "check": "npm --prefix runtime run check",
-    "test": "npm --prefix runtime run test"
+    "build": "pnpm --filter @komari-bot/dsh-runtime run build",
+    "check": "pnpm --filter @komari-bot/dsh-runtime run check",
+    "test": "pnpm --filter @komari-bot/dsh-runtime run test"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "~4.0.5",
@@ -48,11 +49,7 @@
     "@deepseek-ai/dsh-util-values": "0.2.1-rc.2",
     "@deepseek-ai/dsh-workspace": "0.2.1-rc.2",
     "@deepseek-ai/schemastery": "~3.18.5",
-    "@komari-bot/dsh-runtime": "file:./runtime",
-    "@komari-bot/dsh-runtime-bundle": "file:./bundle"
-  },
-  "devDependencies": {
-    "@types/node": "24.19.2",
-    "typescript": "5.9.3"
+    "@komari-bot/dsh-runtime": "workspace:*",
+    "@komari-bot/dsh-runtime-bundle": "workspace:*"
   }
 }

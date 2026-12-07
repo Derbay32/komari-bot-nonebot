@@ -458,7 +458,7 @@ def chat_task_data(text: str = "hello") -> dict[str, Any]:
 def host_for(data_dir: Path, *, entry_script: Path = TEST_HOST_SCRIPT, startup_timeout: float = 30.0) -> AgentHost:
     """Build the production host against a test entry script and private data dir."""
     if not entry_script.is_file():
-        pytest.fail(f"missing built DSH entry {entry_script}; run `npm run build` in dsh/")
+        pytest.fail(f"missing built DSH entry {entry_script}; run `pnpm run build` in dsh/")
     return AgentHost(
         runtime_root=DSH_ROOT,
         data_dir=data_dir,

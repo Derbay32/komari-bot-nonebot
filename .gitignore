@@ -176,11 +176,13 @@ data/character_binding/.bindings.json.lock
 skills-lock.json
 GEMINI.md
 
-# DSH 生成物：npm 依赖与 TypeScript 测试输出
+# DSH
 /dsh/node_modules/
+/dsh/runtime/node_modules/
+/dsh/bundle/node_modules/
 /dsh/runtime/dist-test/
 /data/dsh
 
-# 群聊总结字体：初始化时按需下载，不纳入版本控制
+# 群聊总结字体
 /data/fonts/LXGWWenKaiGBScreen.ttf
 /data/fonts/.LXGWWenKaiGBScreen.ttf.*.tmp

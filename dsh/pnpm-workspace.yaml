@@ -1,0 +1,6 @@
+packages:
+  - runtime
+  - bundle
+
+allowBuilds:
+  protobufjs: false

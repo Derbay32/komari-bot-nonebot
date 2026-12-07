@@ -17,23 +17,27 @@ RUN poetry check --lock \
     && poetry sync --only main --no-root --no-ansi
 
 
-# 第二阶段：按 package-lock.json 构建长期存活的 DSH 运行时
+# 第二阶段：按 pnpm-lock.yaml 构建长期存活的 DSH 运行时
 FROM node:24.9.0-bookworm-slim AS dsh_build
+
+ARG PNPM_VERSION=12.16.1
 
 WORKDIR /dsh
 
+RUN npm install -g "pnpm@${PNPM_VERSION}"
+
 # 先复制 lock 与本地包清单，最大化依赖层缓存
-COPY ./dsh/package.json ./dsh/package-lock.json /dsh/
+COPY ./dsh/package.json ./dsh/pnpm-lock.yaml ./dsh/pnpm-workspace.yaml /dsh/
 COPY ./dsh/runtime/package.json /dsh/runtime/
 COPY ./dsh/bundle/package.json /dsh/bundle/
 
-RUN npm ci --no-audit --no-fund
+RUN pnpm install --frozen-lockfile
 
 # 复制可编译源码；node_modules/dist 由 .dockerignore 排除，构建阶段重新生成
 COPY ./dsh /dsh
 
-RUN npm run build \
-    && npm prune --omit=dev
+RUN pnpm run build \
+    && pnpm install --prod --frozen-lockfile --offline
 
 
 # 第三阶段：运行环境
@@ -75,9 +79,11 @@ COPY . /app/
 # 已构建的 DSH 资产最后覆盖，避免宿主上下文里的源码/缓存遮蔽构建产物
 COPY --from=dsh_build /usr/local/bin/node /usr/local/bin/node
 COPY --from=dsh_build /dsh/package.json /app/dsh/package.json
-COPY --from=dsh_build /dsh/package-lock.json /app/dsh/package-lock.json
+COPY --from=dsh_build /dsh/pnpm-lock.yaml /app/dsh/pnpm-lock.yaml
+COPY --from=dsh_build /dsh/pnpm-workspace.yaml /app/dsh/pnpm-workspace.yaml
 COPY --from=dsh_build /dsh/node_modules /app/dsh/node_modules
 COPY --from=dsh_build /dsh/runtime/package.json /app/dsh/runtime/package.json
+COPY --from=dsh_build /dsh/runtime/node_modules /app/dsh/runtime/node_modules
 COPY --from=dsh_build /dsh/runtime/dist /app/dsh/runtime/dist
 COPY --from=dsh_build /dsh/bundle /app/dsh/bundle
 COPY --from=dsh_build /dsh/compose /app/dsh/compose

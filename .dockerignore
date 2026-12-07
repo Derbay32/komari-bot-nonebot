@@ -58,6 +58,8 @@ logs/
 node_modules/
 # DSH 构建产物：由 Dockerfile 的 Node 构建阶段生成
 dsh/node_modules/
+dsh/runtime/node_modules/
+dsh/bundle/node_modules/
 dsh/runtime/dist/
 dsh/runtime/dist-test/
 
