@@ -735,6 +735,7 @@ poetry run python -m komari_bot.db.orm_bootstrap check
 
 # 既有 2.0.0-rc.1 (0036) 内测库核对结构后切标到 0001（切勿重跑 0001 建表）
 poetry run python -m komari_bot.db.orm_bootstrap stamp 0001
+poetry run python -m komari_bot.db.orm_bootstrap upgrade head
 poetry run python -m komari_bot.db.orm_bootstrap check
 
 # v1.3.2 停机大更：先对全新目标库执行 upgrade head，再只读搬运核心业务数据

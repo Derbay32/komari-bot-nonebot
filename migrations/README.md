@@ -36,13 +36,14 @@ poetry run python -m komari_bot.db.vector_sync
    poetry run python -m komari_bot.db.orm_bootstrap stamp 0001
    ```
 
-3. 校验结构与当前 SQLModel 元数据零漂移：
+3. 切标后先应用向前迁移 `0002`，再校验结构与当前 SQLModel 元数据零漂移：
 
    ```bash
+   poetry run python -m komari_bot.db.orm_bootstrap upgrade head
    poetry run python -m komari_bot.db.orm_bootstrap check
    ```
 
-`stamp` 只写入 `alembic_version` 版本号，不执行任何 DDL；若切标前结构存在历史漂移，须先修正后再执行 `stamp 0001` 与 `check`。
+`stamp` 只写入 `alembic_version` 版本号，不执行任何 DDL；若切标前结构存在历史漂移，须先修正后再执行 `stamp 0001` 与后续的 `upgrade head` / `check`（`head` 现为 `0002`，跳过 `upgrade head` 直接 `check` 会因版本落后而失败）。
 
 ## `v1.3.2` 停机大更至 `v2.0.0`（离线业务数据搬运）
 
@@ -74,7 +75,7 @@ poetry run python -m komari_bot.db.vector_sync
    ```
 
    说明：
-   - 搬运范围覆盖 `user_favorability`（及兼容的 `user_favorability_adjustment_ledger`）、`komari_knowledge`（向量置空并推进序列）、`komari_user_bans`（及封禁缓存状态与通知 outbox）以及源库存在 `komari_help` 时的手工帮助条目（自动生成条目由启动扫描重建；源库缺少 `komari_help` 时平滑跳过）。
+   - 搬运范围覆盖 `user_favorability`、`komari_knowledge`（向量置空并推进序列）、`komari_user_bans`（及封禁缓存状态与通知 outbox）以及源库存在 `komari_help` 时的手工帮助条目（自动生成条目由启动扫描重建；源库缺少 `komari_help` 时平滑跳过）。
    - 脚本内置同库校验、目标 head（当前 `0002`）前置检查与主键/唯一约束幂等写入，可安全重跑且不输出凭据。
    - 旧 JSONB 插件配置（`komari_plugin_configs`）与旧 Prompt（`komari_prompt_configs`）**不自动搬运**；请在 `v2.0.0` 启动后通过 dotenv、DSH 管理 API（`/api/v2/komari-agent/...`）与动态配置接口（`/api/v2/komari-management-config/...`）重新配置。
 

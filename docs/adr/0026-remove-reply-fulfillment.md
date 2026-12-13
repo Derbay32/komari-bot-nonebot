@@ -17,7 +17,7 @@ status: accepted
 ### 1. 移除回复履约与专属下游幂等设施
 
 - **`komari_chat`**：删除 `reply_fulfillment_*` 工作流、承诺执行器、仓储、领域值对象、告警与运维服务，移除后台恢复 worker，删除 `komari_chat_config` 中的 8 个 `reply_fulfillment_*` 配置项（含回复时效 `reply_fulfillment_freshness_seconds` 与对应 CHECK 约束），顶层 `__all__` 不再暴露履约运维接口与异常。
-- **`komari_management`**：删除 `/api/v2/komari-management-reply-fulfillment` 路由与 `reply_fulfillment:read`、`reply_fulfillment:manage` 权限定义，不保留弃用 stub。
+- **`komari_management`**：删除 `/api/v2/reply-fulfillments` 路由与 `reply_fulfillment:read`、`reply_fulfillment:manage` 权限定义，不保留弃用 stub。
 - **`user_data`**：删除仅服务回复履约的好感度幂等账本表 `user_favorability_adjustment_ledger` 以及 `adjust_user_favorability` 的 `operation_id`、`delete_favorability_operation`、`cleanup_favorability_operations` 接口。
 - **`komari_context`**：删除 `RecentContextStore` 的 `push_message_once`、`delete_chat_commit_evidence` 以及 `RedisKeys.CHAT_COMMIT_STEP` 键，仅保留普通 `push_message`。
 

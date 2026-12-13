@@ -698,6 +698,68 @@ async def test_entry_logs_decision_payload_after_delivery(
     assert logged == [{"reply_action": "replied"}]
 
 
+@pytest.mark.asyncio
+async def test_entry_keeps_delivered_reply_when_decision_logging_fails(
+    chat_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """已送达后的判定日志失败：只记安全诊断，绝不补发群内错误文本。
+
+    入口只有在同步发送与三项后置动作全部成功后才拿到 ``pending_reply``；
+    此后的判定日志属于送达后尽力而为的观测，失败不得回流到
+    ``report_reply_failure``（那会把成功送达误报成失败并二次发群）。
+    """
+    from komari_bot.plugins.komari_chat.handlers.message_handler import (
+        GROUP_ERROR_TEXT,
+    )
+
+    observed = SimpleNamespace(reported=[], logged=[])
+    bot = _EntryBot([{"message_id": 7788}])
+
+    class _Handler:
+        @staticmethod
+        async def process_message(
+            _bot: object,
+            _event: object,
+            **kwargs: object,
+        ) -> object:
+            send_reply = cast("Callable[[Any], Any]", kwargs["send_reply"])
+            pending = _pending_reply(reply_to_message_id="9")
+            result = await send_reply(pending)
+            assert result is not None and result.state == "delivered"
+            return pending
+
+        @staticmethod
+        def _log_decision(payload: object) -> None:
+            observed.logged.append(payload)
+            msg = "模拟判定日志写入失败"
+            raise RuntimeError(msg)
+
+        @staticmethod
+        async def report_reply_failure(**kwargs: object) -> None:
+            observed.reported.append(kwargs["failure"])
+
+    _install_allowed_entry_dependencies(chat_module, monkeypatch, _Handler())
+    monkeypatch.setattr(chat_module, "logger", _LoggerStub())
+
+    await chat_module.handle_group_message(
+        cast("Any", bot),
+        cast("Any", SimpleNamespace(group_id=114514, message_id=99)),
+        {},
+    )
+
+    assert observed.logged == [{"reply_action": "replied"}]
+    assert observed.reported == [], "已送达后的日志失败不得上报回复失败"
+    assert len(bot.calls) == 1, "已送达回复不得因日志失败被再次发送"
+    sent_texts = [
+        cast("dict[str, Any]", segment)["data"]["text"]
+        for call in bot.calls
+        for segment in cast("list[dict[str, Any]]", call["message"])
+        if cast("dict[str, Any]", segment)["type"] == "text"
+    ]
+    assert GROUP_ERROR_TEXT not in sent_texts
+
+
 # ── 片段刷盘生命周期（保留） ──────────────────────────────────
 
 

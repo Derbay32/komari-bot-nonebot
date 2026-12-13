@@ -36,7 +36,6 @@ from komari_bot.onebot import (
     RedisFailureNotificationCooldown,
     image_failure_reason_code,
 )
-from komari_bot.plugins import user_data as user_data_plugin
 from komari_bot.plugins.komari_context import (
     MessageSchema,
     RecentContextStore,
@@ -66,6 +65,10 @@ require("user_data")
 require("komari_agent")
 require("komari_knowledge")
 require("character_binding")
+
+# 跨插件普通 import 必须排在 ``require()`` 声明之后（ADR-0006）；
+# ``user_data`` 仅通过依赖插件的顶层暴露面使用。
+from komari_bot.plugins import user_data as user_data_plugin
 
 if TYPE_CHECKING:
     from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent

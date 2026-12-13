@@ -20,7 +20,6 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from nonebot import logger
 from nonebot.adapters.onebot.v11 import ActionFailed, MessageSegment
-from nonebot.exception import NetworkError
 
 if TYPE_CHECKING:
     from nonebot.internal.adapter import Bot
@@ -149,15 +148,12 @@ class OneBotReplySender:
                     group_id=group_id,
                     message=plain_message,
                 )
-            except (ActionFailed, TimeoutError, NetworkError) as retry_error:
-                # 两次明确失败 / 超时 / 网络错误：统一按发送失败翻译。
-                return _send_failure(retry_error)
             except Exception as retry_error:
-                # 降级发送抛出未知异常：同样按发送失败翻译。
+                # 降级发送的任何失败（含再次 ActionFailed、超时、网络错误）：
+                # 统一按发送失败翻译。
                 return _send_failure(retry_error)
-        except (TimeoutError, NetworkError) as error:
-            return _send_failure(error)
         except Exception as error:
+            # 超时、NetworkError 与未知异常同样按发送失败翻译，不重试。
             return _send_failure(error)
         return ReplyDeliveryResult.delivered(self._platform_message_id(response))
 

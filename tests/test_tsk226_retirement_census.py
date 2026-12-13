@@ -54,6 +54,12 @@ RETIRED_MODULE_STEMS = (
 
 RETIRED_RUNTIME_SYMBOLS = (
     *RETIRED_MODULE_STEMS,
+    # 已退役的回复履约表名与管理权限：迁移与 ADR 可以提及，但生产源码
+    # （``komari_bot/``、``scripts/``）不得再引用。
+    "komari_chat_reply_fulfillments",
+    "komari_chat_reply_fulfillment_commitments",
+    "reply_fulfillment:read",
+    "reply_fulfillment:manage",
     "ReservationHandoff",
     "ReplyFulfillmentDraft",
     "COMMITMENT_TYPES",
@@ -124,13 +130,83 @@ def _scan_for(needles: tuple[str, ...] | frozenset[str]) -> list[str]:
     return offenders
 
 
+#: 从 ``dev`` 切分支后在开发检出里可能残留的 gitignored 字节码。
+_STALE_BYTECODE_DIR = "__pycache__"
+_STALE_BYTECODE_SUFFIXES = frozenset({".pyc", ".pyo"})
+
+
+def _is_stale_bytecode(relative: Path) -> bool:
+    """判断相对路径是否只属于可重建的字节码产物。"""
+    return (
+        _STALE_BYTECODE_DIR in relative.parts
+        or relative.suffix in _STALE_BYTECODE_SUFFIXES
+    )
+
+
+def _retired_path_violations(path: Path) -> list[str]:
+    """返回已退役路径下仍然存在的真实源码条目（忽略残留字节码）。
+
+    已删除的模块/包在开发检出里可能只剩 gitignored 的 ``__pycache__`` /
+    ``*.pyc``（从 ``dev`` 切分支后未清理）；这些不是已发布的源码，不能
+    让普查在干净克隆与开发检出之间得出不同结论。任何非字节码条目（包括
+    重新出现的 ``.py`` 文件或目录）都是违规。
+    """
+    if not path.exists():
+        return []
+    if path.is_file():
+        return [] if _is_stale_bytecode(Path(path.name)) else [str(path)]
+    violations: list[str] = []
+    for entry in sorted(path.rglob("*")):
+        relative = entry.relative_to(path)
+        if _is_stale_bytecode(relative):
+            continue
+        violations.append(str(entry))
+    return violations
+
+
 def test_retired_runtime_paths_are_deleted() -> None:
     present = [
-        str(path.relative_to(PROJECT_ROOT))
+        str(Path(offender).relative_to(PROJECT_ROOT))
         for path in RETIRED_RUNTIME_PATHS
-        if path.exists()
+        for offender in _retired_path_violations(path)
     ]
     assert present == [], f"retired reply-fulfillment paths still exist: {present}"
+
+
+def test_retired_path_guard_ignores_stale_bytecode(tmp_path: Path) -> None:
+    """仅剩 gitignored 字节码的已删目录不得被判为“仍然存在”。"""
+    deleted_dir = tmp_path / "repositories"
+    cache = deleted_dir / _STALE_BYTECODE_DIR
+    cache.mkdir(parents=True)
+    (cache / "reply_fulfillment_repository.cpython-313.pyc").write_bytes(b"stale")
+
+    assert _retired_path_violations(deleted_dir) == []
+    assert _retired_path_violations(tmp_path / "never_existed") == []
+
+
+def test_retired_path_guard_still_fails_on_real_source(tmp_path: Path) -> None:
+    """残留字节码之外的条目（尤其是 ``.py``）仍然必须让普查失败。"""
+    resurrected_dir = tmp_path / "repositories"
+    (resurrected_dir / _STALE_BYTECODE_DIR).mkdir(parents=True)
+    resurrected = resurrected_dir / "reply_fulfillment_repository.py"
+    resurrected.write_text("", encoding="utf-8")
+
+    assert _retired_path_violations(resurrected_dir) == [str(resurrected)]
+
+    resurrected_module = tmp_path / "reply_fulfillment_domain.py"
+    resurrected_module.write_text("", encoding="utf-8")
+    assert _retired_path_violations(resurrected_module) == [str(resurrected_module)]
+
+
+def test_retired_symbols_cover_retired_tables_and_permissions() -> None:
+    """退役表名与管理权限必须进入生产源码扫描面（不只靠迁移与 ADR）。"""
+    for needle in (
+        "komari_chat_reply_fulfillments",
+        "komari_chat_reply_fulfillment_commitments",
+        "reply_fulfillment:read",
+        "reply_fulfillment:manage",
+    ):
+        assert needle in RETIRED_RUNTIME_SYMBOLS, needle
 
 
 def test_no_production_reference_to_retired_fulfillment_symbols() -> None:

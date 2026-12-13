@@ -12,28 +12,11 @@ from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
 from nonebot.plugin import PluginMetadata, require
 from nonebot.typing import T_State
 
-from komari_bot.decision.dispatch import DecisionDispatchUnavailableError
+from komari_bot.decision.dispatch import (
+    DecisionDispatch,
+    DecisionDispatchUnavailableError,
+)
 from komari_bot.onebot.onebot_rules import group_message_rule
-
-from .handlers.message_handler import (
-    DebugReplyResult,
-    MessageHandler,
-    PendingReply,
-    ReplyFailureInfo,
-)
-from .services import conversation_runtime
-from .services.admission_gate import effect_business_admitted
-from .services.conversation_flush import ConversationFlushOrchestrator
-from .services.conversation_segment_store import (
-    SEGMENT_SHUTDOWN_TIMEOUT_SECONDS,
-    ConversationSegmentStore,
-)
-from .services.proactive_reservation import ProactiveReservationService
-from .services.reply_delivery_onebot import (
-    DeliveryRequest,
-    OneBotReplySender,
-    ReplyDeliveryResult,
-)
 
 # 依赖插件
 require("embedding_provider")
@@ -55,6 +38,28 @@ from komari_bot.plugins.komari_chat.services.config_interface import get_config
 from komari_bot.plugins.komari_decision import (
     get_decision_dispatch,
     get_decision_engine,
+)
+
+# 本插件的处理器与服务会传递性 import 上述依赖插件（user_data、
+# komari_context 等），因此必须排在全部 ``require()`` 之后（ADR-0006）。
+from .handlers.message_handler import (
+    DebugReplyResult,
+    MessageHandler,
+    PendingReply,
+    ReplyFailureInfo,
+)
+from .services import conversation_runtime
+from .services.admission_gate import effect_business_admitted
+from .services.conversation_flush import ConversationFlushOrchestrator
+from .services.conversation_segment_store import (
+    SEGMENT_SHUTDOWN_TIMEOUT_SECONDS,
+    ConversationSegmentStore,
+)
+from .services.proactive_reservation import ProactiveReservationService
+from .services.reply_delivery_onebot import (
+    DeliveryRequest,
+    OneBotReplySender,
+    ReplyDeliveryResult,
 )
 
 __plugin_meta__ = PluginMetadata(
@@ -314,6 +319,72 @@ def _build_send_reply(
     return _send_reply
 
 
+async def _process_group_message(
+    handler: MessageHandler,
+    bot: Bot,
+    event: GroupMessageEvent,
+    *,
+    decision_dispatch: DecisionDispatch,
+    reply_allowed: bool,
+) -> PendingReply | None:
+    """调用消息处理器；未预期编排异常收敛为一次 process 阶段失败善后。
+
+    发送失败已在处理器内以 ``stage="deliver"`` 完成善后，能逃到这里的是
+    生成/发送之外未被隔离的编排异常，因此统一按 ``process`` 阶段上报一次。
+    """
+    try:
+        return await handler.process_message(
+            bot,
+            event,
+            on_reply_triggered=lambda: _send_face_reaction(bot, event),
+            decision_dispatch=decision_dispatch,
+            reply_allowed=reply_allowed,
+            send_reply=_build_send_reply(bot),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.exception("[KomariChat] 消息处理失败")
+        await handler.report_reply_failure(
+            bot=bot,
+            event=event,
+            failure=ReplyFailureInfo(
+                stage="process",
+                error_type=type(exc).__name__,
+                summary=str(exc),
+                request_trace_id=None,
+                reaction_sent=False,
+            ),
+            reason=None,
+        )
+        return None
+
+
+def _log_delivered_decision(
+    handler: MessageHandler,
+    pending_reply: PendingReply,
+) -> None:
+    """输出已送达回复的判定日志（尽力而为，不回流到失败善后）。
+
+    非 None 的 ``pending_reply`` 只会在同步发送与三项后置动作全部成功之后
+    返回；此后的判定日志失败只记安全诊断，绝不调用
+    ``report_reply_failure``（那会把已送达误报为发送失败并二次发群）。
+    """
+    decision_payload = pending_reply.decision_payload
+    log_decision = getattr(handler, "_log_decision", None)
+    if decision_payload is None or not callable(log_decision):
+        return
+    try:
+        log_decision(decision_payload)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "[KomariChat] 判定日志输出失败，已忽略（回复已送达）: error={}",
+            type(exc).__name__,
+        )
+
+
 @matcher.handle()
 async def handle_group_message(
     bot: Bot,
@@ -350,45 +421,16 @@ async def handle_group_message(
         logger.error("[KomariChat] 用户封禁存储不可用，按故障关闭压制回复：{}", error)
         reply_allowed = False
 
-    pending_reply: PendingReply | None = None
-    try:
-        send_reply = _build_send_reply(bot)
-        pending_reply = await handler.process_message(
-            bot,
-            event,
-            on_reply_triggered=lambda: _send_face_reaction(bot, event),
-            decision_dispatch=decision_dispatch,
-            reply_allowed=reply_allowed,
-            send_reply=send_reply,
-        )
-        if pending_reply is None:
-            return
-        decision_payload = pending_reply.decision_payload
-        log_decision = getattr(handler, "_log_decision", None)
-        if decision_payload is not None and callable(log_decision):
-            log_decision(decision_payload)
-    except Exception as exc:
-        logger.exception("[KomariChat] 消息处理失败")
-        # 失败善后：reaction_sent 以 PendingReply 字段为真源（生成前是否贴出表情）；
-        # 回复未送达时补发群内错误文本，所有未处理异常均通知 SUPERUSER
-        await handler.report_reply_failure(
-            bot=bot,
-            event=event,
-            failure=ReplyFailureInfo(
-                stage="deliver" if pending_reply is not None else "process",
-                error_type=type(exc).__name__,
-                summary=str(exc),
-                request_trace_id=(
-                    pending_reply.request_trace_id
-                    if pending_reply is not None
-                    else None
-                ),
-                reaction_sent=(
-                    pending_reply.reaction_sent if pending_reply is not None else False
-                ),
-            ),
-            reason=pending_reply.reason if pending_reply is not None else None,
-        )
+    pending_reply = await _process_group_message(
+        handler,
+        bot,
+        event,
+        decision_dispatch=decision_dispatch,
+        reply_allowed=reply_allowed,
+    )
+    if pending_reply is None:
+        return
+    _log_delivered_decision(handler, pending_reply)
 
 
 # 跨插件普通 import 只允许经本顶层暴露面（ADR-0006）：外部插件不得

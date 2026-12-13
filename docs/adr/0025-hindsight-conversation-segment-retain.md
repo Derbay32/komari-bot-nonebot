@@ -68,4 +68,4 @@ status: accepted
 
 - **跨插件边界不变**：遵循 [ADR-0006](0006-cross-plugin-top-level-imports-decision-contracts.md)，`komari_memory` 继续只负责官方 Hindsight SDK 协议与会话（新增 `context` 支持与 v2 协议标识），不反向依赖 `komari_chat`、`character_binding` 或 `group_admission`；群对话缓冲、封口渲染与后台刷盘由 `komari_chat` 借助 `komari_context` Redis 客户端与 `komari_memory` 顶层暴露面完成。
 - **可观测性与验收**：决策日志记录消息入缓冲结果，刷盘任务记录安全诊断码（不泄漏消息原文或凭据）；回复履约管理运维面已由 ADR-0026 整体删除，不再有子承诺可观测面。
-- **ADR 关联**：[ADR-0015](0015-hindsight-memory-replacement.md) 与 [ADR-0008](0008-reply-fulfillment-workflow-ownership.md) 保持 `accepted`，上述明确列出的变更点以本 ADR 为准；[ADR-0014](0014-shared-memory-admission-boundary.md) 全部约束继续有效；回复履约相关条款已由 [ADR-0026](0026-remove-reply-fulfillment.md) 取代。
+- **ADR 关联**：[ADR-0015](0015-hindsight-memory-replacement.md) 保持 `accepted`，上述明确列出的变更点以本 ADR 为准；[ADR-0008](0008-reply-fulfillment-workflow-ownership.md) 已由 [ADR-0026](0026-remove-reply-fulfillment.md) 取代（`superseded by ADR-0026`）；[ADR-0014](0014-shared-memory-admission-boundary.md) 全部约束继续有效。
