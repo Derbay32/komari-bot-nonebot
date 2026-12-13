@@ -6,9 +6,8 @@ komari_chat 顶层 __all__，不允许其他插件 import。
 
 TSK-132 起为租约形态：``reserve`` 返回 ``ProactiveLease | ReservationDenied``
 联合；``async with`` 期间内部自动续租。ADR-0026 / TSK-228 删除了面向履约
-链的移交对象（``ReservationHandoff`` 与 ``handoff()``），改由租约直接
-``confirm()``：确认成功后退出上下文不再释放预占；未确认退出（生成失败、
-发送失败、准入受限）自动尽力释放。Redis 键布局与四个 Lua 脚本（含行首
+链的移交对象，改由租约直接 ``confirm()``：确认成功后退出上下文不再释放
+预占；未确认退出（生成失败、发送失败、准入受限）自动尽力释放。Redis 键布局与四个 Lua 脚本（含行首
 标记注释）逐字保留，滑动窗口 / 惰性剪枝 / 预占即写冷却键 / 续租延长 /
 孤儿预占纯 TTL 淘汰 / confirm 过期补记语义全部不变。
 """

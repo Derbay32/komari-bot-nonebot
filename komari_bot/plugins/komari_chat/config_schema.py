@@ -1,13 +1,10 @@
 """Komari Chat 配置 Schema。
 
-主动回复频控与回复履约 worker 的 11 个活字段从 ``komari_memory_config``
-迁入本表（KOMARIBOT-7），死字段 ``proactive_score_threshold`` 随迁出
-删除；回复履约另有独立的回复时效字段
-``reply_fulfillment_freshness_seconds``（TSK-81）。TSK-87 contract 后
-旧 outbox 时代的配置名已整体改名为 ``reply_fulfillment_*``，并新增
-``reply_fulfillment_retry_max_seconds`` 退避上限字段。TSK-192 phase B 起
-聊天生成槽位、常识库/上下文预算、表情反应、聊天开关与查询重写槽位也由
-本表独立拥有。
+主动回复频控的 4 个活字段从 ``komari_memory_config`` 迁入本表
+（KOMARIBOT-7），死字段 ``proactive_score_threshold`` 随迁出删除。
+ADR-0026 / TSK-229 起回复履约链路整体退役，8 个 ``reply_fulfillment_*``
+字段及其时效 CHECK 一并从本表删除；聊天生成槽位、常识库/上下文预算、
+表情反应、聊天开关与查询重写槽位由本表独立拥有（TSK-192 phase B）。
 """
 
 from typing import ClassVar
@@ -28,15 +25,9 @@ class KomariChatConfigSchema(TypedConfigModel, table=True):
         json_schema_extra={"default_apply_mode": "immediate"},
     )
 
-    # 时效字段的数据库级 CHECK 与 0007 迁移保持一致，避免 autogenerate 漂移；
     # 回复 Agent 预算的跨字段 CHECK 与 0013 迁移保持一致（TSK-192）；
     # 图片下载预算的跨字段 CHECK 与 0015 迁移保持一致（TSK-194）。
     __table_args__ = (
-        CheckConstraint(
-            "reply_fulfillment_freshness_seconds >= 30 "
-            "AND reply_fulfillment_freshness_seconds <= 300",
-            name="ck_komari_chat_config_reply_fulfillment_freshness",
-        ),
         CheckConstraint(
             "agent_max_tool_calls_per_round <= agent_max_total_tool_calls "
             "AND agent_max_total_tool_calls <= agent_max_rounds * agent_max_tool_calls_per_round",
@@ -57,8 +48,8 @@ class KomariChatConfigSchema(TypedConfigModel, table=True):
     chat_enabled: bool = Field(
         default=False,
         description=(
-            "是否处理新的群聊消息；关闭只阻止新的消息入口，不取消已经受理的"
-            "回复履约与后台任务"
+            "是否处理新的群聊消息；关闭后新的群聊消息不再进入回复生成"
+            "（回复发送为同步路径，没有已受理的后台任务需要收尾）"
         ),
         json_schema_extra={"apply_mode": "immediate"},
     )
@@ -119,57 +110,6 @@ class KomariChatConfigSchema(TypedConfigModel, table=True):
         ge=30,
         le=900,
         description="主动回复生成与发送阶段的 Redis 预占有效期（秒）",
-        json_schema_extra={"apply_mode": "immediate"},
-    )
-
-    # 回复履约后台 worker
-    reply_fulfillment_worker_interval_seconds: int = Field(
-        default=5,
-        ge=1,
-        le=300,
-        description="回复履约后台 worker 的扫描间隔（秒）",
-    )
-    reply_fulfillment_batch_size: int = Field(
-        default=20,
-        ge=1,
-        le=200,
-        description="回复履约单轮最大领取数",
-    )
-    reply_fulfillment_lease_seconds: int = Field(
-        default=120,
-        ge=30,
-        le=900,
-        description="回复履约 worker 租约时长（秒）",
-    )
-    reply_fulfillment_max_attempts: int = Field(
-        default=20,
-        ge=1,
-        le=100,
-        description="送达后承诺自动重试上限，耗尽后保留 FAILED 对账记录",
-    )
-    reply_fulfillment_retry_base_seconds: int = Field(
-        default=5,
-        ge=1,
-        le=300,
-        description="送达后承诺指数退避基准秒数",
-    )
-    reply_fulfillment_retry_max_seconds: int = Field(
-        default=3600,
-        ge=1,
-        le=86_400,
-        description="送达后承诺指数退避上限秒数",
-    )
-    reply_fulfillment_tombstone_retention_days: int = Field(
-        default=30,
-        ge=1,
-        le=365,
-        description="已完成或未送达的履约身份保护期天数",
-    )
-    reply_fulfillment_freshness_seconds: int = Field(
-        default=120,
-        ge=30,
-        le=300,
-        description="回复准备完成到开始发送的时效窗口（秒），满时效未发送即按未送达终止",
         json_schema_extra={"apply_mode": "immediate"},
     )
 

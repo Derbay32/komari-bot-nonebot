@@ -49,10 +49,12 @@ def include_object(
 ) -> bool:
     """禁止 autogenerate 为 metadata 之外的表生成 drop。
 
-    基线迁移 0001 以原生 SQL 创建的向量与履约表不进入 SQLModel
-    metadata；nonebot-plugin-orm 自带的 no_drop_table 只在 check 命令下
-    过滤，revision 命令仍会把它们误判为待删除。这里对所有命令统一过滤：
-    删除表必须手写迁移，绝不依赖 autogenerate。
+    基线迁移 ``0001`` 以原生 SQL 创建的向量表不进入 SQLModel metadata；
+    ``0002`` 已按 ADR-0026 删除 ``0001`` 原生 SQL 建出的回复履约表与好感度
+    幂等账本，因此这两类表在 head 上已不存在。nonebot-plugin-orm 自带的
+    ``no_drop_table`` 只在 check 命令下过滤，revision 命令仍会把反射到的
+    只读表误判为待删除。这里对所有命令统一过滤：删除表必须手写迁移，
+    绝不依赖 autogenerate。
     """
     return not (type_ == "table" and reflected and compare_to is None)
 

@@ -6,6 +6,10 @@ status: accepted
 
 本记录将 Hindsight 长期记忆写入从“单条用户消息与单条角色回复各自立即提交 JSON 文档”调整为“按群在 Redis 暂存并聚合成可读记忆对话片段后异步覆盖提交”，部分替代 [ADR-0015](0015-hindsight-memory-replacement.md) 中的单条候选即时写入、回复前写入阻塞、独立 `reply:` 履约提交与零缓冲重试条款，并同步将 [ADR-0008](0008-reply-fulfillment-workflow-ownership.md) 的固定送达后承诺集合从四项精简为三项。
 
+[ADR-0026](0026-remove-reply-fulfillment.md) 取代本记录中全部回复履约相关条款。
+回复履约表、子承诺与 `fulfillment_id` 幂等键均已删除；角色回复历史改由 `komari_chat` 在同步直发送达后尽力写入。
+「群对话片段暂存 + 异步覆盖提交」本体的记忆写入规则继续有效，本记录状态保持 `accepted`。
+
 确认日期：2026-12-07（Asia/Shanghai，UTC+8）。
 
 ## 背景
@@ -28,8 +32,8 @@ status: accepted
 
 ### 2. 合并用户消息与已送达角色回复，精简回复履约承诺
 
-- **统一对话时间线**：角色回复在平台确认送达后，经 `assistant_reply_history` 同路径按 `fulfillment_id` 幂等并入对应群的对话缓冲，与群成员发言处于同一时间线与同一份记忆对话片段中；未送达与待确认回复仍不进入长期记忆。
-- **移除 `hindsight_memory` 履约承诺**：新生成的回复履约只保留三项固定送达后承诺（`proactive_reply_confirmation`、`favorability_adjustment`、`assistant_reply_history`）。代码侧彻底移除 `hindsight_memory` 载荷定义与执行分支，不长期维护旧分支兼容；升级前先放完存量未终态履约。数据库 `komari_chat_reply_fulfillment_commitments` 的既有 `CHECK` 约束参照历史 `interaction_history` 保留超集，避免锁表改写。
+- **统一对话时间线**：角色回复在平台返回 `delivered` 后并入对应群的对话缓冲，与群成员发言处于同一时间线与同一份记忆对话片段中；`not_delivered` 回复不进入长期记忆。（ADR-0026 取代了原「经 `assistant_reply_history` 承诺按 `fulfillment_id` 幂等并入」的履约细节。）
+- **移除 `hindsight_memory` 履约承诺**：送达记忆不作为独立子承诺执行。ADR-0026 起整个子承诺机制与 `komari_chat_reply_fulfillment_commitments` 表均已删除，本条只保留「送达记忆不单独提交」这一结论。
 
 ### 3. 解除回复前写入阻塞，保持召回可用性底线与 Jev 过滤边界
 
@@ -63,5 +67,5 @@ status: accepted
 ## 影响
 
 - **跨插件边界不变**：遵循 [ADR-0006](0006-cross-plugin-top-level-imports-decision-contracts.md)，`komari_memory` 继续只负责官方 Hindsight SDK 协议与会话（新增 `context` 支持与 v2 协议标识），不反向依赖 `komari_chat`、`character_binding` 或 `group_admission`；群对话缓冲、封口渲染与后台刷盘由 `komari_chat` 借助 `komari_context` Redis 客户端与 `komari_memory` 顶层暴露面完成。
-- **可观测性与验收**：决策日志记录消息入缓冲结果，刷盘任务记录安全诊断码（不泄漏消息原文或凭据）；回复履约管理运维面不再出现新的 `hindsight_memory` 子承诺。
-- **ADR 关联**：[ADR-0015](0015-hindsight-memory-replacement.md) 与 [ADR-0008](0008-reply-fulfillment-workflow-ownership.md) 保持 `accepted`，上述明确列出的变更点以本 ADR 为准；[ADR-0014](0014-shared-memory-admission-boundary.md) 全部约束继续有效。
+- **可观测性与验收**：决策日志记录消息入缓冲结果，刷盘任务记录安全诊断码（不泄漏消息原文或凭据）；回复履约管理运维面已由 ADR-0026 整体删除，不再有子承诺可观测面。
+- **ADR 关联**：[ADR-0015](0015-hindsight-memory-replacement.md) 与 [ADR-0008](0008-reply-fulfillment-workflow-ownership.md) 保持 `accepted`，上述明确列出的变更点以本 ADR 为准；[ADR-0014](0014-shared-memory-admission-boundary.md) 全部约束继续有效；回复履约相关条款已由 [ADR-0026](0026-remove-reply-fulfillment.md) 取代。

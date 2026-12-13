@@ -16,11 +16,9 @@ komari_chat 编排层消费顶层 ``adjudicate`` 的单一同步 helper：
 
 ADR-0026 起回复履约链路不再存在，因此本模块只保留发送前的
 ``effect_business_admitted``；履约专用的 ``FACT_FINALIZATION`` /
-``TECHNICAL_CLEANUP`` 包装（``reply_fulfillment_business_admitted`` /
-``reply_fulfillment_finalization_granted`` /
-``reply_fulfillment_cleanup_authorized``）已删除。消息发出后的三项后置
-动作不再追加准入裁决。``group_admission`` 插件自身的 ``FACT_FINALIZATION``
-资格定义保持不变，仍服务 ``komari_custom`` 等模块。
+``TECHNICAL_CLEANUP`` 包装已删除。消息发出后的三项后置动作不再追加准入
+裁决。``group_admission`` 插件自身的 ``FACT_FINALIZATION`` 资格定义保持
+不变，仍服务 ``komari_custom`` 等模块。
 """
 
 from __future__ import annotations

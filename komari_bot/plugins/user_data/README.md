@@ -73,17 +73,9 @@ class FavorabilityAdjustmentResult:
 | favorability | INTEGER | 当前好感度，范围 `[0, 400]` |
 | updated_at | TIMESTAMPTZ | 最后更新时间 |
 
-### user_favorability_adjustment_ledger
+该表的 DDL 由 Alembic 基线 `0001` 创建；运行时不建表、不删表；旧版 SQLite 时代的 `last_updated`、`daily_favor`、`cumulative_favor` 列不存在于当前结构，历史好感度不迁移。
 
-| 字段名 | 类型 | 说明 |
-|--------|------|------|
-| operation_id | TEXT | 主键，幂等操作 ID |
-| user_id | TEXT | 用户 ID |
-| requested_delta | INTEGER | 请求的好感度增量 |
-| before_value / after_value | INTEGER | 调整前后值（回填） |
-| result_updated_at / created_at | TIMESTAMPTZ | 结果回填时间 / 创建时间 |
-
-两张表的 DDL 由 Alembic 基线 `0001` 统一管理，运行时不建表、不删表；旧版 SQLite 时代的 `last_updated`、`daily_favor`、`cumulative_favor` 列不存在于当前结构，历史好感度不迁移。
+ADR-0026 / TSK-229 起回复履约的下游好感度幂等账本 `user_favorability_adjustment_ledger` 已退役（迁移 `0002` 删除），`adjust_user_favorability` 不再接受 `operation_id`，也不再提供按 operation 删除或定期清理账本的入口。
 
 ## 聊天集成
 

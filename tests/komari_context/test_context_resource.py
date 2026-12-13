@@ -135,13 +135,12 @@ async def _loaded_plugin(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Any]:
 
 
 def test_context_key_strings_are_preserved() -> None:
-    """Active buffer and fulfillment key identity must not change."""
+    """The single surviving buffer key identity must not change."""
     assert RedisKeys.PREFIX == "komari_memory"
     assert RedisKeys.buffer("g1") == "komari_memory:buffer:g1"
-    assert (
-        RedisKeys.chat_commit_step("op-1", "ai_history")
-        == "komari_memory:chat_commit:op-1:ai_history"
-    )
+    # ADR-0026 / TSK-229 retired the chat fulfillment evidence key namespace.
+    assert not hasattr(RedisKeys, "CHAT_COMMIT_STEP")
+    assert not hasattr(RedisKeys, "chat_commit_step")
     # Retired legacy interaction namespaces and dead session metadata are gone.
     for name in (
         "GLOBAL_INTERACTION",
@@ -151,7 +150,12 @@ def test_context_key_strings_are_preserved() -> None:
         "SESSION_START",
     ):
         assert not hasattr(RedisKeys, name), name
-    for name in ("global_interaction", "last_message", "session_start"):
+    for name in (
+        "global_interaction",
+        "last_message",
+        "session_start",
+        "chat_commit_step",
+    ):
         assert not hasattr(RedisKeys, name), name
 
 
@@ -162,8 +166,10 @@ def test_recent_context_store_uses_only_the_supplied_client() -> None:
     assert store.redis is supplied
     assert not hasattr(store, "initialize")
     assert not hasattr(store, "close")
-    # Retired legacy surfaces are gone.
+    # Retired legacy and fulfillment surfaces are gone.
     for method in (
+        "push_message_once",
+        "delete_chat_commit_evidence",
         "push_global_interaction",
         "push_global_interaction_once",
         "get_global_interaction_buffer",

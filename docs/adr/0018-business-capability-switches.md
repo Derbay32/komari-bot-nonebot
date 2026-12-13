@@ -118,7 +118,8 @@ KOMARI_MANAGEMENT_PLUGIN_ENABLE
 禁止将字段改名解释为新增完整停机能力。
 
 聊天开关限制新群消息处理。
-聊天开关不取消已经受理的回复履约。
+回复发送是同步路径，聊天开关关闭时没有已受理的后台任务需要取消。
+（ADR-0026 已删除回复履约链路，原「聊天开关不取消已经受理的回复履约」条款不再适用。）
 聊天调试入口保留现有独立权限检查。
 
 轮盘开关限制业务入口。
@@ -262,7 +263,7 @@ DSH 模型配置继续归 DSH 管理。
 - 验证普通平台召唤不会增加模型判定请求。
 - 验证总结候选保留模型判定要求。
 - 验证群准入与封禁继续阻止不获准的业务效果。
-- 验证关闭聊天不取消既有回复履约。
+- 验证关闭聊天后新群消息不再进入回复生成，且没有遗留后台任务。
 - 验证关闭轮盘不停止维护与清理。
 - 验证管理接口仅识别新的环境变量名称。
 - 验证无有效凭据时管理接口仍不注册。
@@ -287,6 +288,6 @@ DSH 模型配置继续归 DSH 管理。
 - 查阅[好感度读取](<../../komari_bot/plugins/komari_chat/services/dsh_chat_service.py#L446-L452>)，确认异常处理。
 - 查阅[知识库启动逻辑](<../../komari_bot/plugins/komari_knowledge/__init__.py#L70-L90>)，确认初始化时点。
 - 查阅[帮助启动逻辑](<../../komari_bot/plugins/komari_help/__init__.py#L65-L94>)，确认初始化时点。
-- 查阅[聊天履约任务](<../../komari_bot/plugins/komari_chat/__init__.py#L264-L303>)，确认后台任务独立启动。
+- 查阅[聊天发送窄接缝](<../../komari_bot/plugins/komari_chat/__init__.py>)，确认 `_build_send_reply()` 在同步请求内完成准入与发送；ADR-0026 起不再有回复履约后台任务。
 - 查阅[管理接口注册](<../../komari_bot/plugins/komari_management/api_runtime.py#L63-L88>)，确认启用与凭据检查。
 - 查阅[配置生效元数据](<../../komari_bot/plugins/komari_management/config_api.py#L155-L193>)，确认生效方式的声明来源。

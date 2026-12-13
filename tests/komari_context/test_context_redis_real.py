@@ -1,13 +1,15 @@
-"""TSK-197: bounded recent-context behavior against a real local Redis.
+"""TSK-197 / TSK-229: bounded recent-context behavior against a real local Redis.
 
-Covers the fixed capacity policy shared by ordinary appends and once-only
-assistant history appends, ordered tails, read-only reads, persistent dedupe
-evidence, duplicates after eviction, and cleanup of current plus historical
-fulfillment evidence.  No live external service is used.
+Covers the surviving fixed-capacity append policy, ordered tails, read-only
+reads and concurrent appends.  ADR-0026 / TSK-229 retired the once-only
+assistant-history append and its persistent dedupe/cleanup evidence keys, so
+those cases are gone and only ``push_message`` remains live.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 from typing import Any, cast
 from uuid import uuid4
@@ -70,14 +72,8 @@ def _message(group_id: str, index: int, *, is_bot: bool = False) -> MessageSchem
     )
 
 
-async def _cleanup(client: aioredis.Redis, group_id: str, **operations: str) -> None:
-    keys = [RedisKeys.buffer(group_id)]
-    keys.extend(
-        RedisKeys.chat_commit_step(operation_id, step)
-        for operation_id, step in operations.items()
-    )
-    await cast("Any", client.delete(*keys))
-
+async def _cleanup(client: aioredis.Redis, group_id: str) -> None:
+    await cast("Any", client.delete(RedisKeys.buffer(group_id)))
 
 
 async def _assert_no_dead_metadata(client: aioredis.Redis, group_id: str) -> None:
@@ -117,43 +113,7 @@ async def test_ordinary_append_keeps_newest_100_in_order() -> None:
         await client.aclose()
 
 
-async def test_once_only_append_keeps_newest_100_in_order() -> None:
-    client = _client()
-    group_id = f"tsk197-once-{uuid4().hex}"
-    operation_prefix = uuid4().hex
-    store = RecentContextStore(client)
-    try:
-        for index in range(103):
-            accepted = await store.push_message_once(
-                group_id,
-                _message(group_id, index, is_bot=True),
-                operation_id=f"{operation_prefix}-{index}",
-            )
-            assert accepted is True
-
-        assert await cast("Any", client.llen(RedisKeys.buffer(group_id))) == 100
-        await _assert_no_dead_metadata(client, group_id)
-        messages = await store.get_buffer(group_id)
-        assert [message.message_id for message in messages] == [
-            f"m-{index}" for index in range(3, 103)
-        ]
-    finally:
-        for index in range(103):
-            await cast(
-                "Any",
-                client.delete(
-                    RedisKeys.chat_commit_step(
-                        f"{operation_prefix}-{index}", "ai_history"
-                    )
-                ),
-            )
-        await _cleanup(client, group_id)
-        await client.aclose()
-
-
 async def test_concurrent_ordinary_appends_remain_capped() -> None:
-    import asyncio
-
     client = _client()
     group_id = f"tsk197-concurrent-{uuid4().hex}"
     store = RecentContextStore(client)
@@ -171,8 +131,6 @@ async def test_concurrent_ordinary_appends_remain_capped() -> None:
 
 
 async def test_read_path_never_trims_or_writes() -> None:
-    import json
-
     client = _client()
     group_id = f"tsk197-readonly-{uuid4().hex}"
     store = RecentContextStore(client)
@@ -203,120 +161,4 @@ async def test_read_path_never_trims_or_writes() -> None:
         assert await cast("Any", client.lrange(RedisKeys.buffer(group_id), 0, -1)) == before
     finally:
         await _cleanup(client, group_id)
-        await client.aclose()
-
-
-async def test_persistent_dedupe_survives_buffer_eviction_and_blocks_retry() -> None:
-    client = _client()
-    group_id = f"tsk197-dedupe-{uuid4().hex}"
-    operation_id = uuid4().hex
-    store = RecentContextStore(client)
-    try:
-        assistant = _message(group_id, 0, is_bot=True)
-        assert (
-            await store.push_message_once(
-                group_id,
-                assistant,
-                operation_id=operation_id,
-            )
-            is True
-        )
-        dedupe_key = RedisKeys.chat_commit_step(operation_id, "ai_history")
-        assert await cast("Any", client.exists(dedupe_key)) == 1
-        assert await cast("Any", client.ttl(dedupe_key)) == -1
-
-        for index in range(1, 105):
-            await store.push_message(group_id, _message(group_id, index))
-
-        assert assistant.message_id not in {
-            message.message_id for message in await store.get_buffer(group_id)
-        }
-        assert (
-            await store.push_message_once(
-                group_id,
-                assistant,
-                operation_id=operation_id,
-            )
-            is False
-        )
-        assert await cast("Any", client.exists(dedupe_key)) == 1
-        assert await cast("Any", client.llen(RedisKeys.buffer(group_id))) == 100
-
-        assert await store.delete_chat_commit_evidence(operation_id) == 1
-        assert await cast("Any", client.exists(dedupe_key)) == 0
-    finally:
-        await _cleanup(client, group_id, **{operation_id: "ai_history"})
-        await client.aclose()
-
-
-async def test_concurrent_duplicate_once_only_operation_appends_once() -> None:
-    import asyncio
-
-    client = _client()
-    group_id = f"tsk197-once-duplicate-{uuid4().hex}"
-    operation_id = uuid4().hex
-    store = RecentContextStore(client)
-    try:
-        results = await asyncio.gather(
-            *(
-                store.push_message_once(
-                    group_id,
-                    _message(group_id, 0, is_bot=True),
-                    operation_id=operation_id,
-                )
-                for _ in range(10)
-            )
-        )
-        assert results.count(True) == 1
-        assert await cast("Any", client.llen(RedisKeys.buffer(group_id))) == 1
-    finally:
-        await _cleanup(client, group_id, **{operation_id: "ai_history"})
-        await client.aclose()
-
-
-async def test_cleanup_removes_current_and_historical_evidence_keys() -> None:
-    client = _client()
-    operation_id = uuid4().hex
-    current = RedisKeys.chat_commit_step(operation_id, "ai_history")
-    historical = RedisKeys.chat_commit_step(operation_id, "interaction")
-    store = RecentContextStore(client)
-    try:
-        await cast("Any", client.set(current, "1"))
-        await cast("Any", client.set(historical, "1"))
-
-        assert await store.delete_chat_commit_evidence(operation_id) == 2
-        assert await cast("Any", client.exists(current, historical)) == 0
-        assert await store.delete_chat_commit_evidence(operation_id) == 0
-    finally:
-        await cast("Any", client.delete(current, historical))
-        await client.aclose()
-
-
-async def test_evicted_assistant_message_is_not_reinserted_by_retry() -> None:
-    client = _client()
-    group_id = f"tsk197-evicted-{uuid4().hex}"
-    operation_id = uuid4().hex
-    store = RecentContextStore(client)
-    try:
-        assistant = _message(group_id, 0, is_bot=True)
-        assert (
-            await store.push_message_once(
-                group_id, assistant, operation_id=operation_id
-            )
-            is True
-        )
-        for index in range(1, 101):
-            await store.push_message(group_id, _message(group_id, index))
-
-        assert (
-            await store.push_message_once(
-                group_id, assistant, operation_id=operation_id
-            )
-            is False
-        )
-        messages = await store.get_buffer(group_id)
-        assert assistant.message_id not in {message.message_id for message in messages}
-        assert len(messages) == RECENT_CONTEXT_BUFFER_CAPACITY
-    finally:
-        await _cleanup(client, group_id, **{operation_id: "ai_history"})
         await client.aclose()

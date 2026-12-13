@@ -1,14 +1,18 @@
 """TSK-122：user_data 异常类型收编 errors.py 单一家园验收测试。
 
 验收点（对应票据）：
-a. 新建 ``komari_bot/plugins/user_data/errors.py`` 作为四个同族异常类型的
-   唯一定义家园，四个类的 ``cls.__module__ == "komari_bot.plugins.user_data.errors"``。
+a. ``komari_bot/plugins/user_data/errors.py`` 是两个同族服务不可用异常的
+   唯一定义家园，两个类的 ``cls.__module__ == "komari_bot.plugins.user_data.errors"``。
 b. 同一类对象身份：``database`` 子模块与插件顶层入口均以 from-import 引用
    ``errors`` 模块中的同一类对象（``is`` 同一），re-export 不复制定义。
-c. 四个类的 ``__annotations__`` 均含 ``"error_code"`` 键（ClassVar 注解的
-   可观测信号；旧两类当前为裸赋值，不产生注解条目 → 红线）。
+c. 两个类的 ``__annotations__`` 均含 ``"error_code"`` 键（ClassVar 注解的
+   可观测信号）。
 d. 防漂移锚点（当前即绿、实现后仍绿）：基类、``error_code`` 值、包顶层
-   ``__all__`` 仍含四个名字；两个旧类的消息正文经既有 raise 路径逐字保持。
+   ``__all__`` 仍含两个名字；stopping 异常的消息正文经既有 raise 路径逐字保持。
+
+ADR-0026 / TSK-229 起 ``FavorabilityIdempotencyConflictError``
+（``error_code == "idempotency_conflict"``）随回复履约幂等账本一并退役，
+本文件同时验证它不再出现在 errors 模块、database 模块或包顶层 ``__all__``。
 
 import 方式：conftest 以 shim 覆盖 ``komari_bot.plugins.user_data`` 包名，
 按既有测试约定（tests/user_data/test_error_code_exceptions.py）经
@@ -32,19 +36,20 @@ if TYPE_CHECKING:
 _ERROR_NAMES: tuple[str, ...] = (
     "UserDataStoppingError",
     "UserDataUnavailableError",
-    "FavorabilityIdempotencyConflictError",
 )
+
+#: ADR-0026 / TSK-229: the downstream idempotency ledger is retired, so its
+#: dedicated conflict exception must not survive anywhere in the plugin.
+_RETIRED_ERROR_NAMES: tuple[str, ...] = ("FavorabilityIdempotencyConflictError",)
 
 _EXPECTED_BASES: dict[str, type[BaseException]] = {
     "UserDataStoppingError": RuntimeError,
     "UserDataUnavailableError": RuntimeError,
-    "FavorabilityIdempotencyConflictError": ValueError,
 }
 
 _EXPECTED_ERROR_CODES: dict[str, str] = {
     "UserDataStoppingError": "service_unavailable",
     "UserDataUnavailableError": "service_unavailable",
-    "FavorabilityIdempotencyConflictError": "idempotency_conflict",
 }
 
 _ERRORS_MODULE_NAME = "komari_bot.plugins.user_data.errors"
@@ -73,15 +78,22 @@ def _load_errors_module() -> Any:
     return cast("Any", import_module(_ERRORS_MODULE_NAME))
 
 
-def test_errors_module_defines_four_error_classes() -> None:
-    """验收点 a：errors 模块定义四个异常类型。"""
+def test_errors_module_defines_the_service_error_classes() -> None:
+    """验收点 a：errors 模块定义两个服务不可用异常类型。"""
     errors_module = _load_errors_module()
     for name in _ERROR_NAMES:
         assert hasattr(errors_module, name)
 
 
-def test_all_four_error_classes_live_in_errors_module() -> None:
-    """验收点 a：四个类的 __module__ 均为 errors 模块（唯一定义家园）。"""
+def test_errors_module_no_longer_defines_the_idempotency_conflict() -> None:
+    """ADR-0026：幂等冲突异常随下游账本退役，不再定义于 errors 模块。"""
+    errors_module = _load_errors_module()
+    for name in _RETIRED_ERROR_NAMES:
+        assert not hasattr(errors_module, name), name
+
+
+def test_all_service_error_classes_live_in_errors_module() -> None:
+    """验收点 a：两个类的 __module__ 均为 errors 模块（唯一定义家园）。"""
     errors_module = _load_errors_module()
     for name in _ERROR_NAMES:
         cls = getattr(errors_module, name)
@@ -90,23 +102,20 @@ def test_all_four_error_classes_live_in_errors_module() -> None:
 
 
 def test_database_module_classes_are_single_home_in_errors() -> None:
-    """验收点 b：database 的两个异常与 errors 模块同类对象 is 同一。"""
+    """验收点 b：database 的异常与 errors 模块同类对象 is 同一。"""
     import komari_bot.plugins.user_data.database as database_module
 
     errors_module = _load_errors_module()
-    for name in (
-        "UserDataUnavailableError",
-        "FavorabilityIdempotencyConflictError",
-    ):
-        database_cls = getattr(database_module, name)
-        errors_cls = getattr(errors_module, name)
-        assert database_cls is errors_cls
+    assert (
+        database_module.UserDataUnavailableError
+        is errors_module.UserDataUnavailableError
+    )
 
 
 def test_plugin_top_level_classes_are_single_home_in_errors(
     user_data_module: Any,
 ) -> None:
-    """验收点 b：插件顶层四个异常属性与 errors 模块同类对象 is 同一。"""
+    """验收点 b：插件顶层异常属性与 errors 模块同类对象 is 同一。"""
     errors_module = _load_errors_module()
     for name in _ERROR_NAMES:
         top_cls = getattr(user_data_module, name)
@@ -114,12 +123,8 @@ def test_plugin_top_level_classes_are_single_home_in_errors(
         assert top_cls is errors_cls
 
 
-def test_all_four_classes_annotate_error_code() -> None:
-    """验收点 c：四个类 __annotations__ 均含 "error_code" 键。
-
-    旧两类当前为裸赋值（不产生注解条目），且 errors 模块尚不存在；
-    任一未满足即红，实现补齐 ClassVar 注解后转绿。
-    """
+def test_all_service_error_classes_annotate_error_code() -> None:
+    """验收点 c：两个类 __annotations__ 均含 "error_code" 键。"""
     errors_module = _load_errors_module()
     for name in _ERROR_NAMES:
         cls = getattr(errors_module, name)
@@ -128,7 +133,7 @@ def test_all_four_classes_annotate_error_code() -> None:
 
 
 def test_error_base_classes_unchanged(user_data_module: Any) -> None:
-    """验收点 d：四个类基类保持（当前即绿、实现后仍绿）。"""
+    """验收点 d：两个类基类保持（当前即绿、实现后仍绿）。"""
     for name, expected_base in _EXPECTED_BASES.items():
         cls = getattr(user_data_module, name)
         bases = getattr(cls, "__bases__", ())

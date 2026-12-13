@@ -214,11 +214,16 @@ def test_pyproject_and_lockfile_do_not_carry_direct_openai_dependency() -> None:
 
 
 def test_v2_baseline_excludes_retired_tables_and_columns() -> None:
-    """Single v2.0 baseline must not recreate any DSH-retired table or column."""
+    """Single v2.0 baseline must not recreate any DSH-retired table or column.
+
+    ``0002_remove_reply_fulfillment.py`` (TSK-229) legitimately names the
+    reply-fulfillment objects it drops, so the census pins the assertion on the
+    baseline itself instead of on the whole versions directory.
+    """
     versions = sorted(
         path.name for path in (MIGRATIONS_ROOT / "versions").glob("*.py")
     )
-    assert versions == ["0001_v2_baseline.py"]
+    assert "0001_v2_baseline.py" in versions
     source = (MIGRATIONS_ROOT / "versions" / "0001_v2_baseline.py").read_text(
         encoding="utf-8"
     )

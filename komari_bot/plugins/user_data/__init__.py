@@ -9,7 +9,6 @@ from nonebot.plugin import PluginMetadata, require
 from .config_schema import DynamicConfigSchema
 from .database import UserDataDB
 from .errors import (
-    FavorabilityIdempotencyConflictError,
     UserDataStoppingError,
     UserDataUnavailableError,
 )
@@ -159,17 +158,11 @@ async def get_user_favorability(user_id: str) -> UserFavorability:
 async def adjust_user_favorability(
     user_id: str,
     delta: int,
-    *,
-    operation_id: str | None = None,
 ) -> FavorabilityAdjustmentResult:
     """调整用户当前好感度并限制在 [0, 400]。"""
     logger.debug("[UserData] 收到好感度调整请求: user={} delta={}", user_id, delta)
     db = await get_db()
-    result = await db.adjust_user_favorability(
-        user_id,
-        delta,
-        operation_id=operation_id,
-    )
+    result = await db.adjust_user_favorability(user_id, delta)
     logger.debug(
         "[UserData] 好感度调整请求完成: user={} before={} delta={} after={}",
         result.user_id,
@@ -178,22 +171,6 @@ async def adjust_user_favorability(
         result.after,
     )
     return result
-
-
-async def cleanup_favorability_operations(*, retention_days: int) -> int:
-    """清理超过聊天防重窗口的好感度幂等账本。"""
-    db = await get_db()
-    return await db.cleanup_adjustment_ledger(retention_days=retention_days)
-
-
-async def delete_favorability_operation(operation_id: str) -> bool:
-    """按 operation_id 精确删除一条好感度幂等账本，幂等返回是否删除。
-
-    供履约终态清理在保护期结束时清除下游好感度证据；不替换
-    ``cleanup_favorability_operations`` 旧批量路径。
-    """
-    db = await get_db()
-    return await db.delete_favorability_operation(operation_id)
 
 
 async def get_user_count() -> int:
@@ -224,15 +201,12 @@ async def set_user_favorability(
 
 __all__ = [
     "FavorabilityAdjustmentResult",
-    "FavorabilityIdempotencyConflictError",
     "FavorabilitySetResult",
     "FavorabilityStage",
     "UserDataStoppingError",
     "UserDataUnavailableError",
     "UserFavorability",
     "adjust_user_favorability",
-    "cleanup_favorability_operations",
-    "delete_favorability_operation",
     "get_favorability_stage",
     "get_user_count",
     "get_user_favorability",

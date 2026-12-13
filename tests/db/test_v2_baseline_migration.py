@@ -1,4 +1,4 @@
-"""v2.0 单基线 Alembic 迁移（0001）验收测试。"""
+"""v2.0 Alembic 迁移链（``0001`` 基线 + ``0002`` 履约退役）验收测试。"""
 
 from __future__ import annotations
 
@@ -21,6 +21,32 @@ from tests.db.tsk197_gate_support import (
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 VERSIONS_DIR = PROJECT_ROOT / "migrations" / "versions"
 BASELINE_FILE = VERSIONS_DIR / "0001_v2_baseline.py"
+RETIREMENT_FILE = VERSIONS_DIR / "0002_remove_reply_fulfillment.py"
+
+#: ``0001`` creates these three tables; ``0002`` (ADR-0026) drops them again.
+FULFILLMENT_TABLES = (
+    "komari_chat_reply_fulfillments",
+    "komari_chat_reply_fulfillment_commitments",
+    "user_favorability_adjustment_ledger",
+)
+
+#: The eight ``reply_fulfillment_*`` columns of ``komari_chat_config``.
+FULFILLMENT_COLUMNS = frozenset(
+    {
+        "reply_fulfillment_worker_interval_seconds",
+        "reply_fulfillment_batch_size",
+        "reply_fulfillment_lease_seconds",
+        "reply_fulfillment_max_attempts",
+        "reply_fulfillment_retry_base_seconds",
+        "reply_fulfillment_retry_max_seconds",
+        "reply_fulfillment_tombstone_retention_days",
+        "reply_fulfillment_freshness_seconds",
+    }
+)
+
+FULFILLMENT_CHECK_CONSTRAINT = (
+    "ck_komari_chat_config_reply_fulfillment_freshness"
+)
 
 EXPECTED_ACTIVE_TABLES = frozenset(
     {
@@ -30,8 +56,6 @@ EXPECTED_ACTIVE_TABLES = frozenset(
         "komari_character_binding_members",
         "komari_character_bindings",
         "komari_chat_config",
-        "komari_chat_reply_fulfillment_commitments",
-        "komari_chat_reply_fulfillments",
         "komari_context_config",
         "komari_custom_config",
         "komari_custom_proposals",
@@ -69,7 +93,6 @@ EXPECTED_ACTIVE_TABLES = frozenset(
         "komari_user_data_config",
         "komari_vector_index_state",
         "user_favorability",
-        "user_favorability_adjustment_ledger",
     }
 )
 
@@ -98,6 +121,9 @@ RETIRED_TABLES = frozenset(
         "komari_reply_reservation_cleanup_ledger",
         "komari_admission_quarantine_ledger",
         "komari_chat_reply_commit_outbox",
+        "komari_chat_reply_fulfillment_commitments",
+        "komari_chat_reply_fulfillments",
+        "user_favorability_adjustment_ledger",
     }
 )
 
@@ -135,41 +161,47 @@ EXPECTED_DECISION_PROMPT_COLUMNS = frozenset(
 )
 
 
-def test_only_single_baseline_migration_exists_and_is_self_contained() -> None:
+def test_only_the_two_v2_migrations_exist_and_are_self_contained() -> None:
     migration_files = sorted(
         path.name
         for path in VERSIONS_DIR.glob("*.py")
         if path.name != "__init__.py"
     )
-    assert migration_files == ["0001_v2_baseline.py"]
+    assert migration_files == ["0001_v2_baseline.py", "0002_remove_reply_fulfillment.py"]
 
-    source = BASELINE_FILE.read_text(encoding="utf-8")
-    tree = ast.parse(source)
+    for path, expected_revision, expected_down_revision in (
+        (BASELINE_FILE, "0001", None),
+        (RETIREMENT_FILE, "0002", "0001"),
+    ):
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
 
-    imported_modules: set[str] = set()
-    assignments: dict[str, object] = {}
-    for node in tree.body:
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if node.value is not None and isinstance(node.value, ast.Constant):
-                assignments[node.target.id] = node.value.value
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and isinstance(node.value, ast.Constant):
-                    assignments[target.id] = node.value.value
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module is not None:
-            imported_modules.add(node.module)
-        elif isinstance(node, ast.Import):
-            imported_modules.update(alias.name for alias in node.names)
+        imported_modules: set[str] = set()
+        assignments: dict[str, object] = {}
+        for node in tree.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.value is not None and isinstance(node.value, ast.Constant):
+                    assignments[node.target.id] = node.value.value
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and isinstance(
+                        node.value, ast.Constant
+                    ):
+                        assignments[target.id] = node.value.value
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module is not None:
+                imported_modules.add(node.module)
+            elif isinstance(node, ast.Import):
+                imported_modules.update(alias.name for alias in node.names)
 
-    assert assignments.get("revision") == "0001"
-    assert assignments.get("down_revision") is None
-    forbidden = [
-        module
-        for module in sorted(imported_modules)
-        if module == "komari_bot" or module.startswith("komari_bot.")
-    ]
-    assert forbidden == []
+        assert assignments.get("revision") == expected_revision
+        assert assignments.get("down_revision") == expected_down_revision
+        forbidden = [
+            module
+            for module in sorted(imported_modules)
+            if module == "komari_bot" or module.startswith("komari_bot.")
+        ]
+        assert forbidden == []
 
 
 @SKIP_NO_POSTGRES
@@ -183,7 +215,7 @@ async def test_single_baseline_upgrade_check_downgrade_and_rebuild() -> None:
     try:
         heads = run_bootstrap(url, "heads")
         assert heads.returncode == 0, heads.stderr + heads.stdout
-        assert "0001 (head)" in heads.stdout
+        assert "0002 (head)" in heads.stdout
 
         upgrade = run_bootstrap(url, "upgrade", "head")
         assert upgrade.returncode == 0, upgrade.stderr + upgrade.stdout
@@ -221,6 +253,24 @@ async def test_single_baseline_upgrade_check_downgrade_and_rebuild() -> None:
                 )
             }
             assert decision_prompt_cols == EXPECTED_DECISION_PROMPT_COLUMNS
+
+            chat_config_cols = {
+                str(row["column_name"])
+                for row in await conn.fetch(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' "
+                    "  AND table_name = 'komari_chat_config'"
+                )
+            }
+            assert chat_config_cols.isdisjoint(FULFILLMENT_COLUMNS)
+            # Surviving proactive throttling and task budgets must remain.
+            assert {
+                "proactive_enabled",
+                "proactive_cooldown",
+                "proactive_max_per_hour",
+                "proactive_reservation_ttl_seconds",
+                "agent_max_rounds",
+            } <= chat_config_cols
 
             indexes = {
                 str(row["indexname"])
@@ -268,12 +318,14 @@ async def test_single_baseline_upgrade_check_downgrade_and_rebuild() -> None:
                 "ck_komari_chat_config_agent_budget",
                 "ck_komari_chat_config_image_budget_bytes",
                 "ck_komari_chat_config_image_budget_timeout",
-                "ck_komari_chat_config_reply_fulfillment_freshness",
                 "user_favorability_favorability_check",
                 "komari_vector_index_state_embedding_dimension_check",
                 "komari_vector_index_state_index_kind_check",
             ):
                 assert expected_con in constraints
+            # ADR-0026 / TSK-229: the fulfillment CHECK is gone at head.
+            assert FULFILLMENT_CHECK_CONSTRAINT not in constraints
+            assert "user_favorability_adjustment_ledger_check" not in constraints
 
             policy_raw = await conn.fetchval(
                 "SELECT policy::text FROM komari_group_admission_config WHERE id = 1"
@@ -338,6 +390,130 @@ async def test_single_baseline_upgrade_check_downgrade_and_rebuild() -> None:
 
         reupgrade = run_bootstrap(url, "upgrade", "head")
         assert reupgrade.returncode == 0, reupgrade.stderr + reupgrade.stdout
+
+        recheck = run_bootstrap(url, "check")
+        assert recheck.returncode == 0, recheck.stderr + recheck.stdout
+    finally:
+        await drop_scratch_database(database)
+
+
+async def _fulfillment_schema_present(conn: asyncpg.Connection) -> tuple[bool, bool, bool]:
+    """Report whether ``0001``'s retired fulfillment objects exist."""
+    tables_present = [
+        await conn.fetchval(f"SELECT to_regclass('public.{table}')") is not None
+        for table in FULFILLMENT_TABLES
+    ]
+    columns = {
+        str(row["column_name"])
+        for row in await conn.fetch(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'komari_chat_config'"
+        )
+    }
+    constraints = {
+        str(row["conname"])
+        for row in await conn.fetch(
+            "SELECT con.conname FROM pg_constraint con "
+            "JOIN pg_class c ON c.oid = con.conrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public'"
+        )
+    }
+    return (
+        all(tables_present),
+        columns >= FULFILLMENT_COLUMNS,
+        FULFILLMENT_CHECK_CONSTRAINT in constraints,
+    )
+
+
+@SKIP_NO_POSTGRES
+@pytest.mark.asyncio
+async def test_0002_drops_every_reply_fulfillment_object_created_by_0001() -> None:
+    """``upgrade 0001`` keeps the retired schema; ``upgrade head`` removes it all."""
+    suffix = f"_tsk229_{uuid4().hex[:8]}"
+    scratch = await recreate_scratch_database(suffix)
+    database = str(scratch["database"])
+    url = scratch_url(database)
+
+    try:
+        upgrade_0001 = run_bootstrap(url, "upgrade", "0001")
+        assert upgrade_0001.returncode == 0, upgrade_0001.stderr + upgrade_0001.stdout
+
+        conn = await asyncpg.connect(**scratch)
+        try:
+            tables_present, columns_present, constraint_present = (
+                await _fulfillment_schema_present(conn)
+            )
+        finally:
+            await conn.close()
+        assert tables_present is True
+        assert columns_present is True
+        assert constraint_present is True
+
+        upgrade_head = run_bootstrap(url, "upgrade", "head")
+        assert upgrade_head.returncode == 0, upgrade_head.stderr + upgrade_head.stdout
+
+        conn = await asyncpg.connect(**scratch)
+        try:
+            tables_present, columns_present, constraint_present = (
+                await _fulfillment_schema_present(conn)
+            )
+        finally:
+            await conn.close()
+        assert tables_present is False
+        assert columns_present is False
+        assert constraint_present is False
+
+        # ``alembic check`` must report zero drift against the SQLModel metadata,
+        # which now only declares the surrogate ``user_favorability`` table.
+        check = run_bootstrap(url, "check")
+        assert check.returncode == 0, check.stderr + check.stdout
+
+        # ``0002 -> 0001 -> 0002`` must round-trip cleanly.
+        downgrade_0001 = run_bootstrap(url, "downgrade", "0001")
+        assert downgrade_0001.returncode == 0, (
+            downgrade_0001.stderr + downgrade_0001.stdout
+        )
+
+        conn = await asyncpg.connect(**scratch)
+        try:
+            tables_present, columns_present, constraint_present = (
+                await _fulfillment_schema_present(conn)
+            )
+            indexes = {
+                str(row["indexname"])
+                for row in await conn.fetch(
+                    "SELECT indexname FROM pg_indexes WHERE schemaname = 'public'"
+                )
+            }
+        finally:
+            await conn.close()
+        assert tables_present is True
+        assert columns_present is True
+        assert constraint_present is True
+        for expected_idx in (
+            "idx_reply_fulfillment_claim",
+            "idx_reply_fulfillment_terminal_cleanup",
+            "idx_reply_fulfillment_pending_alert",
+            "idx_reply_fulfillment_commitment_retry",
+            "idx_reply_fulfillment_commitment_parent_state",
+            "idx_reply_fulfillment_disposition_alert",
+        ):
+            assert expected_idx in indexes, expected_idx
+
+        reupgrade = run_bootstrap(url, "upgrade", "head")
+        assert reupgrade.returncode == 0, reupgrade.stderr + reupgrade.stdout
+
+        conn = await asyncpg.connect(**scratch)
+        try:
+            tables_present, columns_present, constraint_present = (
+                await _fulfillment_schema_present(conn)
+            )
+        finally:
+            await conn.close()
+        assert tables_present is False
+        assert columns_present is False
+        assert constraint_present is False
 
         recheck = run_bootstrap(url, "check")
         assert recheck.returncode == 0, recheck.stderr + recheck.stdout
