@@ -217,11 +217,14 @@ async def test_delivered_reply_enters_later_decision_context_with_real_id(
         monkeypatch.setattr(runtime, "_engine", harness.decision)
         monkeypatch.setattr(runtime, "_closed", False)
 
-        # 请求内后置动作可以因事件重投而被重复执行；观测写入按平台消息 ID 幂等。
+        # 请求内后置动作可以因事件重投而被重复执行：近期上下文改用普通
+        # ``push_message``（ADR-0026），因此每轮各写一条；判定自有上下文按
+        # 平台消息 ID 幂等，重复执行仍只保留一条。
         for _ in range(repeated):
             await world.deliver(monkeypatch)
 
-        assert [message.content for _, message in world.redis.pushed] == [_REPLY_TEXT]
+        expected_pushes = [_REPLY_TEXT] * repeated
+        assert [message.content for _, message in world.redis.pushed] == expected_pushes
 
         result = await _later_result(world, harness)
 
