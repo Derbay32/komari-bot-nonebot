@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by ADR-0026
 ---
 
 # 回复履约由深工作流统一拥有并以正交事实持久化
