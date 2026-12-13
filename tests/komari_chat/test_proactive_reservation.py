@@ -6,9 +6,13 @@
 （滑动窗口 / 惰性剪枝 / 预占即写冷却键 / 续租延长 / 孤儿纯 TTL 淘汰）。
 
 TSK-132 租约形态：reserve 返回 ``ProactiveLease | ReservationDenied`` 联合，
-生成期经 ``async with`` 激活续租、``handoff()`` 内联存活裁决返回移交凭据；
-频控拒绝不再以裸字符串字面量暴露。既有 Lua 语义不变量全部保留，仅适配
-新返回类型与释放入口（未移交退出自动释放 / 凭据 release()）。
+经 ``async with`` 激活续租；频控拒绝不再以裸字符串字面量暴露。
+
+ADR-0026 / TSK-228：面向履约链的移交对象（``ReservationHandoff`` 与
+``handoff()``）已删除，租约自身直接提供 ``confirm()``——确认成功后退出
+上下文不再释放预占；未确认退出、生成失败或发送失败一律自动释放。既有
+Lua 语义不变量（滑动窗口 / 惰性剪枝 / 预占即写冷却 / 续租延长 / 孤儿纯
+TTL 淘汰 / confirm 过期补记）全部逐字保留。
 """
 
 from __future__ import annotations
@@ -25,8 +29,6 @@ proactive_reservation_module = import_module(
 )
 ProactiveLease = proactive_reservation_module.ProactiveLease
 ReservationDenied = proactive_reservation_module.ReservationDenied
-ReservationLostError = proactive_reservation_module.ReservationLostError
-ReservationStateError = proactive_reservation_module.ReservationStateError
 ProactiveReservationService = proactive_reservation_module.ProactiveReservationService
 
 _RATE_WINDOW_MS = 3_600_000
@@ -51,6 +53,7 @@ class _FakeRedis:
 
     def __init__(self) -> None:
         self.values: dict[str, str] = {}
+        self.cooldown_ttl_ms: dict[str, float] = {}
         self.zsets: dict[str, dict[str, float]] = {}
         self.now_ms = 1_000_000.0
         self.fail_renew_count = 0
@@ -94,11 +97,13 @@ class _FakeRedis:
             return 2
         slots[f"pending:{reservation_id}"] = self.now_ms + reservation_ttl_ms
         self.values[cooldown_key] = reservation_id
+        self.cooldown_ttl_ms[cooldown_key] = reservation_ttl_ms
         return 0
 
     def _eval_confirm(self, rest: list[object]) -> int:
         cooldown_key, slots_key = map(str, rest[:2])
         reservation_id = str(rest[2])
+        cooldown_ttl_ms = float(str(rest[3]))
         rate_window_ms = float(str(rest[5]))
         self._prune(slots_key)
         slots = self.zsets[slots_key]
@@ -110,6 +115,7 @@ class _FakeRedis:
         current_cooldown = self.values.get(cooldown_key)
         if current_cooldown is None or current_cooldown == reservation_id:
             self.values[cooldown_key] = confirmed_member
+            self.cooldown_ttl_ms[cooldown_key] = cooldown_ttl_ms
         return had_pending
 
     def _eval_renew(self, rest: list[object]) -> int:
@@ -137,6 +143,7 @@ class _FakeRedis:
         removed = int(slots.pop(f"pending:{reservation_id}", None) is not None)
         if self.values.get(cooldown_key) == reservation_id:
             self.values.pop(cooldown_key, None)
+            self.cooldown_ttl_ms.pop(cooldown_key, None)
         return removed
 
 
@@ -179,7 +186,7 @@ def _fast_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_reserve_returns_lease_with_frozen_config_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """reserve 成功返回租约，配置快照在 reserve 时一次性冻结（经凭据暴露 cooldown）。"""
+    """reserve 成功返回租约，配置快照在 reserve 时一次性冻结（经确认登记暴露）。"""
     service, fake = _build_service(
         monkeypatch,
         proactive_cooldown=123,
@@ -196,12 +203,10 @@ def test_reserve_returns_lease_with_frozen_config_snapshot(
         assert fake.values[_cooldown_key("group-1")] == "message-1"
         slots = fake.zsets[_slots_key("group-1")]
         assert slots["pending:message-1"] == fake.now_ms + 45_000
-        # 冻结快照经移交凭据暴露：cooldown_seconds 为 reserve 时刻的值
+        # 冻结快照用于确认登记的冷却：取 reserve 时刻的 123 秒而不是热更值
         async with lease:
-            handoff = await lease.handoff()
-        assert handoff.group_id == "group-1"
-        assert handoff.reservation_id == "message-1"
-        assert handoff.cooldown_seconds == 123
+            await lease.confirm()
+        assert fake.cooldown_ttl_ms[_cooldown_key("group-1")] == 123_000
 
     asyncio.run(_scenario())
 
@@ -293,13 +298,13 @@ def test_reserve_is_atomic_for_concurrent_requests(
     assert denied[0].reason == "cooldown"
 
 
-# ── 释放入口：未移交退出自动释放 / 凭据 release / 持久化通道 ──
+# ── 释放入口：未确认退出自动释放 / 服务级持久化释放 ──────────
 
 
-def test_lease_exit_without_handoff_releases_pending_and_clears_cooldown(
+def test_lease_exit_without_confirm_releases_pending_and_clears_cooldown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """未移交直接退出 → pending 成员移除且自持冷却键清除（失败路径释放默认结构）。
+    """未确认直接退出 → pending 成员移除且自持冷却键清除（失败路径释放默认结构）。
 
     承接旧 ``Reservation.release()`` 的语义：释放后恢复容量、清除冷却键。
     """
@@ -320,24 +325,6 @@ def test_lease_exit_without_handoff_releases_pending_and_clears_cooldown(
     assert isinstance(second, ProactiveLease)
 
 
-def test_handoff_release_is_idempotent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """移交凭据 release() 幂等：首次移除 pending，重复释放返回 False。"""
-    service, fake = _build_service(monkeypatch)
-
-    async def _scenario() -> None:
-        lease = await service.reserve("group-1", "message-1")
-        assert isinstance(lease, ProactiveLease)
-        async with lease:
-            handoff = await lease.handoff()
-        assert await handoff.release() is True
-        assert await handoff.release() is False
-        assert fake.zsets[_slots_key("group-1")] == {}
-
-    asyncio.run(_scenario())
-
-
 def test_service_can_release_persisted_reservation_without_process_handle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -352,21 +339,114 @@ def test_service_can_release_persisted_reservation_without_process_handle(
     assert _cooldown_key("group-1") not in fake.values
 
 
-def test_handoff_release_does_not_revoke_confirmed_slot(
+# ── 租约确认：确认后退出不释放、幂等、冻结冷却快照 ────────────
+
+
+def test_lease_confirm_keeps_delivered_slot_on_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """凭据 release() 幂等且永不撤销已确认名额。"""
+    """确认成功后退出上下文不再释放：名额转为已送达并登记冷却。"""
     service, fake = _build_service(monkeypatch)
 
     async def _scenario() -> None:
         lease = await service.reserve("group-1", "message-1")
         assert isinstance(lease, ProactiveLease)
         async with lease:
-            handoff = await lease.handoff()
-        await service.confirm("group-1", "message-1", cooldown_seconds=300)
+            await lease.confirm()
 
-        assert await handoff.release() is False
-        assert "confirmed:message-1" in fake.zsets[_slots_key("group-1")]
+    asyncio.run(_scenario())
+
+    slots = fake.zsets[_slots_key("group-1")]
+    assert "pending:message-1" not in slots
+    assert slots["confirmed:message-1"] == fake.now_ms + _RATE_WINDOW_MS
+    assert fake.values[_cooldown_key("group-1")] == "confirmed:message-1"
+
+
+def test_lease_confirm_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """同一租约重复确认只登记一次已送达名额。"""
+    service, fake = _build_service(monkeypatch)
+
+    async def _scenario() -> None:
+        lease = await service.reserve("group-1", "message-1")
+        assert isinstance(lease, ProactiveLease)
+        async with lease:
+            await lease.confirm()
+            await lease.confirm()
+
+    asyncio.run(_scenario())
+
+    assert list(fake.zsets[_slots_key("group-1")]) == ["confirmed:message-1"]
+    assert fake.values[_cooldown_key("group-1")] == "confirmed:message-1"
+
+
+def test_lease_confirm_after_exit_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """已释放（未确认退出）的租约再确认是安全的空操作，不复活名额。"""
+    service, fake = _build_service(monkeypatch)
+
+    async def _scenario() -> None:
+        lease = await service.reserve("group-1", "message-1")
+        assert isinstance(lease, ProactiveLease)
+        async with lease:
+            pass
+        await lease.confirm()
+
+    asyncio.run(_scenario())
+
+    assert fake.zsets[_slots_key("group-1")] == {}
+    assert _cooldown_key("group-1") not in fake.values
+
+
+def test_lease_confirm_uses_frozen_cooldown_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """确认登记的冷却时长取自 reserve 时刻的冻结快照，不受配置热更漂移。"""
+    service, fake = _build_service(monkeypatch, proactive_cooldown=120)
+
+    async def _scenario() -> None:
+        lease = await service.reserve("group-1", "message-1")
+        assert isinstance(lease, ProactiveLease)
+        monkeypatch.setattr(
+            proactive_reservation_module,
+            "get_config",
+            lambda: SimpleNamespace(
+                proactive_cooldown=9999,
+                proactive_max_per_hour=10,
+                proactive_reservation_ttl_seconds=360,
+            ),
+        )
+        async with lease:
+            await lease.confirm()
+
+    asyncio.run(_scenario())
+
+    assert fake.cooldown_ttl_ms[_cooldown_key("group-1")] == 120_000
+
+
+def test_lease_confirm_stops_background_renewal(
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_sleep: None,
+) -> None:
+    """确认后后台续租停止：已确认名额在窗口内的 score 不再被延长。"""
+    service, fake = _build_service(
+        monkeypatch,
+        proactive_reservation_ttl_seconds=30,
+    )
+
+    async def _scenario() -> None:
+        lease = await service.reserve("group-1", "message-1")
+        assert isinstance(lease, ProactiveLease)
+        async with lease:
+            await lease.confirm()
+            confirmed_until = fake.zsets[_slots_key("group-1")][
+                "confirmed:message-1"
+            ]
+            fake.now_ms += 10_000
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert (
+                fake.zsets[_slots_key("group-1")]["confirmed:message-1"]
+                == confirmed_until
+            )
 
     asyncio.run(_scenario())
 
@@ -399,145 +479,13 @@ def test_lease_renewal_extends_pending_ttl_while_active(
     asyncio.run(_scenario())
 
 
-def test_lease_renewal_stops_after_handoff(
-    monkeypatch: pytest.MonkeyPatch,
-    _fast_sleep: None,
-) -> None:
-    """移交成功后续租停止：pending TTL 不再随时间前移被延长。"""
-    service, fake = _build_service(
-        monkeypatch,
-        proactive_reservation_ttl_seconds=30,
-    )
-
-    async def _scenario() -> None:
-        lease = await service.reserve("group-1", "message-1")
-        assert isinstance(lease, ProactiveLease)
-        async with lease:
-            for _ in range(5):
-                await asyncio.sleep(0)
-            handoff = await lease.handoff()
-            assert handoff.reservation_id == "message-1"
-            expiry_after_handoff = fake.zsets[_slots_key("group-1")][
-                "pending:message-1"
-            ]
-            fake.now_ms += 10_000
-            for _ in range(10):
-                await asyncio.sleep(0)
-            assert (
-                fake.zsets[_slots_key("group-1")]["pending:message-1"]
-                == expiry_after_handoff
-            )
-        # 移交后退出不动 pending 成员
-        assert "pending:message-1" in fake.zsets[_slots_key("group-1")]
-
-    asyncio.run(_scenario())
-
-
-def test_lease_exit_after_handoff_keeps_pending(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """移交成功后退出：pending 成员保留（释放职责移交履约链凭据）。"""
-    service, fake = _build_service(monkeypatch)
-
-    async def _scenario() -> None:
-        lease = await service.reserve("group-1", "message-1")
-        assert isinstance(lease, ProactiveLease)
-        async with lease:
-            handoff = await lease.handoff()
-            assert handoff.group_id == "group-1"
-
-    asyncio.run(_scenario())
-
-    assert "pending:message-1" in fake.zsets[_slots_key("group-1")]
-    assert fake.values[_cooldown_key("group-1")] == "message-1"
-
-
-def test_handoff_raises_lost_when_pending_expired(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """pending 已过期（前移 now_ms 超过 TTL）时 handoff 抛 ReservationLostError。"""
-    service, fake = _build_service(
-        monkeypatch,
-        proactive_reservation_ttl_seconds=30,
-    )
-
-    async def _scenario() -> None:
-        lease = await service.reserve("group-1", "message-1")
-        assert isinstance(lease, ProactiveLease)
-        async with lease:
-            # 模拟真实 Redis PX 过期（fake 不建模 TTL）：移除冷却键并前移 now_ms，
-            # handoff 的内联续租裁决在惰性剪枝后判定租约丢失
-            fake.values.pop(_cooldown_key("group-1"), None)
-            fake.now_ms += 31_000
-            with pytest.raises(ReservationLostError) as excinfo:
-                await lease.handoff()
-            assert excinfo.value.group_id == "group-1"
-            assert excinfo.value.reservation_id == "message-1"
-
-    asyncio.run(_scenario())
-
-
-def test_handoff_treats_confirmed_reservation_as_alive(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """已被 confirm 的预占 handoff 视为存活，正常返回凭据。"""
-    service, _fake = _build_service(monkeypatch)
-
-    async def _scenario() -> None:
-        lease = await service.reserve("group-1", "message-1")
-        assert isinstance(lease, ProactiveLease)
-        async with lease:
-            await service.confirm("group-1", "message-1", cooldown_seconds=300)
-            handoff = await lease.handoff()
-            assert handoff.group_id == "group-1"
-            assert handoff.reservation_id == "message-1"
-            assert handoff.cooldown_seconds == 300
-
-    asyncio.run(_scenario())
-
-
-def test_double_handoff_raises_state_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """重复 handoff 抛 ReservationStateError（状态机非法迁移）。"""
-    service, _fake = _build_service(monkeypatch)
-
-    async def _scenario() -> None:
-        lease = await service.reserve("group-1", "message-1")
-        assert isinstance(lease, ProactiveLease)
-        async with lease:
-            first = await lease.handoff()
-            assert first.reservation_id == "message-1"
-            with pytest.raises(ReservationStateError):
-                await lease.handoff()
-
-    asyncio.run(_scenario())
-
-
-def test_handoff_after_exit_raises_state_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """租约退出（未移交已释放）后再 handoff 抛 ReservationStateError（终态拒绝）。"""
-    service, _fake = _build_service(monkeypatch)
-
-    async def _scenario() -> None:
-        lease = await service.reserve("group-1", "message-1")
-        assert isinstance(lease, ProactiveLease)
-        async with lease:
-            pass
-        with pytest.raises(ReservationStateError):
-            await lease.handoff()
-
-    asyncio.run(_scenario())
-
-
 def test_background_renewal_failure_does_not_kill_lease(
     monkeypatch: pytest.MonkeyPatch,
     _fast_sleep: None,
 ) -> None:
-    """内部续租遇一次失败只记日志，租约仍可用，后续 handoff 正常成功。
+    """内部续租遇一次失败只记日志，租约仍可用，后续确认正常成功。
 
-    只断言领域结果（handoff 成功、pending 仍在），不断言日志调用编排。
+    只断言领域结果（确认成功、名额已登记），不断言日志调用编排。
     """
     service, fake = _build_service(
         monkeypatch,
@@ -554,9 +502,8 @@ def test_background_renewal_failure_does_not_kill_lease(
             fake.fail_renew_count = 1
             for _ in range(5):
                 await asyncio.sleep(0)
-            handoff = await lease.handoff()
-            assert handoff.reservation_id == "message-1"
-            assert "pending:message-1" in fake.zsets[_slots_key("group-1")]
+            await lease.confirm()
+            assert "confirmed:message-1" in fake.zsets[_slots_key("group-1")]
 
     asyncio.run(_scenario())
 

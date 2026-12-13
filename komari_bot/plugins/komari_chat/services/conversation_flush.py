@@ -214,20 +214,20 @@ class ConversationFlushOrchestrator:
         self,
         *,
         group_id: str,
-        fulfillment_id: str,
+        trigger_message_id: str,
         body: str,
         timestamp: float,
         role_name: str | None = None,
         references: Sequence[str] = (),
     ) -> bool:
-        """把一条已确认送达的角色回复并入该群活跃片段（按履约 ID 幂等）。
+        """把一条已送达的角色回复并入该群活跃片段（按事件键幂等）。
 
-        与用户消息不同，这是已冻结的送达后承诺：Redis 写入失败一律上抛，由
-        承诺机制退避重试；重复并入同一履约时返回 ``False``。
+        ADR-0026：送达后写入改为请求内尽力执行，不再有履约链重试；事件键为
+        ``reply:{group}/{触发消息}``，同一条已送达回复重复并入返回 ``False``。
         """
         entry = ConversationEntry(
             kind="role",
-            event_key=f"reply:{fulfillment_id}",
+            event_key=f"reply:{group_id}:{trigger_message_id}",
             speaker=role_name or self._role_name() or "角色",
             body=body,
             timestamp=timestamp,

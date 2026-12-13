@@ -75,12 +75,6 @@ EXPECTED_EFFECT_CASE_IDS = {
     "group_admission.effect.summary.image_render",
     "group_admission.effect.summary.group_output",
     "group_admission.effect.summary.debug_public",
-    "group_admission.effect.fulfillment.prepare",
-    "group_admission.effect.fulfillment.send_start",
-    "group_admission.effect.fulfillment.recover_send",
-    "group_admission.effect.fulfillment.reconcile",
-    "group_admission.effect.fulfillment.commitment",
-    "group_admission.effect.fulfillment.cleanup",
     # TSK-231 管理面群目标治理效果
     "group_admission.effect.management.announcement_send",
     "group_admission.effect.management.announcement_replay",
@@ -266,24 +260,18 @@ def test_chat_effect_case_rows_are_attributed() -> None:
         assert case.attribution_source == "komari_chat_message_group_id"
 
 
-def test_fulfillment_effect_case_rows_are_attributed() -> None:
-    """TSK-228 回复履约冻结承诺效果行归属 komari_chat，intent/work 受控。"""
-    full_prefix = "group_admission.effect.fulfillment."
-    rows = [
-        case
+def test_no_reply_fulfillment_effect_rows_survive() -> None:
+    """ADR-0026：回复履约链路退役后不得再登记任何 fulfillment 效果行。
+
+    发送前准入只剩 ``chat.reply_send`` 一条聊天效果；送达后的三项后置动作
+    不再追加准入裁决，因此也不存在 fact_finalization / technical_cleanup 的
+    履约专用效果行。
+    """
+    assert not [
+        case.effect_id
         for case in ADMISSION_EFFECT_CASES
-        if case.effect_id.startswith(full_prefix)
-    ]
-    assert len(rows) >= 2, "TSK-228 必须登记 fulfillment 效果行"
-    for case in rows:
-        assert case.owner_module == "komari_bot.plugins.komari_chat", case.effect_id
-        assert case.intent in {"business", "fact_finalization", "technical_cleanup"}
-        assert case.work_category in {
-            "transient_interaction",
-            "fact_finalization",
-            "technical_cleanup",
-        }, case.effect_id
-        assert case.attribution_source == "reply_fulfillment.group_id", case.effect_id
+        if case.effect_id.startswith("group_admission.effect.fulfillment.")
+    ], "回复履约准入效果行已随 ADR-0026 退役"
 
 
 def test_management_effect_case_rows_are_attributed() -> None:

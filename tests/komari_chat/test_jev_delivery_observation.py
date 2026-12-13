@@ -1,14 +1,15 @@
-"""TSK-187 已确认送达观测验收：既有送达承诺 → 判定自有近期上下文。
+"""TSK-187/ADR-0026 已送达回复观测验收：请求内后置动作 → 判定自有近期上下文。
 
-断言穿过真实 ``ReplyCommitmentWorkflow``（既有送达承诺编排）与真实判定插件
-顶层 ``observe_delivered_reply`` / ``JevDecisionEngine``，只用一次性隔离库与
-隔离 Redis；外部 I/O（父子履约仓储、记忆 Redis、好感度、预占）使用内存替身。
+断言穿过真实 ``MessageHandler._run_post_actions``（送达后的三项尽力后置动作）
+与真实判定插件顶层 ``observe_delivered_reply`` / ``JevDecisionEngine``，只用
+一次性隔离库与隔离 Redis；外部 I/O（近期上下文写入、好感度、对话片段）使用
+内存替身。回复履约工作流与持久化承诺已随 ADR-0026 退役。
 """
 
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from importlib import import_module
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -17,6 +18,7 @@ from uuid import uuid4
 import pytest
 
 import komari_bot.plugins.komari_decision as decision_module
+from komari_bot.context.redis_store import MessageSchema
 from komari_bot.plugins.komari_decision.services import jev_dispatch
 from tests.komari_decision.jev_test_support import (
     DecisionHarness,
@@ -37,8 +39,11 @@ _PLATFORM_MESSAGE_ID = 424242
 _REPLY_TEXT = "已确认的回复正文"
 _HANDOFF = "被引用的原文"
 
-workflow_module = import_module(
-    "komari_bot.plugins.komari_chat.services.reply_commitment_workflow"
+message_handler_module = import_module(
+    "komari_bot.plugins.komari_chat.handlers.message_handler"
+)
+chat_result_module = import_module(
+    "komari_bot.plugins.komari_chat.services.chat_result"
 )
 
 
@@ -50,215 +55,88 @@ def decision_database() -> Iterator[str]:
     asyncio.run(drop_scratch_database(url))
 
 
-class _Repository:
-    """父子履约仓储替身：只驱动既有承诺执行路径。"""
-
-    def __init__(self, record: dict[str, Any], payload: dict[str, Any]) -> None:
-        self.record = record
-        self.payload = payload
-        self.completed_commitments: list[str] = []
-        self.failed_commitments: list[str] = []
-        self.parent_completed = False
-        self.renew_count = 0
-
-    async def claim_pending(
-        self, *, owner_token: str, limit: int, lease_seconds: int
-    ) -> list[dict[str, Any]]:
-        del owner_token, limit, lease_seconds
-        return []
-
-    async def claim_lease(
-        self, fulfillment_id: str, *, owner_token: str, lease_seconds: int
-    ) -> dict[str, Any] | None:
-        del fulfillment_id, owner_token, lease_seconds
-        return dict(self.record)
-
-    async def load_claimed_commitments(
-        self, fulfillment_id: str, *, owner_token: str
-    ) -> list[dict[str, Any]] | None:
-        del fulfillment_id, owner_token
-        return [
-            {
-                "commitment_type": "assistant_reply_history",
-                "payload": dict(self.payload),
-            }
-        ]
-
-    async def load_parent_attribution(
-        self, fulfillment_id: str
-    ) -> dict[str, Any] | None:
-        del fulfillment_id
-        return {"fulfillment_id": self.record["fulfillment_id"], "group_id": self.record["group_id"]}
-
-    async def mark_commitment_completed(
-        self, fulfillment_id: str, *, commitment_type: str, owner_token: str
-    ) -> bool:
-        del fulfillment_id, owner_token
-        self.completed_commitments.append(commitment_type)
-        return True
-
-    async def mark_commitment_failed(
-        self,
-        fulfillment_id: str,
-        *,
-        commitment_type: str,
-        owner_token: str,
-        error_code: str,
-        max_attempts: int,
-        retry_base_seconds: int,
-        retry_max_seconds: int,
-    ) -> str | None:
-        del (
-            fulfillment_id,
-            owner_token,
-            error_code,
-            max_attempts,
-            retry_base_seconds,
-            retry_max_seconds,
-        )
-        self.failed_commitments.append(commitment_type)
-        return "FAILED"
-
-    async def complete_fulfillment(
-        self, fulfillment_id: str, *, owner_token: str
-    ) -> bool:
-        del fulfillment_id, owner_token
-        self.parent_completed = True
-        return True
-
-    async def renew_lease(
-        self, fulfillment_id: str, *, owner_token: str, lease_seconds: int
-    ) -> bool:
-        del fulfillment_id, owner_token, lease_seconds
-        self.renew_count += 1
-        return True
-
-    async def release_lease(self, fulfillment_id: str, *, owner_token: str) -> bool:
-        del fulfillment_id, owner_token
-        return True
-
-    async def claim_terminal_cleanup_candidates(
-        self,
-        *,
-        owner_token: str,
-        limit: int,
-        lease_seconds: int,
-        protection_days: int,
-    ) -> list[dict[str, Any]]:
-        del owner_token, limit, lease_seconds, protection_days
-        return []
-
-    async def mark_idempotency_evidence_cleared(
-        self, fulfillment_id: str, *, owner_token: str
-    ) -> bool:
-        del fulfillment_id, owner_token
-        return True
-
-    async def delete_terminal_tombstone(
-        self, fulfillment_id: str, *, owner_token: str
-    ) -> bool:
-        del fulfillment_id, owner_token
-        return True
-
-
 class _Redis:
-    """记忆历史写入的内存替身：按既有 operation_id 语义幂等。"""
+    """近期上下文写入的内存替身：只记录常规 ``push_message`` 调用。"""
 
     def __init__(self) -> None:
         self.pushed: list[tuple[str, Any]] = []
-        self._operations: set[str] = set()
 
-    async def push_message_once(
-        self,
-        group_id: str,
-        message: Any,
-        *,
-        operation_id: str,
-        dedupe_ttl_seconds: int | None,
-    ) -> None:
-        del dedupe_ttl_seconds
-        if operation_id in self._operations:
-            return
-        self._operations.add(operation_id)
+    async def push_message(self, group_id: str, message: Any) -> None:
         self.pushed.append((group_id, message))
-
-    async def push_global_interaction_once(self, **_kwargs: object) -> None:
-        return None
-
-    async def delete_chat_commit_evidence(self, _fulfillment_id: str) -> None:
-        return None
-
-
-class _ProactiveReservation:
-    async def confirm(self, *_args: object, **_kwargs: object) -> None:
-        return None
 
 
 class _UserData:
-    async def adjust_user_favorability(
-        self, *_args: object, **_kwargs: object
-    ) -> None:
-        return None
+    """好感度调整替身：本文件只关心观测路径，不校验好感度语义。"""
 
-    async def delete_favorability_operation(self, _operation_id: str) -> None:
-        return None
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int]] = []
+
+    async def adjust_user_favorability(self, user_id: str, delta: int) -> None:
+        self.calls.append((user_id, delta))
 
 
-class _CommitWorld:
+class _DeliveryWorld:
+    """一次已送达回复的后置动作世界：真实 handler 方法 + 内存替身下游。"""
+
     def __init__(
         self,
         *,
         group_id: int,
         platform_message_id: object = str(_PLATFORM_MESSAGE_ID),
         adapter_name: object = "OneBot V11",
-        delivered_at: object | None = None,
         reply_content: object = _REPLY_TEXT,
     ) -> None:
         self.group_id = group_id
-        self.fulfillment_id = f"tsk187-{uuid4().hex}"
-        self.delivered_at = (
-            delivered_at
-            if delivered_at is not None
-            else datetime.now(UTC) - timedelta(seconds=5)
-        )
-        self.record = {
-            "fulfillment_id": self.fulfillment_id,
-            "group_id": str(group_id),
-            "bot_self_id": str(_BOT_SELF_ID),
-            "adapter_name": adapter_name,
-            "platform_message_id": platform_message_id,
-            "delivered_at": self.delivered_at,
-        }
-        self.payload = {
-            "group_id": str(group_id),
-            "bot_nickname": "小鞠",
-            "reply_content": reply_content,
-            "reply_timestamp": 123.0,
-        }
-        self.repository = _Repository(self.record, self.payload)
+        self.platform_message_id = platform_message_id
         self.redis = _Redis()
-        self.workflow = workflow_module.ReplyCommitmentWorkflow(
-            repository=self.repository,
-            redis=self.redis,
-            proactive_reservation=_ProactiveReservation(),
-            user_data=_UserData(),
-            config_getter=self._config,
+        self.user_data = _UserData()
+        self.handler = message_handler_module.MessageHandler.__new__(
+            message_handler_module.MessageHandler
+        )
+        self.handler.redis = self.redis
+        self.handler._conversation_flush = None
+        self.handler._reaction_tasks = set()
+        self.pending_reply = SimpleNamespace(
+            reply=reply_content,
+            reply_to_message_id=None,
+            message=MessageSchema(
+                user_id="67890",
+                user_nickname="群友",
+                group_id=str(group_id),
+                content="触发消息",
+                timestamp=100.0,
+                message_id="trigger-message",
+            ),
+            reply_result=chat_result_module.ReplyResult(
+                content=reply_content,
+                favorability_delta=0,
+                favorability_reason="无变化",
+            ),
+            bot_nickname="小鞠",
+            bot_self_id=str(_BOT_SELF_ID),
+            adapter_name=adapter_name,
+            reply_timestamp=123.0,
         )
 
-    @staticmethod
-    def _config() -> SimpleNamespace:
-        return SimpleNamespace(
-            reply_fulfillment_lease_seconds=30,
-            reply_fulfillment_batch_size=10,
-            reply_fulfillment_max_attempts=3,
-            reply_fulfillment_retry_base_seconds=1,
-            reply_fulfillment_retry_max_seconds=10,
-            reply_fulfillment_tombstone_retention_days=30,
+    async def deliver(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """执行真实送达后置动作（确认 → 好感度 → 回复历史三段）。"""
+        monkeypatch.setattr(
+            message_handler_module, "user_data_plugin", self.user_data
+        )
+        platform_message_id = (
+            str(self.platform_message_id)
+            if isinstance(self.platform_message_id, int)
+            else self.platform_message_id
+        )
+        await self.handler._run_post_actions(
+            self.pending_reply,
+            lease=None,
+            platform_message_id=cast("str | None", platform_message_id),
         )
 
 
 async def _later_result(
-    world: _CommitWorld,
+    world: _DeliveryWorld,
     harness: DecisionHarness,
     *,
     reference_id: int = _PLATFORM_MESSAGE_ID,
@@ -324,29 +202,25 @@ async def _conversation_texts(harness: DecisionHarness) -> list[tuple[str, bool]
     ]
 
 
-@pytest.mark.parametrize("recoveries", [1, 2])
-async def test_confirmed_delivery_enters_later_decision_context_with_real_id(
+@pytest.mark.parametrize("repeated", [1, 2])
+async def test_delivered_reply_enters_later_decision_context_with_real_id(
     decision_database: str,
     monkeypatch: pytest.MonkeyPatch,
-    recoveries: int,
+    repeated: int,
 ) -> None:
+    """送达后置动作把回复吸收进判定自有上下文，真实平台消息 ID 可直接复用。"""
     group_id = 800_000 + uuid4().int % 100_000
     note_scope("onebot_v11", str(_BOT_SELF_ID), str(group_id))
-    world = _CommitWorld(group_id=group_id)
+    world = _DeliveryWorld(group_id=group_id)
     async with DecisionHarness(decision_database, HarnessOptions()) as harness:
         runtime = decision_module.get_decision_runtime()
         monkeypatch.setattr(runtime, "_engine", harness.decision)
         monkeypatch.setattr(runtime, "_closed", False)
 
-        for _ in range(recoveries):
-            assert await world.workflow.recover_fulfillment(world.fulfillment_id)
+        # 请求内后置动作可以因事件重投而被重复执行；观测写入按平台消息 ID 幂等。
+        for _ in range(repeated):
+            await world.deliver(monkeypatch)
 
-        # 既有恢复可以重复执行同一条已完成的记忆历史承诺；观测因此幂等重复。
-        assert world.repository.completed_commitments.count(
-            "assistant_reply_history"
-        ) == recoveries
-        assert world.repository.parent_completed is True
-        assert world.repository.failed_commitments == []
         assert [message.content for _, message in world.redis.pushed] == [_REPLY_TEXT]
 
         result = await _later_result(world, harness)
@@ -369,7 +243,6 @@ async def test_confirmed_delivery_enters_later_decision_context_with_real_id(
         ({"platform_message_id": "not-a-number"}, False),
         ({"platform_message_id": 2**31}, False),
         ({"adapter_name": "QQ"}, False),
-        ({"delivered_at": datetime(2026, 1, 1)}, False),  # noqa: DTZ001 - 故意无时区
         ({}, True),
     ],
 )
@@ -379,9 +252,10 @@ async def test_untrusted_delivery_evidence_does_not_enter_decision_context(
     overrides: dict[str, object],
     restrict_group: bool,  # noqa: FBT001 - parametrize 布尔断言
 ) -> None:
+    """不可用/不可信送达证据不得进入判定自有上下文。"""
     group_id = 800_000 + uuid4().int % 100_000
     note_scope("onebot_v11", str(_BOT_SELF_ID), str(group_id))
-    world = _CommitWorld(group_id=group_id, **overrides)  # type: ignore[arg-type]
+    world = _DeliveryWorld(group_id=group_id, **overrides)  # type: ignore[arg-type]
     if restrict_group:
         monkeypatch.setattr(jev_dispatch, "group_business_admitted", lambda _g: False)
     async with DecisionHarness(decision_database, HarnessOptions()) as harness:
@@ -389,8 +263,7 @@ async def test_untrusted_delivery_evidence_does_not_enter_decision_context(
         monkeypatch.setattr(runtime, "_engine", harness.decision)
         monkeypatch.setattr(runtime, "_closed", False)
 
-        assert await world.workflow.recover_fulfillment(world.fulfillment_id)
-        assert world.repository.completed_commitments == ["assistant_reply_history"]
+        await world.deliver(monkeypatch)
 
         result = await _later_result(world, harness)
 
@@ -402,13 +275,14 @@ async def test_untrusted_delivery_evidence_does_not_enter_decision_context(
     note_scope("onebot_v11", str(_BOT_SELF_ID), str(group_id))
 
 
-async def test_observation_failure_does_not_fail_commitment(
+async def test_observation_failure_does_not_fail_post_actions(
     decision_database: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """判定观测失败被后置动作边界吞掉：不抛出、不影响已完成的回复历史写入。"""
     group_id = 800_000 + uuid4().int % 100_000
     note_scope("onebot_v11", str(_BOT_SELF_ID), str(group_id))
-    world = _CommitWorld(group_id=group_id)
+    world = _DeliveryWorld(group_id=group_id)
 
     async def _fail(**_kwargs: object) -> None:
         msg = "synthetic observation failure"
@@ -420,11 +294,8 @@ async def test_observation_failure_does_not_fail_commitment(
         monkeypatch.setattr(runtime, "_engine", harness.decision)
         monkeypatch.setattr(runtime, "_closed", False)
 
-        assert await world.workflow.recover_fulfillment(world.fulfillment_id)
+        await world.deliver(monkeypatch)
 
-        # 观测失败不改变已完成的记忆历史承诺，也不进入失败重试预算。
-        assert world.repository.completed_commitments == ["assistant_reply_history"]
-        assert world.repository.parent_completed is True
-        assert world.repository.failed_commitments == []
+        # 观测失败不改变已写入的回复历史，也不抛出到发送成功路径之外。
         assert [message.content for _, message in world.redis.pushed] == [_REPLY_TEXT]
     note_scope("onebot_v11", str(_BOT_SELF_ID), str(group_id))

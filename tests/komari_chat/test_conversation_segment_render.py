@@ -70,11 +70,12 @@ def _role(
     speaker: str = "小鞠知花",
     body: str = "嗯",
     timestamp: float | None = None,
-    fulfillment_id: str = "reply-" + "b" * 64,
+    trigger_message_id: str = "msg-b",
+    group_id: str = "group-1",
 ) -> ConversationEntry:
     return ConversationEntry(
         kind="role",
-        event_key=f"reply:{fulfillment_id}",
+        event_key=f"reply:{group_id}:{trigger_message_id}",
         speaker=speaker,
         body=body,
         timestamp=_ts(0, 16) if timestamp is None else timestamp,

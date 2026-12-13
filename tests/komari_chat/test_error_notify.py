@@ -617,7 +617,6 @@ async def test_process_message_success_with_image_failures_notifies_once(
     handler = _build_handler()
     handler.memory = SimpleNamespace()
     handler.decision_engine = SimpleNamespace()
-    handler.reply_fulfillment = SimpleNamespace(is_duplicate_event=_is_duplicate_event)
     appended: list[dict[str, object]] = []
 
     class _Orchestrator:
@@ -673,7 +672,6 @@ async def test_process_message_success_with_image_failures_notifies_once(
         bot_self_id="bot-1",
         adapter_name="OneBot V11",
         reason="platform_summon",
-        fulfillment_id="fid-1",
         request_trace_id="trace-img",
         reply_timestamp=1.0,
     )
@@ -798,10 +796,6 @@ def _forced_dispatch() -> SimpleNamespace:
             return True
 
     return SimpleNamespace(dispatch=_Dispatch())
-
-
-async def _is_duplicate_event(_fulfillment_id: str) -> bool:
-    return False
 
 
 @pytest.mark.parametrize("status", ["cooldown", "rate_limited", "duplicate"])

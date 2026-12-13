@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable, Coroutine
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
 
 from nonebot import logger
@@ -35,13 +36,13 @@ from komari_bot.onebot import (
     RedisFailureNotificationCooldown,
     image_failure_reason_code,
 )
+from komari_bot.plugins import user_data as user_data_plugin
 from komari_bot.plugins.komari_context import (
     MessageSchema,
     RecentContextStore,
     get_context_config,
 )
 
-from ..reply_fulfillment_domain import build_reply_fulfillment_id
 from ..services.admission_gate import effect_business_admitted
 from ..services.chat_result import ReplyResult
 from ..services.config_interface import get_config
@@ -57,8 +58,9 @@ from ..services.image_failure import (
     ImageFailureSummary,
     ImageUnderstandingFailureError,
 )
-from ..services.proactive_reservation import ReservationDenied, ReservationLostError
+from ..services.proactive_reservation import ReservationDenied
 from ..services.reply_context import ReplyContext
+from ..services.reply_delivery_onebot import ReplyDeliveryResult
 
 require("user_data")
 require("komari_agent")
@@ -77,9 +79,7 @@ if TYPE_CHECKING:
     from ..services.proactive_reservation import (
         ProactiveLease,
         ProactiveReservationService,
-        ReservationHandoff,
     )
-    from ..services.reply_fulfillment_workflow import ReplyFulfillmentQueryProtocol
 
 AttemptReplyReason = Literal["platform_summon", "required", "optional"]
 ReplyAction = Literal[
@@ -125,10 +125,11 @@ class DebugReplyResult:
 
 @dataclass(frozen=True)
 class PendingReply:
-    """已生成但尚未确认送达的回复及其待提交副作用。
+    """已生成、等待（或已完成）同步直发的回复载荷与后置动作输入。
 
-    bot_self_id 与 adapter_name 由 OneBot 边界的 bot.self_id 与
-    适配器身份冻结，随回复一起成为履约不可变身份的一部分。
+    ADR-0026：送达事实不再随本载荷持久化，也不再存在履约 ID / 预占移交
+    凭据；一次请求内生成 → 发送 → 后置动作共享同一个预占租约作用域。
+    ``bot_self_id`` / ``adapter_name`` 冻结自 OneBot 边界，供判定观测使用。
     """
 
     reply: str
@@ -140,13 +141,17 @@ class PendingReply:
     bot_self_id: str
     adapter_name: str
     reason: AttemptReplyReason
-    fulfillment_id: str
     request_trace_id: str
     reply_timestamp: float
-    proactive_reservation_id: str | None = None
-    proactive_handoff: ReservationHandoff | None = None
     reaction_sent: bool = False
     decision_payload: dict[str, object] | None = None
+
+
+#: 发送窄接缝：把已生成回复交给 OneBot 边界并拿回两态送达事实。
+#: 返回 ``None`` 表示发送前群准入受限，调用方安静丢弃（不发送、不上报失败）。
+ReplySendCallback = Callable[
+    ["PendingReply"], Coroutine[Any, Any, "ReplyDeliveryResult | None"]
+]
 
 
 GROUP_ERROR_TEXT = "啊、啊呜……对不起，脑袋里刚才突然乱成一团了……"
@@ -220,7 +225,6 @@ class MessageHandler:
         self,
         redis: RecentContextStore,
         hindsight_memory: HindsightMemoryService,
-        reply_fulfillment: ReplyFulfillmentQueryProtocol,
         proactive_reservation: ProactiveReservationService,
         decision_engine: DecisionEngineProtocol,
         dsh_chat: DshChatService | None = None,
@@ -234,7 +238,6 @@ class MessageHandler:
         """
         self.redis = redis
         self.hindsight_memory = hindsight_memory
-        self.reply_fulfillment = reply_fulfillment
         self._reaction_tasks: set[asyncio.Task[None]] = set()
         self.decision_engine = decision_engine
         self.proactive_reservation = proactive_reservation
@@ -246,15 +249,6 @@ class MessageHandler:
         if value is None:
             return None
         return round(value, 4)
-
-    @staticmethod
-    def _reply_fulfillment_id(message: MessageSchema) -> str:
-        """由平台事件稳定生成聊天回复履约 ID（复用领域构建函数）。"""
-        return build_reply_fulfillment_id(
-            group_id=message.group_id,
-            trigger_message_id=message.message_id,
-            trigger_user_id=message.user_id,
-        )
 
     @staticmethod
     def _extract_plain_text_from_message(message: object) -> str:
@@ -469,11 +463,17 @@ class MessageHandler:
         *,
         decision_dispatch: DecisionDispatch,
         reply_allowed: bool = True,
+        send_reply: ReplySendCallback | None = None,
     ) -> PendingReply | None:
         """处理群聊消息的主流程：消费本次分发唯一的判定结果。
 
         判定事实（状态、路由、回应资格、保留用途、既有抽签）全部来自共享
         载体；聊天入口不再自行分类、不再二次抽签，也不提供旧结果回退。
+
+        ``send_reply`` 是唯一的外发窄接缝：生产入口注入 OneBot 两态发送
+        闭包，回复生成、发送与该闭包内的发送前准入检查同处一个主动回复
+        预占租约作用域。未注入时（聚焦生成语义的隔离用例）只生成不发送、
+        不执行后置动作，也不上报发送失败。
         """
         user_id = str(event.user_id)
         group_id = str(event.group_id)
@@ -654,16 +654,8 @@ class MessageHandler:
             )
             return None
 
-        fulfillment_id = self._reply_fulfillment_id(message)
-        if await self.reply_fulfillment.is_duplicate_event(fulfillment_id):
-            logger.info(
-                "[KomariChat] 重复平台事件已有回复 fulfillment，跳过生成: group={} message={}",
-                group_id,
-                message_id,
-            )
-            return None
-
-        # 回复权限与既有履约重复检查之后、任何读取/表情/生成/预占之前领取
+        # 回复权限检查之后、任何读取/表情/生成/预占之前领取一次性聊天交接
+        # 资格：重复群消息事件完全由 claim_handoff("chat") 拦截（ADR-0026）。
         # 一次性聊天交接资格：失败或边界异常都绝不生成或发送。
         try:
             claimed = await decision_dispatch.claim_handoff("chat")
@@ -769,6 +761,7 @@ class MessageHandler:
                 on_reply_triggered=on_reply_triggered,
                 bot_self_id=str(bot.self_id),
                 adapter_name=bot.type,
+                send_reply=send_reply,
             )
         finally:
             await session_stack.aclose()
@@ -1283,8 +1276,13 @@ class MessageHandler:
         adapter_name: str,
         caller_is_superuser: bool = False,
         on_reply_triggered: ReplyTriggeredCallback | None = None,
+        send_reply: ReplySendCallback | None = None,
     ) -> tuple[PendingReply | None, bool, ReplyFailureInfo | None]:
-        """尝试生成并返回回复。
+        """尝试生成回复，并在注入发送接缝时于同一租约内同步发出。
+
+        ADR-0026：主动回复的生成与平台发送共享同一个 ``async with lease:``
+        作用域——发送成功后确认租约（登记冷却与一小时窗口名额），生成失败、
+        发送失败或发送前准入受限时由租约退出协议自动释放预占。
 
         Returns:
             (回复结果, 当前消息是否已存储, 失败诊断信息)
@@ -1292,11 +1290,9 @@ class MessageHandler:
             频控冷却/超限/重复等正常控制流返回 (None, False, None)。
         """
         config = get_config()
-        context_config = get_context_config()
-        reservation_id: str | None = None
         request_trace_id = f"chat-{message.message_id}"
-
         lease: ProactiveLease | None = None
+
         if not force_reply:
             if not config.proactive_enabled:
                 return None, False, None
@@ -1344,191 +1340,376 @@ class MessageHandler:
                 return None, False, None
             lease = reserve_result
 
-        async def _attempt_generation() -> (  # noqa: PLR0911
-            tuple[PendingReply | None, bool, ReplyFailureInfo | None]
-        ):
-            """在租约持有期内完成读取/生成，生成完成后内联续租裁决并移交凭据。
-
-            生成期失败由租约 ``async with`` 退出协议自动释放，本函数不持有
-            任何预占对象；强制回复（无租约）直接走同一生成路径。
-            """
-            reaction_sent = False
-
-            # === 读取已有缓冲 ===
-            try:
-                recent_messages, stored = await self._read_buffers(
-                    group_id=message.group_id,
-                    message=message,
-                    store_current=store_current,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                return (
-                    None,
-                    False,
-                    ReplyFailureInfo(
-                        stage="read_buffers",
-                        error_type=type(exc).__name__,
-                        summary=str(exc),
-                        request_trace_id=request_trace_id,
-                        reaction_sent=False,
-                    ),
-                )
-
-            # === 生成前贴出“生成中”表情（与生成并列，fire-and-forget） ===
-            reaction_sent = self._schedule_reply_reaction(
-                on_reply_triggered, group_id=message.group_id
-            )
-
-            # === 纯读取/生成核心 ===
-            try:
-                reply_result = await self._generate_reply_core(
-                    message=message,
-                    recent_messages=recent_messages,
-                    image_urls=image_urls,
-                    reply_context=reply_context,
-                    reply_context_requested=reply_context_requested,
-                    reply_context_refetched=reply_context_refetched,
-                    request_trace_id=request_trace_id,
-                    bot_nickname=context_config.bot_nickname,
-                    caller_is_superuser=caller_is_superuser,
-                    recall_session=recall_session,
-                )
-            except asyncio.CancelledError:
-                raise
-            except _FavorabilityReadError as exc:
-                return (
-                    None,
-                    stored,
-                    ReplyFailureInfo(
-                        stage="generate",
-                        error_type=type(exc).__name__,
-                        summary=str(exc),
-                        request_trace_id=request_trace_id,
-                        reaction_sent=reaction_sent,
-                    ),
-                )
-            except Exception as exc:
-                return (
-                    None,
-                    stored,
-                    ReplyFailureInfo(
-                        stage="generate",
-                        error_type=type(exc).__name__,
-                        summary=str(exc),
-                        request_trace_id=request_trace_id,
-                        reaction_sent=reaction_sent,
-                        error_code=(
-                            exc.code
-                            if isinstance(exc, (AgentHostError, DshChatError))
-                            else None
-                        ),
-                        image_failure_summary=(
-                            exc.summary
-                            if isinstance(exc, ImageUnderstandingFailureError)
-                            else None
-                        ),
-                    ),
-                )
-
-            reply = reply_result.content
-            if not reply:
-                logger.warning(
-                    "[KomariMemory] 回复生成失败: group={} reason={}",
-                    message.group_id,
-                    reason,
-                )
-                return (
-                    None,
-                    stored,
-                    ReplyFailureInfo(
-                        stage="generate",
-                        error_type="EmptyReplyError",
-                        summary="LLM 返回空回复",
-                        request_trace_id=request_trace_id,
-                        reaction_sent=reaction_sent,
-                    ),
-                )
-
-            if reply_result.favorability_delta is None:
-                logger.warning("[KomariChat] 回复缺少好感度变化记录，按生成失败处理")
-                return (
-                    None,
-                    stored,
-                    ReplyFailureInfo(
-                        stage="generate",
-                        error_type="FavorabilityDeltaMissingError",
-                        summary="回复缺少好感度变化记录",
-                        request_trace_id=request_trace_id,
-                        reaction_sent=reaction_sent,
-                    ),
-                )
-
-            # === 生成完成：内联一次续租裁决，成功后才移交窄凭据 ===
-            if lease is not None:
-                try:
-                    handoff = await lease.handoff()
-                except ReservationLostError:
-                    logger.warning(
-                        "[KomariChat] 主动回复生成完成时预占租约已丢失，取消发送"
-                    )
-                    return (
-                        None,
-                        stored,
-                        ReplyFailureInfo(
-                            stage="generate",
-                            error_type="ProactiveReservationLostError",
-                            summary="生成完成时主动回复预占租约已丢失",
-                            request_trace_id=request_trace_id,
-                            reaction_sent=reaction_sent,
-                        ),
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    return (
-                        None,
-                        stored,
-                        ReplyFailureInfo(
-                            stage="generate",
-                            error_type=type(exc).__name__,
-                            summary=str(exc),
-                            request_trace_id=request_trace_id,
-                            reaction_sent=reaction_sent,
-                        ),
-                    )
-            else:
-                handoff = None
-
-            logger.info(
-                "[KomariMemory] 回复生成完成，等待发送: group={} reason={}",
-                message.group_id,
-                reason,
-            )
-            pending_reply = PendingReply(
-                reply=reply,
-                reply_to_message_id=reply_to_message_id,
+        async def _attempt_delivery() -> tuple[
+            PendingReply | None, bool, ReplyFailureInfo | None
+        ]:
+            """在租约持有期内生成 → 发送 → 三项尽力后置动作。"""
+            pending_reply, stored, failure = await self._generate_pending_reply(
                 message=message,
-                reply_result=reply_result,
+                reply_to_message_id=reply_to_message_id,
+                image_urls=image_urls,
+                reply_context=reply_context,
+                reply_context_requested=reply_context_requested,
+                reply_context_refetched=reply_context_refetched,
                 force_reply=force_reply,
-                bot_nickname=context_config.bot_nickname,
+                reason=reason,
+                recall_session=recall_session,
+                store_current=store_current,
                 bot_self_id=bot_self_id,
                 adapter_name=adapter_name,
-                reason=reason,
-                fulfillment_id=self._reply_fulfillment_id(message),
+                caller_is_superuser=caller_is_superuser,
+                on_reply_triggered=on_reply_triggered,
                 request_trace_id=request_trace_id,
-                reply_timestamp=time.time(),
-                proactive_reservation_id=reservation_id,
-                proactive_handoff=handoff,
-                reaction_sent=reaction_sent,
             )
-            return pending_reply, stored, None
+            if pending_reply is None:
+                return None, stored, failure
+            if send_reply is None:
+                # 未注入外发接缝（聚焦生成语义的隔离用例）：只生成不发送。
+                return pending_reply, stored, None
+            return await self._deliver_pending_reply(
+                pending_reply,
+                stored=stored,
+                lease=lease,
+                send_reply=send_reply,
+            )
 
         if lease is not None:
             async with lease:
-                return await _attempt_generation()
-        return await _attempt_generation()
+                return await _attempt_delivery()
+        return await _attempt_delivery()
+
+    async def _generate_pending_reply(
+        self,
+        *,
+        message: MessageSchema,
+        reply_to_message_id: str,
+        image_urls: list[str] | None,
+        reply_context: ReplyContext | None,
+        reply_context_requested: bool,
+        reply_context_refetched: bool,
+        force_reply: bool,
+        reason: AttemptReplyReason,
+        recall_session: HindsightRecallSession,
+        store_current: bool,
+        bot_self_id: str,
+        adapter_name: str,
+        caller_is_superuser: bool,
+        on_reply_triggered: ReplyTriggeredCallback | None,
+        request_trace_id: str,
+    ) -> tuple[PendingReply | None, bool, ReplyFailureInfo | None]:
+        """读取缓冲、贴表情并生成回复载荷（纯读取/生成，无外发副作用）。"""
+        context_config = get_context_config()
+        reaction_sent = False
+
+        # === 读取已有缓冲 ===
+        try:
+            recent_messages, stored = await self._read_buffers(
+                group_id=message.group_id,
+                message=message,
+                store_current=store_current,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return (
+                None,
+                False,
+                ReplyFailureInfo(
+                    stage="read_buffers",
+                    error_type=type(exc).__name__,
+                    summary=str(exc),
+                    request_trace_id=request_trace_id,
+                    reaction_sent=False,
+                ),
+            )
+
+        # === 生成前贴出“生成中”表情（与生成并列，fire-and-forget） ===
+        reaction_sent = self._schedule_reply_reaction(
+            on_reply_triggered, group_id=message.group_id
+        )
+
+        # === 纯读取/生成核心 ===
+        try:
+            reply_result = await self._generate_reply_core(
+                message=message,
+                recent_messages=recent_messages,
+                image_urls=image_urls,
+                reply_context=reply_context,
+                reply_context_requested=reply_context_requested,
+                reply_context_refetched=reply_context_refetched,
+                request_trace_id=request_trace_id,
+                bot_nickname=context_config.bot_nickname,
+                caller_is_superuser=caller_is_superuser,
+                recall_session=recall_session,
+            )
+        except asyncio.CancelledError:
+            raise
+        except _FavorabilityReadError as exc:
+            return (
+                None,
+                stored,
+                ReplyFailureInfo(
+                    stage="generate",
+                    error_type=type(exc).__name__,
+                    summary=str(exc),
+                    request_trace_id=request_trace_id,
+                    reaction_sent=reaction_sent,
+                ),
+            )
+        except Exception as exc:
+            return (
+                None,
+                stored,
+                ReplyFailureInfo(
+                    stage="generate",
+                    error_type=type(exc).__name__,
+                    summary=str(exc),
+                    request_trace_id=request_trace_id,
+                    reaction_sent=reaction_sent,
+                    error_code=(
+                        exc.code
+                        if isinstance(exc, (AgentHostError, DshChatError))
+                        else None
+                    ),
+                    image_failure_summary=(
+                        exc.summary
+                        if isinstance(exc, ImageUnderstandingFailureError)
+                        else None
+                    ),
+                ),
+            )
+
+        reply = reply_result.content
+        if not reply:
+            logger.warning(
+                "[KomariMemory] 回复生成失败: group={} reason={}",
+                message.group_id,
+                reason,
+            )
+            return (
+                None,
+                stored,
+                ReplyFailureInfo(
+                    stage="generate",
+                    error_type="EmptyReplyError",
+                    summary="LLM 返回空回复",
+                    request_trace_id=request_trace_id,
+                    reaction_sent=reaction_sent,
+                ),
+            )
+
+        if reply_result.favorability_delta is None:
+            logger.warning("[KomariChat] 回复缺少好感度变化记录，按生成失败处理")
+            return (
+                None,
+                stored,
+                ReplyFailureInfo(
+                    stage="generate",
+                    error_type="FavorabilityDeltaMissingError",
+                    summary="回复缺少好感度变化记录",
+                    request_trace_id=request_trace_id,
+                    reaction_sent=reaction_sent,
+                ),
+            )
+
+        logger.info(
+            "[KomariMemory] 回复生成完成，准备发送: group={} reason={}",
+            message.group_id,
+            reason,
+        )
+        pending_reply = PendingReply(
+            reply=reply,
+            reply_to_message_id=reply_to_message_id,
+            message=message,
+            reply_result=reply_result,
+            force_reply=force_reply,
+            bot_nickname=context_config.bot_nickname,
+            bot_self_id=bot_self_id,
+            adapter_name=adapter_name,
+            reason=reason,
+            request_trace_id=request_trace_id,
+            reply_timestamp=time.time(),
+            reaction_sent=reaction_sent,
+        )
+        return pending_reply, stored, None
+
+    async def _deliver_pending_reply(
+        self,
+        pending_reply: PendingReply,
+        *,
+        stored: bool,
+        lease: ProactiveLease | None,
+        send_reply: ReplySendCallback,
+    ) -> tuple[PendingReply | None, bool, ReplyFailureInfo | None]:
+        """同步直发一次回复，并在送达后尽力执行三项后置动作。
+
+        发送失败（两次 ``ActionFailed``、超时、``NetworkError``、未知异常）
+        统一翻译为 ``stage="deliver"`` 的失败诊断，由调用方交给既有的
+        ``report_reply_failure`` 善后；此时不写好感度、不写回复历史，主动
+        回复预占由租约退出自动释放。发送前群准入受限（接缝返回 ``None``）
+        安静丢弃，既不上报失败也不执行后置动作。
+        """
+        try:
+            delivery = await send_reply(pending_reply)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # 发送接缝本身抛出异常同样属于发送失败，不升级为编排异常。
+            delivery = ReplyDeliveryResult.not_delivered(
+                error_type=type(exc).__name__,
+                error_summary=str(exc),
+            )
+
+        if delivery is None:
+            logger.debug(
+                "[KomariChat] 发送前群准入受限，安静丢弃已生成回复: group={}",
+                pending_reply.message.group_id,
+            )
+            return None, stored, None
+
+        if delivery.state != "delivered":
+            return (
+                None,
+                stored,
+                ReplyFailureInfo(
+                    stage="deliver",
+                    error_type=delivery.error_type or "ReplyDeliveryFailed",
+                    summary=delivery.error_summary,
+                    request_trace_id=pending_reply.request_trace_id,
+                    reaction_sent=pending_reply.reaction_sent,
+                ),
+            )
+
+        await self._run_post_actions(
+            pending_reply,
+            lease=lease,
+            platform_message_id=delivery.platform_message_id,
+        )
+        return pending_reply, stored, None
+
+    async def _run_post_actions(
+        self,
+        pending_reply: PendingReply,
+        *,
+        lease: ProactiveLease | None,
+        platform_message_id: str | None,
+    ) -> None:
+        """按固定顺序在本次请求内尽力执行三项后置动作。
+
+        每项各自独立捕获异常并记录日志，单项失败绝不阻断后续项，也绝不
+        回头触发 ``report_reply_failure``（消息已经送达，不是发送失败）。
+        ``asyncio.CancelledError`` 一律原样传播。
+        """
+        group_id = pending_reply.message.group_id
+
+        # === 1. 主动回复频控确认（登记冷却与一小时滑动窗口名额） ===
+        if lease is not None:
+            try:
+                await lease.confirm()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "[KomariChat] 主动回复频控确认失败: group={}", group_id
+                )
+
+        # === 2. 好感度调整（不传 operation_id；幂等账本已退役） ===
+        favorability_delta = pending_reply.reply_result.favorability_delta
+        if favorability_delta is not None:
+            try:
+                await user_data_plugin.adjust_user_favorability(
+                    pending_reply.message.user_id,
+                    int(favorability_delta),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("[KomariChat] 好感度调整失败: group={}", group_id)
+
+        # === 3. 角色回复历史（三个子步骤各自独立隔离） ===
+        await self._record_assistant_reply_history(
+            pending_reply,
+            platform_message_id=platform_message_id,
+        )
+
+    async def _record_assistant_reply_history(
+        self,
+        pending_reply: PendingReply,
+        *,
+        platform_message_id: str | None,
+    ) -> None:
+        """记录已送达的角色回复历史：近期上下文 → 群对话片段 → 判定观测。
+
+        三个子步骤各自独立捕获异常：任一失败都不阻断其余子步骤，也不
+        改变「消息已送达」这一事实。
+        """
+        group_id = pending_reply.message.group_id
+
+        # 3.1 近期上下文：优先使用平台返回的消息 ID，缺失时回退合成 ID。
+        try:
+            assistant_message = MessageSchema(
+                user_id="bot",
+                user_nickname=pending_reply.bot_nickname,
+                group_id=group_id,
+                content=pending_reply.reply,
+                timestamp=pending_reply.reply_timestamp,
+                message_id=(
+                    platform_message_id
+                    or f"bot_{pending_reply.message.message_id}"
+                ),
+                is_bot=True,
+            )
+            await self.redis.push_message(group_id, assistant_message)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "[KomariChat] 角色回复写入近期上下文失败: group={}", group_id
+            )
+
+        # 3.2 群记忆对话片段：事件键 reply:{group}:{触发消息}，编排器未就绪时跳过。
+        try:
+            orchestrator = self._conversation_orchestrator()
+            if orchestrator is not None:
+                references = (
+                    (pending_reply.reply_to_message_id,)
+                    if pending_reply.reply_to_message_id
+                    else ()
+                )
+                await orchestrator.append_assistant_reply(
+                    group_id=group_id,
+                    trigger_message_id=pending_reply.message.message_id,
+                    body=pending_reply.reply,
+                    timestamp=pending_reply.reply_timestamp,
+                    role_name=pending_reply.bot_nickname,
+                    references=references,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "[KomariChat] 角色回复并入群对话片段失败: group={}", group_id
+            )
+
+        # 3.3 判定自有上下文观测（尽力而为，判定引擎未就绪时静默跳过）。
+        try:
+            from komari_bot.plugins.komari_decision import observe_delivered_reply
+
+            await observe_delivered_reply(
+                group_id=group_id,
+                bot_self_id=pending_reply.bot_self_id,
+                adapter_name=pending_reply.adapter_name,
+                platform_message_id=platform_message_id,
+                delivered_at=datetime.now(tz=UTC),
+                reply_content=pending_reply.reply,
+                bot_nickname=pending_reply.bot_nickname,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "[KomariChat] 已送达回复的判定观测失败: group={}", group_id
+            )
 
     async def generate_debug_reply(
         self,

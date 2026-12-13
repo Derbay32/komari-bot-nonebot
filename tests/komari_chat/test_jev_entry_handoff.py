@@ -266,25 +266,14 @@ class _ChatRedis:
         return []
 
 
-class _Fulfillment:
-    """聊天回复履约窄边界替身：只记录，不发送。
+class _DeliveredReplies:
+    """入口同步直发的已送达回复记录（ADR-0026：无履约工作流）。
 
-    ``on_duplicate_check`` 用于在「判定已完成、交接尚未领取」的既有入口时序
-    点上注入外部事实（例如群撤权），不越过也不复制判定或交接语义。
+    只记录真正发出去的回复载荷，供用例断言「是否发生了一次群回复」。
     """
 
     def __init__(self) -> None:
         self.pending: list[Any] = []
-        self.on_duplicate_check: Callable[[], None] | None = None
-
-    async def is_duplicate_event(self, _fulfillment_id: str) -> bool:
-        if self.on_duplicate_check is not None:
-            self.on_duplicate_check()
-        return False
-
-    async def fulfill(self, pending_reply: Any, **_kwargs: object) -> bool:
-        self.pending.append(pending_reply)
-        return True
 
 
 class _BanPlugin:
@@ -296,6 +285,25 @@ class _BanPlugin:
 
     async def is_event_banned(self, _bot: object, _event: object, _scope: str) -> bool:
         return self.banned
+
+
+def _recording_send_factory(world: "_World"):
+    """包装入口发送窄接缝：记录真正送达的回复载荷（不改动发送语义）。"""
+    entry = world.entry
+    real_factory = entry._build_send_reply
+
+    def _factory(bot: object):
+        send = real_factory(bot)
+
+        async def _recorded(pending_reply: object) -> object:
+            result = await send(pending_reply)
+            if result is not None and result.state == "delivered":
+                world.fulfillment.pending.append(pending_reply)
+            return result
+
+        return _recorded
+
+    return _factory
 
 
 def _admit_all(*_args: object, **_kwargs: object) -> SimpleNamespace:
@@ -325,7 +333,7 @@ class _World:
         self.bot = _ProbeBot()
         self.entry = _chat_entry_module()
         self.redis = _ChatRedis()
-        self.fulfillment = _Fulfillment()
+        self.fulfillment = _DeliveredReplies()
         self.reservation = _Reservation()
         self.summary_executions: list[dict[str, object]] = []
         self.generation_kwargs: list[dict[str, Any]] = []
@@ -442,7 +450,6 @@ async def _world(
         handler = MessageHandler(
             redis=cast("Any", world.redis),
             hindsight_memory=cast("Any", world.memory),
-            reply_fulfillment=cast("Any", world.fulfillment),
             proactive_reservation=cast("Any", world.reservation),
             decision_engine=harness.decision,
             conversation_flush=cast("Any", world.conversation_buffer),
@@ -487,7 +494,7 @@ async def _world(
         monkeypatch.setattr(handler_module, "SUPERUSER", _not_superuser)
         monkeypatch.setattr(entry, "_get_or_build_handler", lambda: handler)
         monkeypatch.setattr(
-            entry, "_get_or_build_reply_fulfillment", lambda: world.fulfillment
+            entry, "_build_send_reply", _recording_send_factory(world)
         )
         monkeypatch.setattr(entry, "user_ban_plugin", _BanPlugin(ban))
         monkeypatch.setattr(entry, "adjudicate", _admit_all)
@@ -1169,11 +1176,8 @@ async def test_refused_handoff_never_makes_generation_context_get_msg_calls(
         assert len(world.conversation_buffer.appends) == 1
         assert world.memory.retain_calls == []
 
-        # 判定已完成、既有履约重复检查之后撤权：交接必然被拒。
-        def _revoke_after_evaluation() -> None:
-            admitted["value"] = False
-
-        world.fulfillment.on_duplicate_check = _revoke_after_evaluation
+        # 交接领取时按该群当前准入裁决：撤权后交接必然被拒。
+        admitted["value"] = False
         refused = _summon_with_incomplete_reply(
             world, group_id=group_id, reply_id=reply_id
         )
