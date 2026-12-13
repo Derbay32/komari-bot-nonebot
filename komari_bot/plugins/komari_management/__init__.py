@@ -87,8 +87,9 @@ def _load_management_components() -> ManagementApiComponents:
     require("user_ban")
     from komari_bot.plugins import user_ban as user_ban_plugin
 
+    # komari_chat 仍作为受管配置资源 ``KomariChatConfigSchema`` 的来源声明；
+    # 管理面不再消费它的任何运行时符号。
     require("komari_chat")
-    from komari_bot.plugins import komari_chat as chat_plugin
 
     require("group_admission")
     from komari_bot.plugins import group_admission as group_admission_plugin
@@ -114,7 +115,6 @@ def _load_management_components() -> ManagementApiComponents:
         register_user_ban_api=user_ban_plugin.register_user_ban_api,
         user_ban_service_getter=user_ban_plugin.get_service,
         register_group_admission_api=group_admission_plugin.register_group_admission_api,
-        reply_fulfillment_service_getter=chat_plugin.get_reply_fulfillment_ops_service,
         register_character_binding_repair_api=character_binding_plugin.register_character_binding_repair_api,
         character_binding_repair_service_getter=character_binding_plugin.get_binding_repair_service,
         register_roulette_management_api=roulette_plugin.register_roulette_management_api,

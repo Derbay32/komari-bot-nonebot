@@ -14,7 +14,6 @@ from .config_api import register_config_api
 from .dsh_api import API_PREFIX as AGENT_API_PREFIX
 from .dsh_api import register_dsh_management_api
 from .prompt_api import register_prompt_api
-from .reply_fulfillment_api import register_reply_fulfillment_api
 
 KNOWLEDGE_API_PREFIX = "/api/v2/komari-knowledge"
 HELP_API_PREFIX = "/api/v2/komari-help"
@@ -23,7 +22,6 @@ ANNOUNCE_API_PREFIX = "/api/v2/komari-announce"
 MANAGEMENT_CONFIG_API_PREFIX = "/api/v2/komari-management-config"
 MANAGEMENT_PROMPT_API_PREFIX = "/api/v2/komari-management-prompt"
 USER_BAN_API_PREFIX = "/api/v2/komari-user-bans"
-REPLY_FULFILLMENT_API_PREFIX = "/api/v2/reply-fulfillments"
 GROUP_ADMISSION_API_PREFIX = "/api/v2/group-admission"
 
 if TYPE_CHECKING:
@@ -49,7 +47,6 @@ class ManagementApiComponents:
     register_user_ban_api: Callable[..., None]
     user_ban_service_getter: Callable[[], object]
     register_group_admission_api: Callable[..., None]
-    reply_fulfillment_service_getter: Callable[[], object | None]
     config_resources: tuple[ManagedConfigResource, ...]
     prompt_resources: tuple[ManagedPromptResource, ...]
     register_character_binding_repair_api: Callable[..., None]
@@ -134,12 +131,6 @@ def register_management_api_for_driver(
         api_token=token_source,
         allowed_origins=settings.allowed_origins,
     )
-    register_reply_fulfillment_api(
-        server_app,
-        api_token=token_source,
-        allowed_origins=settings.allowed_origins,
-        service_getter=components.reply_fulfillment_service_getter,
-    )
     register_config_api(
         server_app,
         api_token=token_source,
@@ -176,8 +167,7 @@ def register_management_api_for_driver(
         f"{MANAGEMENT_CONFIG_API_PREFIX}, {MANAGEMENT_PROMPT_API_PREFIX}, {ANNOUNCE_API_PREFIX}, "
         f"{AGENT_API_PREFIX}, "
         f"{USER_BAN_API_PREFIX}, "
-        f"{GROUP_ADMISSION_API_PREFIX}, "
-        f"{REPLY_FULFILLMENT_API_PREFIX}"
+        f"{GROUP_ADMISSION_API_PREFIX}"
     )
     logger.info(
         f"[Komari Management] 管理文档入口: docs={docs_url}, openapi={openapi_url}"

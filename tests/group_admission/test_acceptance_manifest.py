@@ -82,11 +82,6 @@ EXPECTED_EFFECT_CASE_IDS = {
     "group_admission.effect.fulfillment.commitment",
     "group_admission.effect.fulfillment.cleanup",
     # TSK-231 管理面群目标治理效果
-    "group_admission.effect.management.reply_fulfillment_list",
-    "group_admission.effect.management.reply_fulfillment_confirm_delivered",
-    "group_admission.effect.management.reply_fulfillment_confirm_not_delivered",
-    "group_admission.effect.management.reply_fulfillment_resume_commitment",
-    "group_admission.effect.management.reply_fulfillment_reservation_release",
     "group_admission.effect.management.announcement_send",
     "group_admission.effect.management.announcement_replay",
 }
@@ -297,7 +292,12 @@ def test_management_effect_case_rows_are_attributed() -> None:
     rows = [
         case for case in ADMISSION_EFFECT_CASES if case.effect_id.startswith(prefix)
     ]
-    assert len(rows) >= 5, "TSK-231 必须登记管理面治理效果行"
+    assert len(rows) >= 2, "TSK-231 必须登记管理面治理效果行"
+    assert not [
+        case.effect_id
+        for case in ADMISSION_EFFECT_CASES
+        if "management.reply_fulfillment" in case.effect_id
+    ], "回复履约对账管理端已随 TSK-227 退役，不得登记治理效果行"
     for case in rows:
         assert case.owner_module == "komari_bot.plugins.komari_management", (
             case.effect_id

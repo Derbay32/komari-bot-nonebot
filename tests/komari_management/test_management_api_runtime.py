@@ -147,7 +147,6 @@ def _build_components() -> ManagementApiComponents:
         register_search_api=register_search_api,
         register_user_ban_api=register_user_ban_api,
         user_ban_service_getter=lambda: None,
-        reply_fulfillment_service_getter=lambda: None,
         register_character_binding_repair_api=register_character_binding_repair_api,
         character_binding_repair_service_getter=lambda: None,
         register_roulette_management_api=_noop_roulette_registrar,
@@ -218,6 +217,12 @@ async def test_register_management_api_for_fastapi_driver(app: App) -> None:
         schema_response = await client.get("/api/openapi.json")
         retired_scene_list = await client.get("/api/v2/komari-decision-scenes/scenes")
         retired_scene_sync = await client.post("/api/v2/komari-decision-scenes/sync")
+        retired_fulfillment_list = await client.get(
+            "/api/v2/reply-fulfillments/fulfillments"
+        )
+        retired_fulfillment_confirm = await client.post(
+            "/api/v2/reply-fulfillments/fulfillments/reply-1/confirm-delivered"
+        )
 
     assert docs.status_code == 200
     assert schema_response.status_code == 200
@@ -229,6 +234,8 @@ async def test_register_management_api_for_fastapi_driver(app: App) -> None:
     ]
     assert retired_scene_list.status_code == 404
     assert retired_scene_sync.status_code == 404
+    assert retired_fulfillment_list.status_code == 404
+    assert retired_fulfillment_confirm.status_code == 404
     assert "/api/v2/komari-knowledge/knowledge" in schema["paths"]
     assert "/api/v2/komari-help/help" in schema["paths"]
     assert "/api/v2/agent-run-logs/runs" not in schema["paths"]
@@ -245,11 +252,9 @@ async def test_register_management_api_for_fastapi_driver(app: App) -> None:
     assert "/api/v2/komari-decision/health" in schema["paths"]
     assert "/api/v2/komari-decision/decisions" in schema["paths"]
     assert "/api/v2/komari-user-bans/bans" in schema["paths"]
-    assert "/api/v2/reply-fulfillments/fulfillments" in schema["paths"]
-    assert (
-        "/api/v2/reply-fulfillments/fulfillments/{fulfillment_id}/confirm-delivered"
-        in schema["paths"]
-    )
+    assert not [
+        path for path in schema["paths"] if "reply-fulfillment" in path
+    ], "回复履约对账端点已随 TSK-227 退役，不得出现在 OpenAPI"
     assert "/api/v2/character-bindings/repair/diagnose" in schema["paths"]
     assert "/api/llm-provider/v1/reply-logs" not in schema["paths"]
     security_schemes = schema["components"]["securitySchemes"]
@@ -264,7 +269,7 @@ async def test_register_management_api_for_fastapi_driver(app: App) -> None:
         "/api/v2/komari-management-config, /api/v2/komari-management-prompt, "
         "/api/v2/komari-announce, "
         "/api/v2/komari-agent, "
-        "/api/v2/komari-user-bans, /api/v2/group-admission, /api/v2/reply-fulfillments"
+        "/api/v2/komari-user-bans, /api/v2/group-admission"
     )
     assert logger.info_messages[-1] == (
         "[Komari Management] 管理文档入口: docs=/api/docs, openapi=/api/openapi.json"
@@ -359,7 +364,6 @@ async def test_read_only_credential_cannot_mutate_any_management_resource(
                         "prompt:read",
                         "announce:read",
                         "user_ban:read",
-                        "reply_fulfillment:read",
                     ],
                 }
             ],
@@ -415,10 +419,6 @@ async def test_read_only_credential_cannot_mutate_any_management_resource(
                 "/api/v2/komari-user-bans/bans",
                 headers=headers,
                 json={"user_id": "10086", "scope": "chat"},
-            ),
-            await client.post(
-                "/api/v2/reply-fulfillments/fulfillments/reply-1/confirm-not-delivered",
-                headers=headers,
             ),
         ]
 

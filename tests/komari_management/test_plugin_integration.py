@@ -123,7 +123,6 @@ def _build_components() -> ManagementApiComponents:
         register_search_api=register_search_api,
         register_user_ban_api=register_user_ban_api,
         user_ban_service_getter=lambda: None,
-        reply_fulfillment_service_getter=lambda: None,
         register_character_binding_repair_api=register_character_binding_repair_api,
         character_binding_repair_service_getter=lambda: None,
         register_roulette_management_api=_noop_roulette_registrar,
@@ -211,7 +210,9 @@ async def test_nonebot_fastapi_driver_exposes_docs_and_management_routes(
     assert "/api/v2/komari-agent/bindings/{kind}" in schema["paths"]
     assert "/api/v2/komari-agent/prompts/{kind}" in schema["paths"]
     assert "/api/v2/komari-user-bans/bans" in schema["paths"]
-    assert "/api/v2/reply-fulfillments/fulfillments" in schema["paths"]
+    assert not [
+        path for path in schema["paths"] if "reply-fulfillment" in path
+    ], "回复履约对账端点已随 TSK-227 退役"
     assert "/api/v2/character-bindings/repair/diagnose" in schema["paths"]
     assert "/api/llm-provider/v1/reply-logs" not in schema["paths"]
     tag_names = {
@@ -228,10 +229,10 @@ async def test_nonebot_fastapi_driver_exposes_docs_and_management_routes(
         "komari-management-prompt",
         "komari-agent",
         "komari-user-bans",
-        "reply-fulfillments",
         "character-binding-repair",
     } <= tag_names
     assert "komari-memory" not in tag_names
+    assert "reply-fulfillments" not in tag_names
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +257,6 @@ _REAL_MANAGEMENT_INIT = (
 _LOADER_DEPENDENCY_SYMBOLS: dict[str, tuple[str, ...]] = {
     "komari_knowledge": ("register_knowledge_api", "get_engine"),
     "user_ban": ("register_user_ban_api", "get_service"),
-    "komari_chat": ("get_reply_fulfillment_ops_service",),
     "character_binding": (
         "register_character_binding_repair_api",
         "get_binding_repair_service",

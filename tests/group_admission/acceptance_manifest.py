@@ -872,76 +872,10 @@ ADMISSION_EFFECT_CASES += (
 
 # TSK-231 管理面群目标治理业务效果登记（owner 为各管理插件；effect_id 前缀
 # ``group_admission.effect.management.*``）。这些是管理 HTTP 效果在准入接入后
-# 受治理的业务效果行：owner 为 komari_management（履约/公告），intent 按
-# ADR-0012 精确分类——列表/发送/
-# 编辑写为 business，对账/续跑/幂等回放为 fact_finalization，资源释放/终态
-# 清理为 technical_cleanup。anchor 指向本票真实 pytest node（红基线）。
+# 受治理的业务效果行：owner 为 komari_management（公告），intent 按 ADR-0012
+# 精确分类——发送为 business，幂等回放为 fact_finalization。anchor 指向本票
+# 真实 pytest node（红基线）。
 ADMISSION_EFFECT_CASES += (
-    AdmissionEffectCase(
-        effect_id="group_admission.effect.management.reply_fulfillment_list",
-        owner_module="komari_bot.plugins.komari_management",
-        source_symbol="create_reply_fulfillment_router.list_fulfillments",
-        sink_kind="reply_fulfillment_management_projection",
-        intent="business",
-        attribution_source="reply_fulfillment.group_id",
-        work_category="transient_interaction",
-        acceptance_anchor=(
-            "tests/group_admission/test_management_reply_fulfillment_admission.py"
-            "::test_list_restricted_group_not_leaked"
-        ),
-    ),
-    AdmissionEffectCase(
-        effect_id="group_admission.effect.management.reply_fulfillment_confirm_delivered",
-        owner_module="komari_bot.plugins.komari_management",
-        source_symbol="create_reply_fulfillment_router.confirm_delivered",
-        sink_kind="delivery_confirm",
-        intent="fact_finalization",
-        attribution_source="reply_fulfillment.group_id",
-        work_category="fact_finalization",
-        acceptance_anchor=(
-            "tests/group_admission/test_management_reply_fulfillment_admission.py"
-            "::test_confirm_delivered_admitted_consults_fact_finalization"
-        ),
-    ),
-    AdmissionEffectCase(
-        effect_id="group_admission.effect.management.reply_fulfillment_confirm_not_delivered",
-        owner_module="komari_bot.plugins.komari_management",
-        source_symbol="create_reply_fulfillment_router.confirm_not_delivered",
-        sink_kind="delivery_failure_tombstone",
-        intent="fact_finalization",
-        attribution_source="reply_fulfillment.group_id",
-        work_category="fact_finalization",
-        acceptance_anchor=(
-            "tests/group_admission/test_management_reply_fulfillment_admission.py"
-            "::test_confirm_not_delivered_resource_release_is_technical_cleanup"
-        ),
-    ),
-    AdmissionEffectCase(
-        effect_id="group_admission.effect.management.reply_fulfillment_resume_commitment",
-        owner_module="komari_bot.plugins.komari_management",
-        source_symbol="create_reply_fulfillment_router.resume_commitment",
-        sink_kind="commitment_resume",
-        intent="fact_finalization",
-        attribution_source="reply_fulfillment.group_id",
-        work_category="fact_finalization",
-        acceptance_anchor=(
-            "tests/group_admission/test_management_reply_fulfillment_admission.py"
-            "::test_resume_commitment_consults_fact_finalization"
-        ),
-    ),
-    AdmissionEffectCase(
-        effect_id="group_admission.effect.management.reply_fulfillment_reservation_release",
-        owner_module="komari_bot.plugins.komari_management",
-        source_symbol="create_reply_fulfillment_router.confirm_not_delivered",
-        sink_kind="reservation_release",
-        intent="technical_cleanup",
-        attribution_source="reply_fulfillment.group_id",
-        work_category="technical_cleanup",
-        acceptance_anchor=(
-            "tests/group_admission/test_management_reply_fulfillment_admission.py"
-            "::test_confirm_not_delivered_resource_release_is_technical_cleanup"
-        ),
-    ),
     AdmissionEffectCase(
         effect_id="group_admission.effect.management.announcement_send",
         owner_module="komari_bot.plugins.komari_management",

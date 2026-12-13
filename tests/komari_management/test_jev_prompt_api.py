@@ -582,7 +582,6 @@ _REAL_MANAGEMENT_INIT = _MGMT_DIR / "__init__.py"
 _SHIM_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "komari_knowledge": ("register_knowledge_api", "get_engine"),
     "user_ban": ("register_user_ban_api", "get_service"),
-    "komari_chat": ("get_reply_fulfillment_ops_service",),
     "character_binding": (
         "register_character_binding_repair_api",
         "get_binding_repair_service",
