@@ -54,10 +54,6 @@ class _FakeUserDataDB:
     async def set_user_favorability(self, user_id: str, value: int) -> object:
         raise NotImplementedError
 
-    async def delete_favorability_operation(self, operation_id: str) -> bool:
-        self.deleted_operation_id = operation_id
-        return True
-
 
 def _patch_fake_db(user_data_module: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     _FakeUserDataDB.instances = []
@@ -131,23 +127,17 @@ async def test_get_db_failed_initialize_does_not_cache_db(
     assert _FakeUserDataDB.initialize_calls == 2
 
 
-@pytest.mark.asyncio
-async def test_delete_favorability_operation_uses_narrow_top_level_seam(
+def test_retired_ledger_entry_points_are_gone_from_the_package(
     user_data_module: Any,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_fake_db(user_data_module, monkeypatch)
-
-    assert (
-        await user_data_module.delete_favorability_operation(
-            "reply-1:favorability"
-        )
-        is True
-    )
-
-    db = _FakeUserDataDB.instances[0]
-    assert db.deleted_operation_id == "reply-1:favorability"
-    assert "delete_favorability_operation" in user_data_module.__all__
+    """ADR-0026 / TSK-229: the downstream idempotency ledger seam is retired."""
+    for retired in (
+        "FavorabilityIdempotencyConflictError",
+        "cleanup_favorability_operations",
+        "delete_favorability_operation",
+    ):
+        assert not hasattr(user_data_module, retired), retired
+        assert retired not in user_data_module.__all__, retired
 
 
 def test_lifecycle_is_registered_with_nonebot_driver(user_data_module: Any) -> None:

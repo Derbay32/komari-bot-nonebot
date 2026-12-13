@@ -6,6 +6,7 @@ import ast
 import asyncio
 import dataclasses
 import inspect
+from datetime import datetime
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,7 +38,6 @@ proactive_reservation_module = import_module(
 )
 user_data_module = import_module("komari_bot.plugins.user_data")
 ReservationDenied = proactive_reservation_module.ReservationDenied
-ReservationLostError = proactive_reservation_module.ReservationLostError
 
 
 def _patch_both_configs(
@@ -527,6 +527,47 @@ def test_message_handler_has_no_direct_side_effect_path() -> None:
 
     signature = inspect.signature(message_handler_module.MessageHandler.__init__)
     assert "reply_commit_repository" not in signature.parameters
+    assert "reply_fulfillment" not in signature.parameters, (
+        "处理器不再依赖回复履约工作流（ADR-0026）"
+    )
+
+
+def test_message_handler_has_no_reply_fulfillment_vocabulary() -> None:
+    """ADR-0026 守卫：处理器源码不再持有回复履约链的任何名词或调用。
+
+    重复事件防重完全交给 ``komari_decision.claim_handoff("chat")``；回复历史
+    写入使用常规 ``push_message``，不再有 once-only 防重与 chat_commit 证据。
+    """
+    source = message_handler_module.__file__
+    assert source is not None
+    tree = ast.parse(Path(source).read_text(encoding="utf-8"))
+    identifiers: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            identifiers.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            identifiers.add(node.attr)
+        elif isinstance(node, ast.alias):
+            identifiers.add(node.name.rsplit(".", 1)[-1])
+            if node.asname:
+                identifiers.add(node.asname)
+    removed_identifiers = {
+        "ReservationHandoff",
+        "build_reply_fulfillment_id",
+        "fulfillment_id",
+        "handoff",
+        "is_duplicate_event",
+        "push_message_once",
+        "delete_chat_commit_evidence",
+        "reply_fulfillment",
+        "ReplyFulfillmentQueryProtocol",
+    }
+    assert not (identifiers & removed_identifiers), (
+        f"处理器残留回复履约符号: {sorted(identifiers & removed_identifiers)}"
+    )
+    assert "fulfillment" not in Path(source).read_text(encoding="utf-8").lower(), (
+        "处理器源码不应再出现 fulfillment 字样"
+    )
 
 
 def test_message_handler_has_no_manual_reservation_lease_machinery() -> None:
@@ -878,31 +919,12 @@ class _FakeRedisForDebug:
         )
 
 
-class _FakeReservationHandoff:
-    """移交凭据 fake：冻结身份快照 + 记录调用的幂等 release()。"""
-
-    def __init__(
-        self,
-        group_id: str,
-        reservation_id: str,
-        cooldown_seconds: int,
-    ) -> None:
-        self.group_id = group_id
-        self.reservation_id = reservation_id
-        self.cooldown_seconds = cooldown_seconds
-        self.release_calls: list[str] = []
-
-    async def release(self) -> bool:
-        self.release_calls.append(self.reservation_id)
-        return len(self.release_calls) == 1
-
-
 class _FakeProactiveLease:
-    """租约形态 fake：async with + handoff()；不建模内部续租（module 自测覆盖）。
+    """租约形态 fake：async with + confirm()；不建模内部续租（module 自测覆盖）。
 
-    handoff 可注入 ReservationLostError 以驱动 handler 的丢失失败分流；
-    记录 entered / exited / handed_off 结构标志（只断言协议结构，不断言
-    释放等动词调用编排）。
+    记录 entered / exited / confirmed 结构标志，只断言协议结构（生成与发送
+    共享同一作用域、确认后不释放），不断言具体动词调用次数。``confirm_error``
+    用于驱动后置动作隔离用例。
     """
 
     def __init__(
@@ -916,7 +938,7 @@ class _FakeProactiveLease:
         self.reservation_id = reservation_id
         self.entered = False
         self.exited = False
-        self.handed_off = False
+        self.confirmed = False
 
     async def __aenter__(self) -> "_FakeProactiveLease":
         self.entered = True
@@ -930,24 +952,16 @@ class _FakeProactiveLease:
     ) -> None:
         self.exited = True
 
-    async def handoff(self) -> _FakeReservationHandoff:
-        if self.handed_off:
-            msg = "重复 handoff"
-            raise proactive_reservation_module.ReservationStateError(msg)
-        if self._service.handoff_error is not None:
-            raise self._service.handoff_error
-        self.handed_off = True
-        return _FakeReservationHandoff(
-            self.group_id,
-            self.reservation_id,
-            self._service.cooldown_seconds,
-        )
+    async def confirm(self) -> None:
+        if self._service.confirm_error is not None:
+            raise self._service.confirm_error
+        self.confirmed = True
 
 
 class _FakeProactiveReservation:
     """租约形态的预占 module fake：reserve 返回租约或 ReservationDenied。
 
-    只提供领域结果开关（denied reason / handoff 错误），不记录动词调用
+    只提供领域结果开关（denied reason / confirm 错误），不记录动词调用
     序列——handler 侧断言一律走领域结果（回复、失败信息、遥测文案、
     租约协议结构）。
     """
@@ -957,11 +971,11 @@ class _FakeProactiveReservation:
         *,
         cooldown_seconds: int = 300,
         denied_reason: str | None = None,
-        handoff_error: BaseException | None = None,
+        confirm_error: BaseException | None = None,
     ) -> None:
         self.cooldown_seconds = cooldown_seconds
         self.denied_reason = denied_reason
-        self.handoff_error = handoff_error
+        self.confirm_error = confirm_error
         self.last_lease: _FakeProactiveLease | None = None
 
     async def reserve(
@@ -976,6 +990,173 @@ class _FakeProactiveReservation:
         lease = _FakeProactiveLease(self, group_id, reservation_id)
         self.last_lease = lease
         return lease
+
+
+class _RecordingOrchestrator:
+    """记录 append_assistant_reply 参数的群对话片段编排器替身。"""
+
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.calls: list[dict[str, object]] = []
+        self.error = error
+
+    async def append_assistant_reply(self, **kwargs: object) -> bool:
+        self.calls.append(dict(kwargs))
+        if self.error is not None:
+            raise self.error
+        return True
+
+
+class _FakeUserData:
+    """记录好感度调整调用的 user_data 替身（不接收 operation_id）。"""
+
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.calls: list[tuple[str, int]] = []
+        self.error = error
+
+    async def adjust_user_favorability(self, user_id: str, delta: int) -> None:
+        self.calls.append((user_id, delta))
+        if self.error is not None:
+            raise self.error
+
+
+def _delivery_module() -> Any:
+    return import_module(
+        "komari_bot.plugins.komari_chat.services.reply_delivery_onebot"
+    )
+
+
+def _decision_module() -> Any:
+    return import_module("komari_bot.plugins.komari_decision")
+
+
+def _recording_observe(observed: list[dict[str, object]]):
+    """记录判定观测调用的替身（保留 kwargs 供断言）。"""
+
+    async def _observe(**kwargs: object) -> None:
+        observed.append(dict(kwargs))
+
+    return _observe
+
+
+def _make_post_action_handler(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    redis: object,
+    orchestrator: _RecordingOrchestrator,
+    observed: list[dict[str, object]] | None = None,
+    reservation: _FakeProactiveReservation | None = None,
+) -> Any:
+    """构造只覆盖后置动作路径的 handler：读缓冲/生成固定为成功。"""
+    user_data = _FakeUserData()
+    handler = message_handler_module.MessageHandler.__new__(
+        message_handler_module.MessageHandler
+    )
+    handler.redis = redis
+    handler._reaction_tasks = set()
+    handler._conversation_flush = orchestrator
+    handler.proactive_reservation = reservation or _FakeProactiveReservation()
+    monkeypatch.setattr(message_handler_module, "user_data_plugin", user_data)
+    if observed is not None:
+        monkeypatch.setattr(
+            _decision_module(),
+            "observe_delivered_reply",
+            _recording_observe(observed),
+        )
+
+    async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
+        return [], True
+
+    async def _fake_generate_core(**_kwargs: object) -> object:
+        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
+            content="后置动作回复",
+            favorability_delta=5,
+            favorability_reason="测试",
+        )
+
+    monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
+    monkeypatch.setattr(handler, "_generate_reply_core", _fake_generate_core)
+    monkeypatch.setattr(
+        message_handler_module,
+        "get_config",
+        lambda: SimpleNamespace(
+            bot_nickname="小鞠",
+            proactive_enabled=True,
+            proactive_max_per_hour=3,
+            proactive_reservation_ttl_seconds=360,
+            proactive_cooldown=300,
+            face_reaction_enabled=False,
+            face_reaction_id=None,
+        ),
+    )
+    monkeypatch.setattr(
+        message_handler_module,
+        "get_context_config",
+        lambda: SimpleNamespace(bot_nickname="小鞠"),
+    )
+    return handler
+
+
+async def _run_post_action_attempt(
+    handler: Any,
+    *,
+    send: _SendRecorder,
+) -> tuple[Any, bool, Any]:
+    """以固定消息驱动 ``_attempt_reply`` 的后置动作路径。"""
+    message = MessageSchema(
+        user_id="user-42",
+        user_nickname="测试用户",
+        group_id="group-actions",
+        content="消息",
+        timestamp=1.0,
+        message_id="msg-actions",
+    )
+    return await handler._attempt_reply(
+        bot_self_id="bot-1",
+        adapter_name="OneBot V11",
+        message=message,
+        reply_to_message_id="quoted-9",
+        image_urls=None,
+        reply_context=None,
+        reply_context_requested=False,
+        reply_context_refetched=False,
+        force_reply=False,
+        reason="score",
+        recall_session=_attempt_recall_session(handler),
+        store_current=True,
+        send_reply=send,
+    )
+
+
+class _SendRecorder:
+    """两态发送接缝替身：记录调用并可切换送达 / 失败 / 安静丢弃结果。"""
+
+    def __init__(
+        self,
+        *,
+        platform_message_id: str | None = "platform-1",
+        state: str = "delivered",
+        error_type: str = "ActionFailed",
+        error_summary: str = "平台拒绝",
+        quiet_drop: bool = False,
+    ) -> None:
+        self.platform_message_id = platform_message_id
+        self.state = state
+        self.error_type = error_type
+        self.error_summary = error_summary
+        self.quiet_drop = quiet_drop
+        self.calls: list[object] = []
+
+    async def __call__(self, pending_reply: object) -> object:
+        self.calls.append(pending_reply)
+        module = _delivery_module()
+        if self.quiet_drop:
+            return None
+        if self.state == "delivered":
+            return module.ReplyDeliveryResult.delivered(self.platform_message_id)
+        return module.ReplyDeliveryResult.not_delivered(
+            error_type=self.error_type,
+            error_summary=self.error_summary,
+        )
 
 
 def test_generate_debug_reply_skips_all_side_effects(
@@ -1333,13 +1514,13 @@ def test_normal_attempt_reply_defers_side_effects_until_delivery(
     assert len(redis.pushed_messages) == 1
     assert redis.pushed_global_interactions == []
 
-def test_proactive_attempt_returns_pending_reply_carrying_handoff(
+def test_proactive_generation_and_send_share_one_lease_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """主动回复生成前预占；送达前只返回携带移交凭据的待履约回复。
+    """主动回复的生成与平台发送共享同一个租约作用域，送达后确认。
 
-    断言领域结果（回复内容、凭据冻结快照、租约协议结构），不断言
-    reserve/renew/release/confirm 动词调用编排。
+    断言领域结果与协议结构（发送时租约已激活且尚未确认、确认后不释放），
+    不断言 reserve/renew/release/confirm 的动词调用编排。
     """
     redis = _FakeRedisForDebug()
     reservation_svc = _FakeProactiveReservation(cooldown_seconds=300)
@@ -1347,7 +1528,9 @@ def test_proactive_attempt_returns_pending_reply_carrying_handoff(
         message_handler_module.MessageHandler
     )
     handler.redis = redis
+    handler._reaction_tasks = set()
     handler.proactive_reservation = reservation_svc
+    handler._conversation_flush = None
 
     async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
         return [], True
@@ -1369,6 +1552,8 @@ def test_proactive_attempt_returns_pending_reply_carrying_handoff(
             proactive_reservation_ttl_seconds=360,
             proactive_cooldown=300,
             bot_nickname="小鞠",
+            face_reaction_enabled=False,
+            face_reaction_id=None,
         ),
     )
     message = MessageSchema(
@@ -1379,6 +1564,17 @@ def test_proactive_attempt_returns_pending_reply_carrying_handoff(
         timestamp=1.0,
         message_id="message-proactive",
     )
+
+    observed: dict[str, object] = {}
+
+    async def _send(_pending_reply: object) -> object:
+        lease = reservation_svc.last_lease
+        assert lease is not None
+        # 发送发生在租约作用域之内：已进入、未退出、未确认。
+        observed["entered"] = lease.entered
+        observed["exited"] = lease.exited
+        observed["confirmed_before_send"] = lease.confirmed
+        return _delivery_module().ReplyDeliveryResult.delivered("platform-proactive")
 
     pending_reply, stored, failure = asyncio.run(
         handler._attempt_reply(
@@ -1394,26 +1590,23 @@ def test_proactive_attempt_returns_pending_reply_carrying_handoff(
             reason="score",
             recall_session=_attempt_recall_session(handler),
             store_current=True,
+            send_reply=_send,  # type: ignore[arg-type]
         )
     )
 
-    assert stored is True
-    assert failure is None
     assert pending_reply is not None
     assert pending_reply.reply == "主动回复"
-    assert pending_reply.proactive_reservation_id == "message-proactive"
-    # 新形态：PendingReply 携带移交凭据（reserve 冻结快照），不再持活租约句柄
-    handoff = pending_reply.proactive_handoff
-    assert handoff is not None
-    assert handoff.group_id == "group-proactive"
-    assert handoff.reservation_id == "message-proactive"
-    assert handoff.cooldown_seconds == 300
-    assert not hasattr(pending_reply, "proactive_reservation")
-    # 租约经 async with 激活并 handoff 移交（协议结构，不断言动词调用编排）
+    assert stored is True
+    assert failure is None
+    assert observed == {
+        "entered": True,
+        "exited": False,
+        "confirmed_before_send": False,
+    }
     lease = reservation_svc.last_lease
     assert lease is not None
-    assert lease.entered is True
-    assert lease.handed_off is True
+    assert lease.confirmed is True, "送达成功后必须确认预占（登记冷却与窗口名额）"
+    assert lease.exited is True
 
 
 def test_proactive_generation_failure_returns_failure_and_lease_exit_releases(
@@ -1484,7 +1677,7 @@ def test_proactive_generation_failure_returns_failure_and_lease_exit_releases(
     lease = reservation_svc.last_lease
     assert lease is not None
     assert lease.entered is True
-    assert lease.handed_off is False
+    assert lease.confirmed is False
     assert lease.exited is True
 
 
@@ -2101,35 +2294,26 @@ def test_proactive_denied_reason_records_branch_telemetry_and_returns_no_reply(
     assert fake_logger.debug_messages == [expected_log]
 
 
-def test_proactive_handoff_lost_returns_generate_failure_with_reaction_sent_true(
+def test_send_failure_releases_proactive_lease_and_reports_deliver_stage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ReservationLostError → ReplyFailureInfo(stage="generate", error_type="ProactiveReservationLostError")。
-
-    生成完成、移交时租约已丢失：表情已派发，failure.reaction_sent=True。
-    """
+    """发送失败：租约退出自动释放预占，失败诊断标记 stage="deliver"。"""
     redis = _FakeRedisForDebug()
-    memory = FakeHindsightMemory()
-    reservation_svc = _FakeProactiveReservation(
-        handoff_error=ReservationLostError(
-            group_id="group-lost",
-            reservation_id="message-lost",
-        )
-    )
+    reservation_svc = _FakeProactiveReservation()
     handler = message_handler_module.MessageHandler.__new__(
         message_handler_module.MessageHandler
     )
     handler.redis = redis
-    handler.hindsight_memory = memory
     handler._reaction_tasks = set()
     handler.proactive_reservation = reservation_svc
+    handler._conversation_flush = None
 
     async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
         return [], True
 
     async def _fake_generate_core(**_kwargs: object) -> object:
         return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
-            content="生成成功但租约已丢",
+            content="生成成功但发送失败",
             favorability_delta=1,
             favorability_reason="测试",
         )
@@ -2149,21 +2333,25 @@ def test_proactive_handoff_lost_returns_generate_failure_with_reaction_sent_true
             error_notify_enabled=False,
         ),
     )
+    send = _SendRecorder(
+        state="not_delivered",
+        error_type="ActionFailed",
+        error_summary="两次 ActionFailed",
+    )
+    message = MessageSchema(
+        user_id="user-lost",
+        user_nickname="丢失用户",
+        group_id="group-lost",
+        content="发送会失败的消息",
+        timestamp=1.0,
+        message_id="message-lost",
+    )
 
     reaction_called = False
 
     async def _fake_reaction() -> None:
         nonlocal reaction_called
         reaction_called = True
-
-    message = MessageSchema(
-        user_id="user-lost",
-        user_nickname="丢失用户",
-        group_id="group-lost",
-        content="租约丢失消息",
-        timestamp=1.0,
-        message_id="message-lost",
-    )
 
     pending_reply, stored, failure = asyncio.run(
         handler._attempt_reply(
@@ -2180,21 +2368,456 @@ def test_proactive_handoff_lost_returns_generate_failure_with_reaction_sent_true
             recall_session=_attempt_recall_session(handler),
             store_current=True,
             on_reply_triggered=_fake_reaction,
+            send_reply=send,  # type: ignore[arg-type]
+        )
+    )
+
+    assert len(send.calls) == 1
+    assert pending_reply is None
+    assert stored is True
+    assert failure is not None
+    assert failure.stage == "deliver"
+    assert failure.error_type == "ActionFailed"
+    assert failure.summary == "两次 ActionFailed"
+    assert failure.reaction_sent is True
+    lease = reservation_svc.last_lease
+    assert lease is not None
+    assert lease.confirmed is False
+    assert lease.exited is True, "发送失败必须由租约退出协议自动释放预占"
+
+
+def test_send_failure_skips_favorability_and_reply_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """发送失败不写好感度、不写近期上下文、不并入片段、不做判定观测。"""
+    redis = _FakeRedisForDebug()
+    orchestrator = _RecordingOrchestrator()
+    user_data = _FakeUserData()
+    observed: list[dict[str, object]] = []
+    handler = message_handler_module.MessageHandler.__new__(
+        message_handler_module.MessageHandler
+    )
+    handler.redis = redis
+    handler._reaction_tasks = set()
+    handler._conversation_flush = orchestrator
+    monkeypatch.setattr(message_handler_module, "user_data_plugin", user_data)
+    monkeypatch.setattr(
+        _decision_module(), "observe_delivered_reply", _recording_observe(observed)
+    )
+
+    async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
+        return [], False
+
+    async def _fake_generate_core(**_kwargs: object) -> object:
+        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
+            content="不会送达的回复",
+            favorability_delta=7,
+            favorability_reason="测试",
+        )
+
+    monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
+    monkeypatch.setattr(handler, "_generate_reply_core", _fake_generate_core)
+    _patch_both_configs(
+        monkeypatch,
+        lambda: SimpleNamespace(bot_nickname="小鞠", proactive_enabled=False),
+    )
+    message = MessageSchema(
+        user_id="user-1",
+        user_nickname="测试用户",
+        group_id="group-send-fail",
+        content="消息",
+        timestamp=1.0,
+        message_id="msg-send-fail",
+    )
+    send = _SendRecorder(state="not_delivered", error_type="TimeoutError")
+
+    pending_reply, _stored, failure = asyncio.run(
+        handler._attempt_reply(
+            bot_self_id="bot-1",
+            adapter_name="OneBot V11",
+            message=message,
+            reply_to_message_id=message.message_id,
+            image_urls=None,
+            reply_context=None,
+            reply_context_requested=False,
+            reply_context_refetched=False,
+            force_reply=True,
+            reason="platform_summon",
+            recall_session=_attempt_recall_session(handler),
+            store_current=False,
+            send_reply=send,  # type: ignore[arg-type]
         )
     )
 
     assert pending_reply is None
-    assert stored is True
     assert failure is not None
-    assert failure.stage == "generate"
-    assert failure.error_type == "ProactiveReservationLostError"
-    assert failure.reaction_sent is True
-    assert reaction_called is True
-    # 丢失路径未移交：租约退出协议承担释放
+    assert failure.error_type == "TimeoutError"
+    assert user_data.calls == []
+    assert redis.pushed_messages == []
+    assert orchestrator.calls == []
+    assert observed == []
+
+
+def test_pre_send_admission_denial_quietly_drops_without_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """发送接缝返回 None（群准入受限）：安静丢弃，既不上报失败也不做后置动作。"""
+    redis = _FakeRedisForDebug()
+    orchestrator = _RecordingOrchestrator()
+    user_data = _FakeUserData()
+    observed: list[dict[str, object]] = []
+    reservation_svc = _FakeProactiveReservation()
+    handler = message_handler_module.MessageHandler.__new__(
+        message_handler_module.MessageHandler
+    )
+    handler.redis = redis
+    handler._reaction_tasks = set()
+    handler._conversation_flush = orchestrator
+    handler.proactive_reservation = reservation_svc
+    monkeypatch.setattr(message_handler_module, "user_data_plugin", user_data)
+    monkeypatch.setattr(
+        _decision_module(), "observe_delivered_reply", _recording_observe(observed)
+    )
+
+    async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
+        return [], True
+
+    async def _fake_generate_core(**_kwargs: object) -> object:
+        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
+            content="受限群回复",
+            favorability_delta=3,
+            favorability_reason="测试",
+        )
+
+    monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
+    monkeypatch.setattr(handler, "_generate_reply_core", _fake_generate_core)
+    _patch_both_configs(
+        monkeypatch,
+        lambda: SimpleNamespace(
+            bot_nickname="小鞠",
+            proactive_enabled=True,
+            proactive_max_per_hour=3,
+            proactive_reservation_ttl_seconds=360,
+            proactive_cooldown=300,
+            face_reaction_enabled=False,
+            face_reaction_id=None,
+        ),
+    )
+    message = MessageSchema(
+        user_id="user-1",
+        user_nickname="测试用户",
+        group_id="group-restricted",
+        content="消息",
+        timestamp=1.0,
+        message_id="msg-restricted",
+    )
+    send = _SendRecorder(quiet_drop=True)
+
+    pending_reply, stored, failure = asyncio.run(
+        handler._attempt_reply(
+            bot_self_id="bot-1",
+            adapter_name="OneBot V11",
+            message=message,
+            reply_to_message_id=message.message_id,
+            image_urls=None,
+            reply_context=None,
+            reply_context_requested=False,
+            reply_context_refetched=False,
+            force_reply=False,
+            reason="score",
+            recall_session=_attempt_recall_session(handler),
+            store_current=True,
+            send_reply=send,  # type: ignore[arg-type]
+        )
+    )
+
+    assert len(send.calls) == 1
+    assert pending_reply is None
+    assert stored is True
+    assert failure is None, "准入受限不是发送失败，不得产生失败诊断"
+    assert user_data.calls == []
+    assert redis.pushed_messages == []
+    assert orchestrator.calls == []
+    assert observed == []
     lease = reservation_svc.last_lease
     assert lease is not None
-    assert lease.handed_off is False
-    assert lease.exited is True
+    assert lease.confirmed is False
+    assert lease.exited is True, "准入受限必须释放主动回复预占"
+
+
+def test_post_actions_run_in_order_after_successful_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """送达后按固定顺序执行确认 → 好感度 → 近期上下文 → 片段 → 判定观测。"""
+    order: list[str] = []
+    redis = _FakeRedisForDebug()
+    original_push = redis.push_message
+
+    async def _tracked_push(group_id: str, message: MessageSchema) -> None:
+        order.append("recent_context")
+        await original_push(group_id, message)
+
+    redis.push_message = _tracked_push  # type: ignore[method-assign]
+
+    orchestrator = _RecordingOrchestrator()
+    original_append = orchestrator.append_assistant_reply
+
+    async def _tracked_append(**kwargs: object) -> bool:
+        order.append("segment")
+        return await original_append(**kwargs)
+
+    orchestrator.append_assistant_reply = _tracked_append  # type: ignore[method-assign]
+
+    user_data = _FakeUserData()
+    original_adjust = user_data.adjust_user_favorability
+
+    async def _tracked_adjust(user_id: str, delta: int) -> None:
+        order.append("favorability")
+        await original_adjust(user_id, delta)
+
+    user_data.adjust_user_favorability = _tracked_adjust  # type: ignore[method-assign]
+
+    observed: list[dict[str, object]] = []
+
+    async def _observe(**kwargs: object) -> None:
+        order.append("decision_observe")
+        observed.append(dict(kwargs))
+
+    handler = message_handler_module.MessageHandler.__new__(
+        message_handler_module.MessageHandler
+    )
+    handler.redis = redis
+    handler._reaction_tasks = set()
+    handler._conversation_flush = orchestrator
+    reservation_svc = _FakeProactiveReservation()
+    handler.proactive_reservation = reservation_svc
+    monkeypatch.setattr(message_handler_module, "user_data_plugin", user_data)
+    monkeypatch.setattr(_decision_module(), "observe_delivered_reply", _observe)
+
+    async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
+        return [], True
+
+    async def _fake_generate_core(**_kwargs: object) -> object:
+        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
+            content="后置动作回复",
+            favorability_delta=5,
+            favorability_reason="测试",
+        )
+
+    monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
+    monkeypatch.setattr(handler, "_generate_reply_core", _fake_generate_core)
+    _patch_both_configs(
+        monkeypatch,
+        lambda: SimpleNamespace(
+            bot_nickname="小鞠",
+            proactive_enabled=True,
+            proactive_max_per_hour=3,
+            proactive_reservation_ttl_seconds=360,
+            proactive_cooldown=300,
+            face_reaction_enabled=False,
+            face_reaction_id=None,
+        ),
+    )
+    message = MessageSchema(
+        user_id="user-42",
+        user_nickname="测试用户",
+        group_id="group-actions",
+        content="消息",
+        timestamp=1.0,
+        message_id="msg-actions",
+    )
+    send = _SendRecorder(platform_message_id="platform-42")
+
+    pending_reply, stored, failure = asyncio.run(
+        handler._attempt_reply(
+            bot_self_id="bot-1",
+            adapter_name="OneBot V11",
+            message=message,
+            reply_to_message_id="quoted-9",
+            image_urls=None,
+            reply_context=None,
+            reply_context_requested=False,
+            reply_context_refetched=False,
+            force_reply=False,
+            reason="score",
+            recall_session=_attempt_recall_session(handler),
+            store_current=True,
+            send_reply=send,  # type: ignore[arg-type]
+        )
+    )
+
+    assert failure is None
+    assert pending_reply is not None
+    assert stored is True
+    assert order == [
+        "favorability",
+        "recent_context",
+        "segment",
+        "decision_observe",
+    ], "后置动作必须按固定顺序执行（确认由租约 fake 单独记录）"
+    lease = reservation_svc.last_lease
+    assert lease is not None
+    assert lease.confirmed is True
+
+    # 近期上下文：优先使用平台返回的 message_id
+    assert len(redis.pushed_messages) == 1
+    pushed = redis.pushed_messages[0]
+    assert pushed.message_id == "platform-42"
+    assert pushed.is_bot is True
+    assert pushed.content == "后置动作回复"
+    assert pushed.group_id == "group-actions"
+    assert pushed.user_id == "bot"
+
+    # 好感度：触发用户 + 增量，且不传 operation_id
+    assert user_data.calls == [("user-42", 5)]
+
+    # 群对话片段：事件键 reply:{group}:{trigger_message}
+    assert orchestrator.calls == [
+        {
+            "group_id": "group-actions",
+            "trigger_message_id": "msg-actions",
+            "body": "后置动作回复",
+            "timestamp": pending_reply.reply_timestamp,
+            "role_name": "小鞠",
+            "references": ("quoted-9",),
+        }
+    ]
+
+    # 判定观测：真实平台消息 ID 与 tz-aware 送达时间
+    assert len(observed) == 1
+    call = observed[0]
+    assert call["platform_message_id"] == "platform-42"
+    assert call["bot_self_id"] == "bot-1"
+    assert call["adapter_name"] == "OneBot V11"
+    assert call["group_id"] == "group-actions"
+    assert call["reply_content"] == "后置动作回复"
+    delivered_at = call["delivered_at"]
+    assert isinstance(delivered_at, datetime)
+    assert delivered_at.utcoffset() is not None, "送达时间必须是 tz-aware datetime"
+
+
+def test_recent_context_falls_back_to_synthetic_message_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """平台未返回 message_id 时回退为 ``bot_{trigger_message_id}``。"""
+    redis = _FakeRedisForDebug()
+    handler = _make_post_action_handler(
+        monkeypatch, redis=redis, orchestrator=_RecordingOrchestrator()
+    )
+    send = _SendRecorder(platform_message_id=None)
+
+    asyncio.run(_run_post_action_attempt(handler, send=send))
+
+    assert len(redis.pushed_messages) == 1
+    assert redis.pushed_messages[0].message_id == "bot_msg-actions"
+
+
+def test_post_action_failure_in_one_step_does_not_block_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """单项后置动作失败不阻断其余项，也不回头上报发送失败。"""
+    redis = _FakeRedisForDebug()
+
+    async def _failing_push(_group_id: str, _message: MessageSchema) -> None:
+        msg = "近期上下文写入失败"
+        raise RuntimeError(msg)
+
+    redis.push_message = _failing_push  # type: ignore[method-assign]
+    orchestrator = _RecordingOrchestrator()
+    observed: list[dict[str, object]] = []
+    handler = _make_post_action_handler(
+        monkeypatch, redis=redis, orchestrator=orchestrator, observed=observed
+    )
+    send = _SendRecorder(platform_message_id="platform-7")
+
+    pending_reply, _stored, failure = asyncio.run(
+        _run_post_action_attempt(handler, send=send)
+    )
+
+    assert failure is None, "后置动作失败不得转成发送失败"
+    assert pending_reply is not None
+    # 近期上下文失败后，好感度、片段与判定观测仍然完成
+    assert handler._conversation_flush is orchestrator
+    assert len(orchestrator.calls) == 1
+    assert len(observed) == 1
+
+
+def test_post_action_segment_and_observe_failures_are_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """片段并入与判定观测各自失败时互不影响，也不上报发送失败。"""
+    redis = _FakeRedisForDebug()
+    orchestrator = _RecordingOrchestrator(error=RuntimeError("片段写入失败"))
+    handler = _make_post_action_handler(
+        monkeypatch, redis=redis, orchestrator=orchestrator
+    )
+
+    async def _failing_observe(**_kwargs: object) -> None:
+        msg = "判定观测失败"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(
+        _decision_module(), "observe_delivered_reply", _failing_observe
+    )
+    send = _SendRecorder(platform_message_id="platform-8")
+
+    pending_reply, _stored, failure = asyncio.run(
+        _run_post_action_attempt(handler, send=send)
+    )
+
+    assert failure is None
+    assert pending_reply is not None
+    assert len(redis.pushed_messages) == 1
+    assert len(orchestrator.calls) == 1
+
+
+def test_proactive_confirm_failure_does_not_block_other_post_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """预占确认失败只记日志：好感度与回复历史仍然尽力完成。"""
+    redis = _FakeRedisForDebug()
+    orchestrator = _RecordingOrchestrator()
+    reservation_svc = _FakeProactiveReservation(
+        confirm_error=RuntimeError("确认失败")
+    )
+    handler = _make_post_action_handler(
+        monkeypatch,
+        redis=redis,
+        orchestrator=orchestrator,
+        reservation=reservation_svc,
+    )
+    send = _SendRecorder(platform_message_id="platform-9")
+
+    pending_reply, _stored, failure = asyncio.run(
+        _run_post_action_attempt(handler, send=send)
+    )
+
+    assert failure is None
+    assert pending_reply is not None
+    assert len(redis.pushed_messages) == 1
+    assert len(orchestrator.calls) == 1
+    lease = reservation_svc.last_lease
+    assert lease is not None
+    assert lease.confirmed is False, "确认失败时不得标记为已确认"
+
+
+def test_cancelled_error_during_post_action_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """后置动作里的 ``CancelledError`` 原样传播，不被吞成普通失败。"""
+    redis = _FakeRedisForDebug()
+
+    async def _cancelled_push(_group_id: str, _message: MessageSchema) -> None:
+        raise asyncio.CancelledError
+
+    redis.push_message = _cancelled_push  # type: ignore[method-assign]
+    handler = _make_post_action_handler(
+        monkeypatch, redis=redis, orchestrator=_RecordingOrchestrator()
+    )
+    send = _SendRecorder(platform_message_id="platform-10")
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(_run_post_action_attempt(handler, send=send))
 
 
 def test_pending_reply_does_not_retain_reaction_callback(

@@ -1,16 +1,15 @@
 """TSK-231 管理面群目标准入验收共享基础设施（测试专用，不承载生产语义）。
 
-本模块承载把真实管理 Router（reply_fulfillment / announce）装配为可测
-FastAPI 应用所需的确定性依赖与 fake，并在内存中安装脚本化 ``adjudicate``
-（复用聊天验收的 ScriptedAdjudicate）。旧记忆与 dead-letter 管理面已随
-TSK-197 退役，这里只保留仍存在的履约与公告验收依赖。
+本模块承载把真实管理 Router（announce）装配为可测 FastAPI 应用所需的
+确定性依赖与 fake，并在内存中安装脚本化 ``adjudicate``（复用聊天验收的
+ScriptedAdjudicate）。旧记忆与 dead-letter 管理面已随 TSK-197 退役，回复
+履约对账管理面已随 TSK-227 退役，这里只保留仍存在的公告验收依赖。
 
 本模块不新增任何生产文件或生产改动，只提供测试专用 fake / 装配 / helper。
 """
 
 from __future__ import annotations
 
-from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from tests.group_admission.chat_admission_support import install_scripted_adjudicate
@@ -23,11 +22,6 @@ if TYPE_CHECKING:
 
 #: 管理凭据矩阵：资源读写 + 通配 SUPERUSER（只负责认证，不提供准入 bypass）。
 MANAGEMENT_CREDENTIALS: tuple[Mapping[str, object], ...] = (
-    {
-        "credential_id": "fulfillment-manager",
-        "token": "fulfillment-manage-token-00",
-        "permissions": ["reply_fulfillment:read", "reply_fulfillment:manage"],
-    },
     {
         "credential_id": "announce-operator",
         "token": "announce-send-token-000000",
@@ -74,104 +68,6 @@ def auth_headers(
     if request_id:
         headers["X-Request-ID"] = request_id
     return headers
-
-
-# ---------------------------------------------------------------------------
-# 回复履约运维 fake（对外部效果计数，供 admission 拦截后断言“未执行”）
-# ---------------------------------------------------------------------------
-def _fulfillment_detail(group_id: str = ALLOWED_GROUP_ID) -> dict[str, Any]:
-    return {
-        "fulfillment_id": "reply-target-0001",
-        "request_trace_id": "trace-safe-0001",
-        "trigger_message_id": "message-safe-0001",
-        "group_id": group_id,
-        "status": "pending_confirmation",
-        "reply_fingerprint": "a" * 64,
-        "prepared_at": "2026-08-11T00:00:00+00:00",
-        "send_started_at": "2026-08-11T00:00:01+00:00",
-        "delivered_at": None,
-        "platform_message_id": None,
-        "not_delivered_at": None,
-        "completed_at": None,
-        "commitments": [
-            {
-                "commitment_type": "favorability_adjustment",
-                "state": "FAILED",
-                "attempt_count": 3,
-                "next_retry_at": None,
-                "last_error_code": "service_unavailable",
-                "completed_at": None,
-            }
-        ],
-        "reply_target_message_id": "message-target-safe-0001",
-        "reply_content": "pending-body-canary-0001",
-    }
-
-
-class FakeOpsService:
-    """回复履约运维服务的受控替身；记录每次下游调用。"""
-
-    def __init__(self, *, group_id: str = ALLOWED_GROUP_ID) -> None:
-        self.group_id = group_id
-        self.detail: dict[str, Any] | None = _fulfillment_detail(group_id)
-        self.delivered_calls: list[tuple[str, str | None]] = []
-        self.not_delivered_calls: list[str] = []
-        self.resume_calls: list[tuple[str, str]] = []
-        self.list_calls: list[dict[str, Any]] = []
-        self.get_calls: list[str] = []
-
-    def _summary(self) -> dict[str, Any]:
-        assert self.detail is not None
-        summary = deepcopy(self.detail)
-        summary.pop("reply_target_message_id", None)
-        summary.pop("reply_content", None)
-        return summary
-
-    async def list_fulfillments(
-        self, *, status: str | None, limit: int, offset: int
-    ) -> dict[str, Any]:
-        self.list_calls.append({"status": status, "limit": limit, "offset": offset})
-        return {
-            "items": [self._summary()],
-            "total": 1,
-            "limit": limit,
-            "offset": offset,
-        }
-
-    async def get_fulfillment(self, fulfillment_id: str) -> dict[str, Any] | None:
-        self.get_calls.append(fulfillment_id)
-        return deepcopy(self.detail)
-
-    async def confirm_delivered(
-        self, fulfillment_id: str, *, platform_message_id: str | None
-    ) -> dict[str, Any]:
-        self.delivered_calls.append((fulfillment_id, platform_message_id))
-        return {
-            "fulfillment_id": fulfillment_id,
-            "status": "not_delivered_state_pending",
-            "idempotent_replay": False,
-            "platform_message_id": platform_message_id,
-        }
-
-    async def confirm_not_delivered(self, fulfillment_id: str) -> dict[str, Any]:
-        self.not_delivered_calls.append(fulfillment_id)
-        return {
-            "fulfillment_id": fulfillment_id,
-            "status": "not_delivered",
-            "idempotent_replay": False,
-            "reservation_released": True,
-        }
-
-    async def resume_commitment(
-        self, fulfillment_id: str, *, commitment_type: str
-    ) -> dict[str, Any]:
-        self.resume_calls.append((fulfillment_id, commitment_type))
-        return {
-            "fulfillment_id": fulfillment_id,
-            "status": "not_delivered",
-            "commitment_type": commitment_type,
-            "state": "PENDING",
-        }
 
 
 # ---------------------------------------------------------------------------

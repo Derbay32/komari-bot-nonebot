@@ -1,8 +1,9 @@
 """KomariChat 强类型配置 Schema 测试（KOMARIBOT-7 验收基线）。
 
-主动回复频控与 outbox 的 10 个活配置字段从 komari_memory_config 迁入
-komari_chat 自有强类型配置表 komari_chat_config；回复履约另有独立的回复
-时效字段。死字段 proactive_score_threshold 随批删除，不迁移。
+主动回复频控的 4 个活配置字段从 komari_memory_config 迁入 komari_chat
+自有强类型配置表 komari_chat_config。死字段 proactive_score_threshold 随批
+删除，不迁移；ADR-0026 / TSK-229 起 8 个 ``reply_fulfillment_*`` 字段及其
+时效 CHECK 一并退役，不再由本 Schema 声明。
 """
 
 from __future__ import annotations
@@ -27,28 +28,12 @@ EXPECTED_FIELD_DEFAULTS: dict[str, object] = {
     "proactive_cooldown": 300,
     "proactive_max_per_hour": 400,
     "proactive_reservation_ttl_seconds": 360,
-    "reply_fulfillment_worker_interval_seconds": 5,
-    "reply_fulfillment_batch_size": 20,
-    "reply_fulfillment_lease_seconds": 120,
-    "reply_fulfillment_max_attempts": 20,
-    "reply_fulfillment_retry_base_seconds": 5,
-    "reply_fulfillment_retry_max_seconds": 3600,
-    "reply_fulfillment_tombstone_retention_days": 30,
-    "reply_fulfillment_freshness_seconds": 120,
 }
 
 EXPECTED_FIELD_BOUNDS: dict[str, tuple[int, int]] = {
     "proactive_cooldown": (5, 3600),
     "proactive_max_per_hour": (1, 800),
     "proactive_reservation_ttl_seconds": (30, 900),
-    "reply_fulfillment_worker_interval_seconds": (1, 300),
-    "reply_fulfillment_batch_size": (1, 200),
-    "reply_fulfillment_lease_seconds": (30, 900),
-    "reply_fulfillment_max_attempts": (1, 100),
-    "reply_fulfillment_retry_base_seconds": (1, 300),
-    "reply_fulfillment_retry_max_seconds": (1, 86_400),
-    "reply_fulfillment_tombstone_retention_days": (1, 365),
-    "reply_fulfillment_freshness_seconds": (30, 300),
 }
 
 # TSK-192：回复 Agent 执行预算字段（AC1/AC2）。
@@ -72,7 +57,7 @@ def test_config_schema_declares_typed_table_metadata() -> None:
 
 
 def test_config_schema_declares_immediate_default_apply_mode() -> None:
-    """频控/outbox 字段全部即时生效，模型级默认 apply_mode 为 immediate。"""
+    """频控字段全部即时生效，模型级默认 apply_mode 为 immediate。"""
     assert KomariChatConfigSchema.model_config.get("json_schema_extra") == {
         "default_apply_mode": "immediate"
     }
@@ -83,7 +68,7 @@ def test_config_schema_declares_immediate_default_apply_mode() -> None:
 
 
 def test_migrated_fields_expose_expected_defaults() -> None:
-    """10 个迁入字段的默认值与原 komari_memory_config 完全一致。"""
+    """4 个迁入的主动回复字段默认值与原 komari_memory_config 完全一致。"""
     config = KomariChatConfigSchema()
 
     assert set(EXPECTED_FIELD_DEFAULTS) <= set(KomariChatConfigSchema.model_fields)

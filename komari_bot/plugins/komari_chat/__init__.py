@@ -2,48 +2,21 @@
 
 import asyncio
 import uuid
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from types import SimpleNamespace
 from typing import Any, cast
 
-from nonebot import get_bots, get_driver, logger, on_message
+from nonebot import get_driver, logger, on_message
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
 from nonebot.plugin import PluginMetadata, require
 from nonebot.typing import T_State
 
-from komari_bot.db.orm_connection import get_shared_orm_connection_pool
-from komari_bot.decision.dispatch import DecisionDispatchUnavailableError
+from komari_bot.decision.dispatch import (
+    DecisionDispatch,
+    DecisionDispatchUnavailableError,
+)
 from komari_bot.onebot.onebot_rules import group_message_rule
-
-from .handlers.message_handler import (
-    DebugReplyResult,
-    MessageHandler,
-    PendingReply,
-    ReplyFailureInfo,
-)
-from .reply_fulfillment_ops_errors import (
-    ReplyFulfillmentOpsConflictError,
-    ReplyFulfillmentOpsNotFoundError,
-    ReplyFulfillmentOpsValidationError,
-)
-from .services import conversation_runtime
-from .services.admission_gate import effect_business_admitted
-from .services.conversation_flush import ConversationFlushOrchestrator
-from .services.conversation_segment_store import (
-    SEGMENT_SHUTDOWN_TIMEOUT_SECONDS,
-    ConversationSegmentStore,
-)
-from .services.proactive_reservation import ProactiveReservationService
-from .services.reply_delivery_onebot import DeliveryRequest, OneBotReplySender
-from .services.reply_fulfillment_ops import (
-    ReplyFulfillmentOpsService,
-    build_reply_fulfillment_ops_service,
-)
-from .services.reply_fulfillment_workflow import (
-    ReplyFulfillmentWorkflow,
-    ReplySender,
-    build_reply_fulfillment_workflow,
-)
 
 # 依赖插件
 require("embedding_provider")
@@ -57,36 +30,36 @@ require("group_admission")
 from komari_bot.plugins import komari_context as context_plugin
 from komari_bot.plugins import komari_memory as memory_plugin
 from komari_bot.plugins import user_ban as user_ban_plugin
-from komari_bot.plugins import user_data as user_data_plugin
 from komari_bot.plugins.group_admission import (
     AdmissionQualification,
     adjudicate,
 )
 from komari_bot.plugins.komari_chat.services.config_interface import get_config
-
-
-def _get_reply_fulfillment_config() -> Any:
-    """Read fulfillment policy from its chat config owner."""
-    config = get_config()
-    return SimpleNamespace(
-        proactive_cooldown=config.proactive_cooldown,
-        reply_fulfillment_lease_seconds=config.reply_fulfillment_lease_seconds,
-        reply_fulfillment_max_attempts=config.reply_fulfillment_max_attempts,
-        reply_fulfillment_retry_base_seconds=config.reply_fulfillment_retry_base_seconds,
-        reply_fulfillment_retry_max_seconds=config.reply_fulfillment_retry_max_seconds,
-        reply_fulfillment_batch_size=config.reply_fulfillment_batch_size,
-        reply_fulfillment_tombstone_retention_days=(
-            config.reply_fulfillment_tombstone_retention_days
-        ),
-        reply_fulfillment_freshness_seconds=(
-            config.reply_fulfillment_freshness_seconds
-        ),
-    )
-
-
 from komari_bot.plugins.komari_decision import (
     get_decision_dispatch,
     get_decision_engine,
+)
+
+# 本插件的处理器与服务会传递性 import 上述依赖插件（user_data、
+# komari_context 等），因此必须排在全部 ``require()`` 之后（ADR-0006）。
+from .handlers.message_handler import (
+    DebugReplyResult,
+    MessageHandler,
+    PendingReply,
+    ReplyFailureInfo,
+)
+from .services import conversation_runtime
+from .services.admission_gate import effect_business_admitted
+from .services.conversation_flush import ConversationFlushOrchestrator
+from .services.conversation_segment_store import (
+    SEGMENT_SHUTDOWN_TIMEOUT_SECONDS,
+    ConversationSegmentStore,
+)
+from .services.proactive_reservation import ProactiveReservationService
+from .services.reply_delivery_onebot import (
+    DeliveryRequest,
+    OneBotReplySender,
+    ReplyDeliveryResult,
 )
 
 __plugin_meta__ = PluginMetadata(
@@ -98,12 +71,6 @@ __plugin_meta__ = PluginMetadata(
 matcher = on_message(rule=group_message_rule(), priority=10, block=False)
 
 _handler: MessageHandler | None = None
-_handler_workflow: ReplyFulfillmentWorkflow | None = None
-_reply_fulfillment: ReplyFulfillmentWorkflow | None = None
-_reply_fulfillment_components: tuple[Any, Any] | None = None
-_reply_fulfillment_ops: ReplyFulfillmentOpsService | None = None
-_reply_fulfillment_ops_components: tuple[Any, Any] | None = None
-_reply_fulfillment_worker_task: asyncio.Task[None] | None = None
 
 
 class _ConversationFlushState:
@@ -132,26 +99,14 @@ def _resolve_runtime_components() -> tuple[Any, Any, Any] | None:
     return context_store, hindsight_memory, decision_engine
 
 
-def _resolve_fulfillment_components() -> tuple[Any, Any] | None:
-    """Resolve the fulfillment boundary without old-memory/decision readiness.
-
-    Fulfillment recovery and ops need only the context Redis store and the
-    nonebot-plugin-orm shared engine; the delivered-reply memory write goes
-    through the conversation segment buffer, not a live Hindsight caller.
-    """
-    context_store = context_plugin.get_context_store()
-    if context_store is None:
-        return None
-    return context_store, get_shared_orm_connection_pool()
-
-
-def _resolve_ops_components() -> tuple[Any, Any] | None:
-    """履约运维的窄运行时边界：只依赖 PostgreSQL 与 Redis。"""
-    return _resolve_fulfillment_components()
-
-
 def _get_or_build_handler() -> MessageHandler | None:
-    global _handler, _handler_workflow  # noqa: PLW0603
+    """构建/复用消息处理器（同一 Redis / Memory / 判定引擎组合只建一次）。
+
+    ADR-0026：处理器不再依赖回复履约工作流；主动回复预占服务由入口从同一
+    上下文 Redis 客户端直接构建，发送窄接缝在 ``handle_group_message`` 内
+    按当前 Bot 与事件注入。
+    """
+    global _handler  # noqa: PLW0603
 
     components = _resolve_runtime_components()
     if components is None:
@@ -162,110 +117,16 @@ def _get_or_build_handler() -> MessageHandler | None:
         and _handler.decision_engine is decision_engine
         and _handler.redis is redis
         and _handler.hindsight_memory is hindsight_memory
-        and _handler_workflow is _reply_fulfillment
-        and _reply_fulfillment is not None
     ):
         return _handler
 
-    workflow = _get_or_build_reply_fulfillment()
-    if workflow is None:
-        return None
-
-    if (
-        _handler is None
-        or _handler_workflow is not workflow
-        or _handler.decision_engine is not decision_engine
-        or _handler.redis is not redis
-        or _handler.hindsight_memory is not hindsight_memory
-    ):
-        _handler = MessageHandler(
-            redis=redis,
-            hindsight_memory=hindsight_memory,
-            reply_fulfillment=workflow,
-            proactive_reservation=workflow.proactive_reservation,
-            decision_engine=decision_engine,
-        )
-        _handler_workflow = workflow
+    _handler = MessageHandler(
+        redis=redis,
+        hindsight_memory=hindsight_memory,
+        proactive_reservation=ProactiveReservationService(redis.redis),
+        decision_engine=decision_engine,
+    )
     return _handler
-
-
-def _get_recovery_senders() -> dict[tuple[str, str], ReplySender]:
-    """按当前在线 Bot 建立恢复 sender 映射（精确身份匹配）。
-
-    恢复只允许冻结时的原 ``bot_self_id`` + ``adapter_name`` 精确匹配
-    的在线 Bot 领取；sender 直接使用 ``bot.call_api``，不依赖 matcher
-    的隐式事件上下文。
-    """
-    return {
-        (str(bot.self_id), str(bot.type)): cast("ReplySender", OneBotReplySender(bot))
-        for bot in get_bots().values()
-    }
-
-
-def _get_or_build_reply_fulfillment() -> ReplyFulfillmentWorkflow | None:
-    """构建并缓存回复履约工作流及其私有持久化 adapter。"""
-    global _reply_fulfillment, _reply_fulfillment_components  # noqa: PLW0603
-
-    components = _resolve_fulfillment_components()
-    if components is None:
-        return None
-    redis, pg_pool = components
-
-    current_components = _reply_fulfillment_components
-    same_components = current_components is not None and all(
-        current is actual
-        for current, actual in zip(current_components, components, strict=True)
-    )
-    if _reply_fulfillment is None or not same_components:
-        redis_client = redis.redis
-        proactive_reservation = ProactiveReservationService(redis_client)
-        _reply_fulfillment = build_reply_fulfillment_workflow(
-            pg_pool=pg_pool,
-            redis=redis,
-            proactive_reservation=proactive_reservation,
-            user_data=user_data_plugin,
-            config_getter=_get_reply_fulfillment_config,
-            recovery_senders_getter=_get_recovery_senders,
-            bots_provider=get_bots,
-            superusers_provider=_get_superusers,
-            conversation_orchestrator_getter=get_conversation_flush_orchestrator,
-        )
-        _reply_fulfillment_components = components
-    return _reply_fulfillment
-
-
-def _get_superusers() -> set[str]:
-    """当前配置声明的 SUPERUSERS（告警私聊收件人）。"""
-    return set(get_driver().config.superusers)
-
-
-def get_reply_fulfillment_ops_service() -> ReplyFulfillmentOpsService | None:
-    """顶层窄 seam：向管理插件提供履约运维服务，不暴露内部 adapter。
-
-    只操作新父子表（不读取旧 outbox、不做双读双写），也不启动或唤醒
-    任何 worker；只依赖 PostgreSQL 与 Redis，判定引擎故障不拖垮运维；
-    依赖未就绪时返回 None，由管理 API 翻译为 503。
-    """
-    global _reply_fulfillment_ops, _reply_fulfillment_ops_components  # noqa: PLW0603
-
-    components = _resolve_ops_components()
-    if components is None:
-        return None
-    redis, pg_pool = components
-
-    current_components = _reply_fulfillment_ops_components
-    same_components = current_components is not None and all(
-        current is actual
-        for current, actual in zip(current_components, components, strict=True)
-    )
-    if _reply_fulfillment_ops is None or not same_components:
-        redis_client = redis.redis
-        _reply_fulfillment_ops = build_reply_fulfillment_ops_service(
-            pg_pool=pg_pool,
-            redis_client=redis_client,
-        )
-        _reply_fulfillment_ops_components = components
-    return _reply_fulfillment_ops
 
 
 def get_conversation_flush_orchestrator() -> ConversationFlushOrchestrator | None:
@@ -341,48 +202,9 @@ async def _stop_conversation_flush_worker() -> None:
     )
 
 
-async def _reply_fulfillment_worker() -> None:
-    """周期恢复中断的回复履约：发送前恢复、承诺推进、告警与小时级清理。"""
-    while True:
-        try:
-            workflow = _get_or_build_reply_fulfillment()
-            if workflow is not None:
-                await workflow.recover_pending()
-            interval = get_config().reply_fulfillment_worker_interval_seconds
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("[KomariChat] 回复履约后台轮询失败")
-            interval = 5
-        await asyncio.sleep(max(1, interval))
-
-
-async def _start_reply_fulfillment_worker() -> None:
-    """启动单进程回复履约轮询任务。"""
-    global _reply_fulfillment_worker_task  # noqa: PLW0603
-    if _reply_fulfillment_worker_task is None or _reply_fulfillment_worker_task.done():
-        _reply_fulfillment_worker_task = asyncio.create_task(
-            _reply_fulfillment_worker()
-        )
-
-
-async def _stop_reply_fulfillment_worker() -> None:
-    """停止回复履约轮询任务并等待退出。"""
-    global _reply_fulfillment_worker_task  # noqa: PLW0603
-    task = _reply_fulfillment_worker_task
-    _reply_fulfillment_worker_task = None
-    if task is None:
-        return
-    task.cancel()
-    with suppress(asyncio.CancelledError):
-        await task
-
-
 driver = get_driver()
-driver.on_startup(_start_reply_fulfillment_worker)
 driver.on_startup(_start_conversation_flush_worker)
 driver.on_shutdown(_stop_conversation_flush_worker)
-driver.on_shutdown(_stop_reply_fulfillment_worker)
 
 
 async def _send_face_reaction(bot: Bot, event: GroupMessageEvent) -> None:
@@ -465,8 +287,106 @@ async def generate_debug_reply(
     )
 
 
+def _build_send_reply(
+    bot: Bot,
+) -> Callable[[PendingReply], Coroutine[Any, Any, ReplyDeliveryResult | None]]:
+    """构建本次分发的 OneBot 发送窄接缝（同步两态直发）。
+
+    接缝只做两件事：发送前按当前策略对该群做一次 BUSINESS 裁决（受限时
+    返回 ``None`` 表示安静丢弃，不发送、不复活），以及把载荷投影为发送
+    边界消费的最小请求。平台异常细节由 ``OneBotReplySender`` 翻译为两态
+    送达事实，不在接缝里旁路；发送载荷与引用目标全部投影自已生成回复，
+    不依赖 matcher 的隐式事件上下文。
+    """
+
+    async def _send_reply(
+        pending_reply: PendingReply,
+    ) -> ReplyDeliveryResult | None:
+        group_id = pending_reply.message.group_id
+        # TSK-225：chat.reply_send——群回复送达前按该群裁决；受限时安静丢弃。
+        if not effect_business_admitted(group_id=group_id):
+            return None
+        request = cast(
+            "DeliveryRequest",
+            SimpleNamespace(
+                group_id=group_id,
+                reply=pending_reply.reply,
+                reply_to_message_id=pending_reply.reply_to_message_id,
+            ),
+        )
+        return await OneBotReplySender(bot)(request)
+
+    return _send_reply
+
+
+async def _process_group_message(
+    handler: MessageHandler,
+    bot: Bot,
+    event: GroupMessageEvent,
+    *,
+    decision_dispatch: DecisionDispatch,
+    reply_allowed: bool,
+) -> PendingReply | None:
+    """调用消息处理器；未预期编排异常收敛为一次 process 阶段失败善后。
+
+    发送失败已在处理器内以 ``stage="deliver"`` 完成善后，能逃到这里的是
+    生成/发送之外未被隔离的编排异常，因此统一按 ``process`` 阶段上报一次。
+    """
+    try:
+        return await handler.process_message(
+            bot,
+            event,
+            on_reply_triggered=lambda: _send_face_reaction(bot, event),
+            decision_dispatch=decision_dispatch,
+            reply_allowed=reply_allowed,
+            send_reply=_build_send_reply(bot),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.exception("[KomariChat] 消息处理失败")
+        await handler.report_reply_failure(
+            bot=bot,
+            event=event,
+            failure=ReplyFailureInfo(
+                stage="process",
+                error_type=type(exc).__name__,
+                summary=str(exc),
+                request_trace_id=None,
+                reaction_sent=False,
+            ),
+            reason=None,
+        )
+        return None
+
+
+def _log_delivered_decision(
+    handler: MessageHandler,
+    pending_reply: PendingReply,
+) -> None:
+    """输出已送达回复的判定日志（尽力而为，不回流到失败善后）。
+
+    非 None 的 ``pending_reply`` 只会在同步发送与三项后置动作全部成功之后
+    返回；此后的判定日志失败只记安全诊断，绝不调用
+    ``report_reply_failure``（那会把已送达误报为发送失败并二次发群）。
+    """
+    decision_payload = pending_reply.decision_payload
+    log_decision = getattr(handler, "_log_decision", None)
+    if decision_payload is None or not callable(log_decision):
+        return
+    try:
+        log_decision(decision_payload)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "[KomariChat] 判定日志输出失败，已忽略（回复已送达）: error={}",
+            type(exc).__name__,
+        )
+
+
 @matcher.handle()
-async def handle_group_message(  # noqa: PLR0911 - 每个入口门禁都是独立的安全停止
+async def handle_group_message(
     bot: Bot,
     event: GroupMessageEvent,
     state: T_State,
@@ -501,91 +421,18 @@ async def handle_group_message(  # noqa: PLR0911 - 每个入口门禁都是独�
         logger.error("[KomariChat] 用户封禁存储不可用，按故障关闭压制回复：{}", error)
         reply_allowed = False
 
-    pending_reply: PendingReply | None = None
-    try:
-        pending_reply = await handler.process_message(
-            bot,
-            event,
-            on_reply_triggered=lambda: _send_face_reaction(bot, event),
-            decision_dispatch=decision_dispatch,
-            reply_allowed=reply_allowed,
-        )
-        if pending_reply is None:
-            return
-
-        workflow = _get_or_build_reply_fulfillment()
-        if workflow is None:
-            msg = "KomariChat 回复履约工作流未初始化"
-            raise RuntimeError(msg)  # noqa: TRY301
-
-        async def _send_reply(actual_pending_reply: Any) -> object:
-            """用 OneBot 窄边界发送，统一富文本/纯文本降级与三态翻译。
-
-            发送载荷投影自履约冻结的群与引用目标，不依赖 matcher 的
-            隐式事件上下文；平台异常细节由边界翻译，不在此旁路。
-            TSK-225：chat.reply_send——群回复送达前按该群裁决；受限时安静
-            丢弃已准备回复（未送达身份/预占终止），不发送、不复活。
-            """
-            if not effect_business_admitted(
-                group_id=actual_pending_reply.message.group_id
-            ):
-                return None
-            request = cast(
-                "DeliveryRequest",
-                SimpleNamespace(
-                    group_id=actual_pending_reply.message.group_id,
-                    reply=actual_pending_reply.reply,
-                    reply_to_message_id=actual_pending_reply.reply_to_message_id,
-                ),
-            )
-            # 送达前一瞬再次按当前策略裁决（阶段屏障）；已准备载荷允许解码，
-            # 但受限时绝不真正发出不可逆群消息。
-            if not effect_business_admitted(
-                group_id=actual_pending_reply.message.group_id
-            ):
-                return None
-            return await OneBotReplySender(bot)(request)
-
-        fulfilled = await workflow.fulfill(
-            pending_reply,
-            send_reply=_send_reply,
-        )
-        if fulfilled is False:
-            return
-        decision_payload = getattr(pending_reply, "decision_payload", None)
-        log_decision = getattr(handler, "_log_decision", None)
-        if decision_payload is not None and callable(log_decision):
-            log_decision(decision_payload)
-    except Exception as exc:
-        logger.exception("[KomariChat] 消息处理失败")
-        # 失败善后：reaction_sent 以 PendingReply 字段为真源（生成前是否贴出表情）；
-        # 回复未送达时补发群内错误文本，所有未处理异常均通知 SUPERUSER
-        await handler.report_reply_failure(
-            bot=bot,
-            event=event,
-            failure=ReplyFailureInfo(
-                stage="deliver" if pending_reply is not None else "process",
-                error_type=type(exc).__name__,
-                summary=str(exc),
-                request_trace_id=(
-                    pending_reply.request_trace_id
-                    if pending_reply is not None
-                    else None
-                ),
-                reaction_sent=(
-                    pending_reply.reaction_sent if pending_reply is not None else False
-                ),
-            ),
-            reason=pending_reply.reason if pending_reply is not None else None,
-        )
+    pending_reply = await _process_group_message(
+        handler,
+        bot,
+        event,
+        decision_dispatch=decision_dispatch,
+        reply_allowed=reply_allowed,
+    )
+    if pending_reply is None:
+        return
+    _log_delivered_decision(handler, pending_reply)
 
 
 # 跨插件普通 import 只允许经本顶层暴露面（ADR-0006）：外部插件不得
 # import 任意 komari_chat.* 子模块。
-__all__ = [
-    "ReplyFulfillmentOpsConflictError",
-    "ReplyFulfillmentOpsNotFoundError",
-    "ReplyFulfillmentOpsValidationError",
-    "generate_debug_reply",
-    "get_reply_fulfillment_ops_service",
-]
+__all__ = ["generate_debug_reply"]

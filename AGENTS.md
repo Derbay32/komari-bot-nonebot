@@ -35,11 +35,12 @@ komari-bot/
 ├── Dockerfile / docker-compose.yml       # 容器化部署
 ├── .env / .env.dev / .env.prod           # 环境变量（SUPERUSERS, SENTRY_DSN 等）
 │
-├── migrations/                           # ★ Schema 唯一权威（Alembic 单基线版本链）
+├── migrations/                           # ★ Schema 唯一权威（Alembic 版本链：基线 + 向前迁移）
 │   ├── env.py                            #   合并 SQLModel.metadata + include_object 守卫
-│   ├── README.md                         #   单基线部署、0036 切标与 v1.3.2 离线搬运说明
+│   ├── README.md                         #   基线部署、0036 切标与 v1.3.2 离线搬运说明
 │   └── versions/
-│       └── 0001_v2_baseline.py           #   v2.0 最终态单基线（含全部现役表/索引/触发器/种子行）
+│       ├── 0001_v2_baseline.py           #   v2.0 最终态基线（含全部现役表/索引/触发器/种子行）
+│       └── 0002_remove_reply_fulfillment.py  # ADR-0026 删除回复履约表/列/约束
 │
 ├── komari_bot/                           # ★ 核心代码
 │   ├── core/                             # 核心启动与平台基础件（依赖 NoneBot 运行时）
@@ -66,7 +67,7 @@ komari-bot/
 │   │   ├── token_counter.py              #   估算 token 计数
 │   │   └── diagnostic_sanitizer.py       #   共享诊断脱敏（凭据与媒体载荷）
 │   ├── context/                          # 近期上下文 Redis 键与中性存储操作（不依赖插件）
-│   │   ├── redis_keys.py                 #   共享近期上下文/履约证据键
+│   │   ├── redis_keys.py                 #   共享近期上下文键
 │   │   └── redis_store.py                #   RecentContextStore + MessageSchema
 │   ├── config/                           # 强类型配置与 Prompt 存储共享件（加载器依赖 NoneBot 运行时）
 │   │   ├── embedding_config.py           #   Embedding dotenv 启动配置与调优参数合并
@@ -100,7 +101,7 @@ komari-bot/
 
 插件的 `require()` 声明就是硬依赖，修改前必须理解依赖链。
 
-跨插件 import 边界（ADR-0006）：`require()` 仅作依赖加载声明，实际引用一律走普通 import；import 只允许指向依赖插件的顶层包暴露面（`__all__`），禁止指向其内部子模块（`services` / `repositories` / `handlers` 等）。唯一豁免：管理插件 import 各插件配置 Schema 以注册管理资源。`komari_context` 是近期上下文与聊天履约证据 Redis 客户端以及共享会话身份/通知策略的唯一所有者，顶层暴露 `KomariContextConfigSchema` / `RecentContextStore` / `MessageSchema` / `get_context_config` / `get_context_store`；`komari_memory` 顶层只暴露 `KomariMemoryConfigSchema` / `HindsightMemoryService` / `HindsightRecallSession` / `HindsightRetainRequest` / `HindsightUnavailableError` / `get_hindsight_memory`；旧 `MemoryService` / `get_memory_service` / `get_plugin_manager` / `get_redis_manager` 已移除；共享 `retry_async` 位于 `komari_bot.core.retry`。komari_chat 经自有 `config_interface`、chat/context 配置与上述顶层暴露面读取配置和共享资源，不再读取 memory 配置，不属于管理插件豁免。详见 `docs/adr/0006-cross-plugin-top-level-imports-decision-contracts.md`。
+跨插件 import 边界（ADR-0006）：`require()` 仅作依赖加载声明，实际引用一律走普通 import；import 只允许指向依赖插件的顶层包暴露面（`__all__`），禁止指向其内部子模块（`services` / `repositories` / `handlers` 等）。唯一豁免：管理插件 import 各插件配置 Schema 以注册管理资源。`komari_context` 是近期上下文 Redis 客户端以及共享会话身份/通知策略的唯一所有者，顶层暴露 `KomariContextConfigSchema` / `RecentContextStore` / `MessageSchema` / `get_context_config` / `get_context_store`；`komari_memory` 顶层只暴露 `KomariMemoryConfigSchema` / `HindsightMemoryService` / `HindsightRecallSession` / `HindsightRetainRequest` / `HindsightUnavailableError` / `get_hindsight_memory`；旧 `MemoryService` / `get_memory_service` / `get_plugin_manager` / `get_redis_manager` 已移除；共享 `retry_async` 位于 `komari_bot.core.retry`。komari_chat 经自有 `config_interface`、chat/context 配置与上述顶层暴露面读取配置和共享资源，不再读取 memory 配置，不属于管理插件豁免。详见 `docs/adr/0006-cross-plugin-top-level-imports-decision-contracts.md`。
 
 ```
 基础服务层（被依赖，不应依赖业务插件）
@@ -141,11 +142,11 @@ komari-bot/
          │   └─ 技术失败 → 停止总结与聊天两条路径
          └─ 聊天入口 → 按需判定或复用结果
              ├─ 按保留用途交给既有消息保存流程
-             ├─ 检查 chat 封禁与既有回复履约身份
-             └─ 领取 chat 交接资格 → 读取记忆 → 生成回复 → 回复履约
+             ├─ 检查 chat 封禁
+             └─ 领取 chat 交接资格 → 读取记忆 → 生成回复 → 同步两态直发
                  ├─ DSH 聊天预设执行查询、好感度提案与最终回复提交
                  ├─ Python 校验候选结果
-                 └─ 确认送达后执行三项送达后承诺（含并入群对话片段）
+                 └─ 送达后尽力执行三项后置动作（含并入群对话片段）
 
 用户事件 → user_ban（run_preprocessor）
          ├─ SUPERUSER 或无可靠 QQ 号 → 直接放行
@@ -187,8 +188,8 @@ SUPERUSER 消息 → komari_debug（命令处理器）
 新安装的搜索与抓取均默认关闭。
 
 - **存储源**：业务插件动态配置统一存储在 PostgreSQL 强类型单行表 `komari_<插件>_config`（由 `0001_v2_baseline.py` 建表）；每张表固定主键 `id=1`、CAS 修订号 `revision`（写操作原子自增）、写入时间 `updated_at`（存储层显式赋值）；可扩展字段（列表/字典/嵌套配置）保留 JSONB 列
-- **聊天配置**：`komari_chat_config` 保存主动回复频控与回复履约策略。
-- 回复履约策略包括租约、批次、重试、新鲜度和墓碑保留。
+- **聊天配置**：`komari_chat_config` 保存主动回复频控策略。
+- ADR-0026 起 `reply_fulfillment_*` 配置族与时效 CHECK 已由迁移 `0002` 删除。
 - `komari_chat_config` 保存回复 Agent 预算（`agent_max_rounds` / `agent_max_tool_calls_per_round` / `agent_max_total_tool_calls`）。
 - `komari_chat_config` 保存 8 项 `vision_image_download_*` 安全预算。
 - 聊天配置继续拥有知识库开关与上下文预算。
@@ -197,7 +198,7 @@ SUPERUSER 消息 → komari_debug（命令处理器）
 - 模型连接、绑定与系统提示词统一归 DSH。
 - 知识与帮助的 `query_rewrite_rules` 字符串替换规则继续保留。
 - **上下文配置**：`komari_context_config` 保存 `redis_db`、`bot_nickname` 与 `error_notify_enabled`。
-- TSK-195 的回复履约不再读取全局互动开关。
+- TSK-195 起聊天链路不再读取全局互动开关。
 - TSK-197 已删除 `global_interaction_enabled` 与 `global_interaction_trigger_size`。
 - 聊天配置通过 `komari_chat/services/config_interface.py` 读取。
 - 上下文配置通过 `komari_context.get_context_config()` 读取。
@@ -304,7 +305,7 @@ DSH 将初始数据渲染为一条分区 user 消息。
 主请求、辅助请求和业务工具继续逐效果检查群准入。
 模型请求仅使用 DSH 内置的暂时性故障重试。
 单次请求最多尝试 3 次，外围不叠加重试。
-平台发送与送达后承诺继续归 Python 履约流程。
+平台发送与送达后三项后置动作继续归 Python 同步路径。
 
 ### 2.1 执行日志退役
 
@@ -350,7 +351,8 @@ debug 只返回安全结果，不保留逐轮明细或用量聚合。
 - **生命周期**：仅通过 NoneBot Driver 的 `on_startup` / `on_shutdown` 钩子初始化与关闭，不使用框架不会识别的模块魔术变量
 - **必需依赖**：用户数据不提供停用开关。
 - **失败边界**：好感度读取失败时，聊天停止回复。
-- **原子初始化**：表结构由 Alembic 基线 0001 统一管理（启动期与懒路径均无 DDL）；连接与引擎生命周期归 nonebot-plugin-orm 托管（`get_session`），Repository 单飞确认存储可连接，失败保持未初始化状态
+- **表结构**：`user_favorability` 由 `0001` 建表；ADR-0026 起下游幂等账本 `user_favorability_adjustment_ledger` 已由 `0002` 删除，`adjust_user_favorability` 不接受 `operation_id`，也没有按 operation 删除或定期清理入口。
+- **原子初始化**：表结构由 Alembic 迁移链统一管理（启动期与懒路径均无 DDL）；连接与引擎生命周期归 nonebot-plugin-orm 托管（`get_session`），Repository 单飞确认存储可连接，失败保持未初始化状态
 - **并发清理**：关闭流程与懒初始化共用初始化锁，先清空全局引用再关闭，避免继续分发正在关闭的实例
 
 ### 3.3 角色名绑定 (`character_binding`)
@@ -401,21 +403,18 @@ TSK-197 已物理删除旧四层运行代码、专用配置列与记忆总结 Pr
 - 失败按配置的恢复间隔做单飞重试；设置指纹变化允许立即重新探测。
 - 新任务仍会重新读取 bank；旧会话的迟到失败不能覆盖新指纹就绪状态。
 - TSK-225 起写入链路统一为群对话片段异步覆盖提交，不再有逐条 `candidate:` 或 `reply:<fulfillment_id>` 单条提交。
-- 已确认送达的角色回复经 `assistant_reply_history` 承诺并入发起群自己的对话片段，与用户消息合并为同一份可读对白。
-- 送达记忆不再单独成为子承诺；固定送达后承诺只有 `proactive_reply_confirmation` / `favorability_adjustment` / `assistant_reply_history` 三项。
+- 已确认送达的角色回复经送达后置动作并入发起群自己的对话片段，与用户消息合并为同一份可读对白。
+- ADR-0026 起送达后置动作只有三项，且全部在本次请求内尽力执行：主动回复频控确认（可选）、好感度调整、角色回复历史。
 - 片段提交携带 `komari-online-v2-` 文档身份、item 级 `update_mode="replace"`、`retain_async=True` 与显式 `context`。
 - 片段 `source_id` 为 `segment:<group_id>:<sha256(有序事件身份)>`，重放或重启续推得到同一文档身份。
 - `context` 文本由 `komari_chat` 构造并作为普通字段传入，`komari_memory` 不理解群号或角色名。
-- 只有 `DELIVERED` 父履约的执行器可以写入角色回复历史并触发片段并入。
-- 近期上下文写入成功后片段写入失败时，承诺按稳定码退避重试：近期上下文按 `operation_id` 幂等跳过，片段按 `reply:<fulfillment_id>` 幂等补写。
-- 片段写入失败绝不静默丢弃，也不撤销已确认送达事实。
+- 只有平台发送返回 `delivered` 时才写入角色回复历史并触发片段并入。
+- 近期上下文与片段写入各自独立捕获异常：任一失败只记日志，不撤销已确认送达事实，也不重发平台内容。
+- 片段写入失败绝不静默丢弃；已封口片段留在 Redis 由刷盘编排器按指数退避续推。
 - `document_conflict` 与非法载荷由刷盘编排器永久丢弃并继续推进后续片段；其余错误按指数退避保留队头。
 - 好感度与角色回复历史保持独立执行。
 - 角色回复历史继续向判定引擎报告已送达事实。
-- 承诺重试与运维续跑不重发平台内容。
-- 迁移 `0029` 拒绝存在未完成旧父履约的数据库。
-- 切换前必须完成旧已送达义务。
-- 未知送达必须通过既有授权运维流程对账。
+- 送达后置动作不重试、不补发，也没有运维续跑入口。
 - 关闭只关闭自有客户端与在途会话；不关闭 Redis 或共享 ORM。
 - 聊天只执行一次自动召回；模型工具 `recall_memory` 复用同一会话。
 - 召回失败停止本次回复；空召回是成功。
@@ -574,33 +573,30 @@ System One 不提供人为停用开关。
 
 ### 6. 聊天处理器拆解 (`komari_chat`)
 
-`message_handler.py` 分离上下文读取与回复生成。
-`reply_fulfillment_workflow.py` 管理平台发送与送达后承诺。
+`message_handler.py` 分离上下文读取、回复生成与同步直发。
+`services/reply_delivery_onebot.py` 的 `OneBotReplySender` 只返回两态送达事实。
 
 - `_read_buffers()` 读取同群近期消息缓冲。
-- 同群缓冲包含已确认送达的角色回复。
+- 同群缓冲包含已送达的角色回复。
 - `store_current` 控制当前消息入缓冲。
 - `_generate_reply_core()` 执行读取与生成，不执行记忆写入。
 - 生成结果不再冻结任何远端记忆目标指纹；角色回复经群对话片段写入。
 - 生成核心只向 DSH 提交结构化数据。
-- `fulfill()` 在发送前冻结父身份与适用承诺。
-- 发送前登记 `mark_send_started()`。
-- 平台发送结果落为 `DELIVERED`、`PENDING_CONFIRMATION` 或 `NOT_DELIVERED`。
-- 仅 `DELIVERED` 父履约允许执行送达后承诺。
-- 固定送达后承诺只有三项：主动回复确认（可选）、好感度调整、角色回复历史。
-- 存在主动回复预占时，追加主动回复确认承诺。
-- 每项承诺维护独立的尝试、退避与完成状态。
-- 全部适用承诺完成后，父履约才能完成。
-- 发送开始后结果未知时，父履约保持待确认。
-- 未送达与待确认回复绝不写入近期上下文，也绝不进入群对话片段。
-- 角色回复历史的冻结载荷携带可选 `reply_to_message_id` 最小引用提示；存量缺失该字段的载荷按 `None` 执行。
-- 承诺重试与运维续跑不重发平台内容。
-- `_attempt_reply()` 不执行送达后承诺。
+- `process_message()` 在一次请求内完成生成 → 发送 → 后置动作，共享同一个预占租约作用域。
+- 发送窄接缝 `_build_send_reply()` 先做一次 `effect_business_admitted(group_id=…)`，受限时安静丢弃。
+- 平台发送结果是两态：`delivered` 或 `not_delivered`；不存在待确认中间态。
+- `ActionFailed` 时降级为纯文本重试一次；纯文本成功仍记 `delivered`。
+- `TimeoutError` / `NetworkError` / 其他异常一律 `not_delivered`，不做乐观写入。
+- `not_delivered` 回复绝不写入近期上下文，也绝不进入群对话片段。
+- 送达后置动作只有三项，按固定顺序在本次请求内尽力执行：主动回复频控确认（有预占时）、好感度调整（`favorability_delta` 非空时）、角色回复历史。
+- `_run_post_actions()` 三项各自独立 `try/except`，单项失败只记日志，绝不回头计为发送失败。
+- 角色回复历史携带可选 `reply_to_message_id` 最小引用提示。
+- 送达后置动作不重试、不补发，也没有运维续跑入口。
 
 表情反应与失败通知契约：
 - 表情反应在 `_attempt_reply()` 内、调用 `_generate_reply_core()` 之前以 `asyncio.create_task` fire-and-forget 派发（任务引用挂 `self._reaction_tasks` 防 GC），提示“正在生成”；`commit_delivered_reply()` 不再触发表情，送达后不撤下。
 - `_attempt_reply()` 返回 `(PendingReply | None, stored, ReplyFailureInfo | None)`；生成失败（异常、空回复、delta 缺失、预占租约丢失）转为 `ReplyFailureInfo` 而非上抛（CancelledError 除外）；频控冷却/超限/重复等正常控制流返回 `(None, False, None)` 不通知。
-- 失败分流边界是“是否贴过表情”：`report_reply_failure()` 在 `reaction_sent=True` 时以 reply 段引用原消息补发群内固定错误文本，并向 SUPERUSERS 私聊极简诊断卡（trace/群号/触发原因/阶段/异常类型+一行摘要）；Redis key `komari_chat:error_notify:{group_id}:{error_type}` SET NX EX 300 去重，Redis 异常降级照常通知；`komari_context.error_notify_enabled=false` 仅静默通知，不影响群内错误文本；实现位于 `services/error_notify.py`，善后方法自身绝不抛出。
+- 失败分流边界是“是否贴过表情”：`report_reply_failure()` 在 `reaction_sent=True` 时以 reply 段引用原消息补发群内固定错误文本，并向 SUPERUSERS 私聊极简诊断卡（trace/群号/触发原因/阶段/异常类型+一行摘要）；Redis key `komari_chat:error_notify:{group_id}:{error_type}` SET NX EX 300 去重，Redis 异常降级照常通知；`komari_context.error_notify_enabled=false` 仅静默通知，不影响群内错误文本；实现位于 `handlers/message_handler.py::MessageHandler.report_reply_failure`，善后方法自身绝不抛出。
 
 主动回复频控契约：
 - 非强制回复在生成前调用 Redis Lua 原子预占，同时检查冷却、最近一小时已确认名额与生成中名额；预占 ID 使用平台消息 ID，重复投递不会重复生成。
@@ -616,7 +612,7 @@ System One 不提供人为停用开关。
 渲染按 `TZ` 环境变量输出本地带时区时间，正文/称呼/摘录中的换行一律转义为字面 `\n` 并剔除 NUL（行数恒等于条目数），请求 `timestamp` 锚定片段末条发言，`source_id` 为 `segment:<group_id>:<sha256(有序事件身份)>`。
 编排器先按时间封口，再按群串行提交队头：24 小时过期丢弃、提交前复查 `effect_business_admitted`（受限即原子清空整群缓冲）、`open_session()` 现取 `target_fingerprint` 动态绑定、`retain(submission_guard=实时准入)`；`document_conflict`/载荷非法丢弃并推进，其余非永久 `HindsightUnavailableError` 与传输异常按指数退避保留队头保序。
 诊断只记录错误码、群号哈希与片段标识哈希，绝不记录正文或凭据。
-插件入口与 `_reply_fulfillment_worker` 并列注册后台循环；关闭时先停循环，再 `shutdown_flush(timeout_seconds=5.0)` 强制封口并尽力刷盘，预算耗尽时已封口片段留在 Redis，下次启动自动续推。
+插件入口只注册片段刷盘后台循环（ADR-0026 起不再有履约 worker）；关闭时先停循环，再 `shutdown_flush(timeout_seconds=5.0)` 强制封口并尽力刷盘，预算耗尽时已封口片段留在 Redis，下次启动自动续推。
 聊天入口（TSK-224/225）只经 `conversation_runtime.get_conversation_flush_orchestrator()` 取编排器并调用 `append_group_message` / `append_assistant_reply` / `notify`；未就绪返回 `None` 时视为本次不入缓冲，不得当成失败。
 
 `process_message(..., reply_allowed=False)` 用于 chat 封禁：保留原消息的判定和缓冲写入，但在 `_attempt_reply()` 前返回，并记录 `blocked_by_user_ban`。
@@ -739,6 +735,7 @@ poetry run python -m komari_bot.db.orm_bootstrap check
 
 # 既有 2.0.0-rc.1 (0036) 内测库核对结构后切标到 0001（切勿重跑 0001 建表）
 poetry run python -m komari_bot.db.orm_bootstrap stamp 0001
+poetry run python -m komari_bot.db.orm_bootstrap upgrade head
 poetry run python -m komari_bot.db.orm_bootstrap check
 
 # v1.3.2 停机大更：先对全新目标库执行 upgrade head，再只读搬运核心业务数据
@@ -807,4 +804,4 @@ KOMARI_TEST_POSTGRES_URL=postgresql+asyncpg://user:pass@host:5432/komari_bot_tes
 
 ---
 
-*本文件由 AI 生成于 2026-04-26，最后更新于 v2.0 单基线迁移整合（TSK-215 / ADR-0021）。发现不一致请以实际代码为准并更新本文档。*
+*本文件由 AI 生成于 2026-04-26，最后更新于 TSK-229（ADR-0026 回复履约退役收尾：配置、user_data 幂等账本、上下文证据键、迁移 0002 与文档同步）。发现不一致请以实际代码为准并更新本文档。*

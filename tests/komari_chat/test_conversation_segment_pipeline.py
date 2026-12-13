@@ -182,13 +182,13 @@ async def test_member_and_assistant_entries_are_idempotent_by_canonical_identity
     duplicate = await _append_member(pipeline, 1, body="重复投递")
     role = await pipeline.orchestrator.append_assistant_reply(
         group_id=GROUP,
-        fulfillment_id="reply-" + "c" * 64,
+        trigger_message_id="msg-c",
         body="嗯",
         timestamp=NOW + 5,
     )
     role_duplicate = await pipeline.orchestrator.append_assistant_reply(
         group_id=GROUP,
-        fulfillment_id="reply-" + "c" * 64,
+        trigger_message_id="msg-c",
         body="重复投递",
         timestamp=NOW + 6,
     )
@@ -280,7 +280,7 @@ async def test_backdated_delayed_reply_never_seals_the_active_window_early(
     pipeline.advance(60)
     await pipeline.orchestrator.append_assistant_reply(
         group_id=GROUP,
-        fulfillment_id="reply-" + "e" * 64,
+        trigger_message_id="msg-e",
         body="补写的回复",
         timestamp=NOW - 600,
     )
@@ -302,7 +302,7 @@ async def test_backdated_reply_opening_a_new_window_never_seals_by_residence(
     """35 分钟前生成的延迟回复开新窗口时，驻留时限从当前时刻起算。"""
     await pipeline.orchestrator.append_assistant_reply(
         group_id=GROUP,
-        fulfillment_id="reply-" + "f" * 64,
+        trigger_message_id="msg-f",
         body="补写的回复",
         timestamp=NOW - 2100,
     )
@@ -417,7 +417,7 @@ async def test_group_role_name_wins_over_nickname_and_role_reply_is_labelled(
     )
     await pipeline.orchestrator.append_assistant_reply(
         group_id=GROUP,
-        fulfillment_id="reply-" + "d" * 64,
+        trigger_message_id="msg-d",
         body="我在",
         timestamp=NOW + 2,
     )

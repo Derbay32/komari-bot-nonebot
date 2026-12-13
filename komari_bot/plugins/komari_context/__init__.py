@@ -18,7 +18,7 @@ from .config_schema import KomariContextConfigSchema
 
 __plugin_meta__ = PluginMetadata(
     name="小鞠上下文",
-    description="最近聊天上下文与聊天履约证据的 Redis 资源所有权",
+    description="最近聊天上下文的 Redis 资源所有权",
     usage="自动运行，无需命令",
 )
 

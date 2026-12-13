@@ -126,8 +126,13 @@ def _carrier() -> SimpleNamespace:
 async def test_reply_send_restricted_blocks_outbound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """发送前群准入受限：入口发送窄接缝安静丢弃，绝不发出群消息。
+
+    ADR-0026 后入口把「发送前逐效果裁决 + 两态发送」封装成一个窄接缝交给
+    消息处理器；本用例驱动真实入口与该接缝，断言受限时不发送、不误报失败。
+    """
     s = ScriptedAdjudicate("admitted")
-    s.set_sequence("admitted", "restricted")  # provider admitted, send restricted
+    s.set_sequence("admitted", "restricted")  # 入口门禁 admitted, 发送 restricted
     install_scripted_adjudicate(monkeypatch, s)
     mod = _fresh_chat_module(monkeypatch)
     monkeypatch.setattr(
@@ -157,25 +162,30 @@ async def test_reply_send_restricted_blocks_outbound(
         raising=False,
     )
     sent: list[str] = []
-    reached = SimpleNamespace(process=False, fulfill=0, send_callback=0)
+    reached = SimpleNamespace(process=False, send_callback=0, delivered=None)
     carrier = _carrier()
 
     class _Sender:
         def __init__(self, bot: object) -> None:
             self.bot = bot
 
-        async def __call__(self, _req: object) -> None:
+        async def __call__(self, _req: object) -> object:
             sent.append("sent")
+            return SimpleNamespace(state="delivered", platform_message_id="1")
 
     class _Handler:
         async def process_message(
             self, _bot: object, _event: object, **kw: object
         ) -> Any:
             del _bot, _event
-            # 入口编排确实把本次分发的载体交给了消息处理器。
+            # 入口编排确实把本次分发的载体与发送窄接缝交给了消息处理器。
             assert kw.get("decision_dispatch") is carrier
             reached.process = True
-            return _pending()
+            send_reply = cast("Any", kw.get("send_reply"))
+            assert send_reply is not None, "入口未注入发送窄接缝"
+            reached.send_callback += 1
+            reached.delivered = await send_reply(_pending())
+            return None
 
         async def report_reply_failure(self, **kw: object) -> None:
             del kw
@@ -183,19 +193,7 @@ async def test_reply_send_restricted_blocks_outbound(
         def _log_decision(self, _obj: object = None) -> None:
             return None
 
-    class _Wf:
-        async def fulfill(self, reply: object, **kw: object) -> bool:
-            reached.fulfill += 1
-            sr = cast("Any", kw.get("send_reply"))
-            if sr is not None:
-                reached.send_callback += 1
-                await sr(reply)
-            return True
-
     monkeypatch.setattr(mod, "_get_or_build_handler", lambda: _Handler(), raising=False)
-    monkeypatch.setattr(
-        mod, "_get_or_build_reply_fulfillment", lambda: _Wf(), raising=False
-    )
     monkeypatch.setattr(mod, "OneBotReplySender", _Sender, raising=False)
     monkeypatch.setattr(
         mod, "get_decision_dispatch", lambda *_a, **_kw: carrier, raising=False
@@ -205,9 +203,9 @@ async def test_reply_send_restricted_blocks_outbound(
     await mod.handle_group_message(bot, event, {})
     # 不空转证明：入口处理与发送回调确实都走到了，才断言发送被受限拦截。
     assert reached.process is True, "入口未到达消息处理（用例空转）"
-    assert reached.fulfill == 1, "履约未接过一次回复（用例空转）"
-    assert reached.send_callback == 1, "发送回调未被执行（用例空转）"
+    assert reached.send_callback == 1, "发送窄接缝未被调用（用例空转）"
     assert s.calls != [], "reply_send 前未裁决"
+    assert reached.delivered is None, "受限时接缝必须返回 None（安静丢弃）"
     assert sent == [], "受限下仍执行群回复 send/write"
 
 

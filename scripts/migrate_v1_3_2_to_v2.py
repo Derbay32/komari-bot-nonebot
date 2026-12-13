@@ -1,11 +1,11 @@
-"""将 v1.3.2 PostgreSQL 业务数据只读离线搬运至 v2.0.0（0001 基线）目标库。
+"""将 v1.3.2 PostgreSQL 业务数据只读离线搬运至 v2.0.0（迁移 head ``0002``）目标库。
 
 本脚本不导入任何 ``komari_bot`` 运行时插件代码，直接通过源库与目标库 DSN
 连接 PostgreSQL：
 
 - 对 ``v1.3.2`` 源库全程开启 ``READ ONLY`` 事务，确保源库不被任何写入或 DDL 触碰；
-- 对目标库执行 ``0001`` 单基线前置校验；
-- 搬运核心业务数据：``user_favorability``（及兼容账本）、``komari_knowledge``
+- 对目标库执行迁移 head（``0002``）前置校验；
+- 搬运核心业务数据：``user_favorability``、``komari_knowledge``
   （向量置空并推进序列）、``komari_user_bans``（及缓存状态与通知 outbox）、
   以及可选的 ``komari_help`` 手工条目（自动生成条目跳过，缺表时平滑跳过）；
 - 不搬运旧 JSONB 配置与旧 Prompt；支持默认 ``--dry-run`` 与显式 ``--apply``，
@@ -29,10 +29,11 @@ import asyncpg
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-REQUIRED_BASELINE_REVISION = "0001"
+#: 目标库必须已迁移到的 head。``0001`` 建基线，``0002`` 按 ADR-0026 删除
+#: 回复履约表与好感度幂等账本，因此 ``upgrade head`` 的全新目标库停在 ``0002``。
+REQUIRED_TARGET_REVISION = "0002"
 TARGET_REQUIRED_TABLES: tuple[str, ...] = (
     "user_favorability",
-    "user_favorability_adjustment_ledger",
     "komari_knowledge",
     "komari_user_bans",
     "komari_user_ban_cache_state",
@@ -113,7 +114,10 @@ async def _table_columns(conn: asyncpg.Connection, table_name: str) -> set[str]:
 
 async def _validate_target_ready(dst_conn: asyncpg.Connection) -> None:
     if not await _table_exists(dst_conn, "alembic_version"):
-        msg = "目标库未初始化 alembic_version，请先执行 0001 单基线迁移 upgrade head"
+        msg = (
+            "目标库未初始化 alembic_version，"
+            f"请先执行 orm_bootstrap upgrade head（{REQUIRED_TARGET_REVISION}）"
+        )
         raise MigrationPreflightError(msg)
 
     versions = [
@@ -122,9 +126,9 @@ async def _validate_target_ready(dst_conn: asyncpg.Connection) -> None:
             "SELECT version_num FROM alembic_version ORDER BY version_num"
         )
     ]
-    if versions != [REQUIRED_BASELINE_REVISION]:
+    if versions != [REQUIRED_TARGET_REVISION]:
         msg = (
-            f"目标库 Alembic 版本必须为 {REQUIRED_BASELINE_REVISION}，"
+            f"目标库 Alembic 版本必须为 {REQUIRED_TARGET_REVISION}，"
             f"当前实际版本: {versions}"
         )
         raise MigrationPreflightError(msg)
@@ -135,7 +139,7 @@ async def _validate_target_ready(dst_conn: asyncpg.Connection) -> None:
         if not await _table_exists(dst_conn, table)
     ]
     if missing_tables:
-        msg = f"目标库缺少 0001 基线必需表: {', '.join(missing_tables)}"
+        msg = f"目标库缺少 v2.0 必需表: {', '.join(missing_tables)}"
         raise MigrationPreflightError(msg)
 
 
@@ -211,74 +215,6 @@ async def _migrate_user_favorability(
             "VALUES ($1, $2, $3) "
             "ON CONFLICT (user_id) DO NOTHING "
             "RETURNING user_id"
-        ),
-        rows=params,
-    )
-    return TableMigrationSummary(
-        status="migrated" if apply else "dry_run_ready",
-        source_rows=len(rows),
-        eligible_rows=len(rows),
-        planned_insert_rows=len(params),
-        inserted_rows=inserted,
-        skipped_existing_rows=len(rows) - len(params),
-    )
-
-
-async def _migrate_favorability_ledger(
-    src_conn: asyncpg.Connection,
-    dst_conn: asyncpg.Connection,
-    *,
-    apply: bool,
-) -> TableMigrationSummary:
-    table = "user_favorability_adjustment_ledger"
-    if not await _table_exists(src_conn, table):
-        return TableMigrationSummary(status="skipped_missing_source_table")
-
-    required = {
-        "operation_id",
-        "user_id",
-        "requested_delta",
-        "before_value",
-        "after_value",
-        "result_updated_at",
-        "created_at",
-    }
-    cols = await _table_columns(src_conn, table)
-    if not required.issubset(cols):
-        return TableMigrationSummary(status="skipped_incompatible_schema")
-
-    rows = await src_conn.fetch(
-        "SELECT operation_id, user_id, requested_delta, before_value, "
-        "after_value, result_updated_at, created_at "
-        f"FROM {table} ORDER BY created_at, operation_id"
-    )
-    existing_ids = {
-        str(row["operation_id"])
-        for row in await dst_conn.fetch(f"SELECT operation_id FROM {table}")
-    }
-    params = [
-        (
-            str(row["operation_id"]),
-            str(row["user_id"]),
-            int(row["requested_delta"]),
-            row["before_value"],
-            row["after_value"],
-            _ensure_utc(row["result_updated_at"]),
-            _ensure_utc(row["created_at"]),
-        )
-        for row in rows
-        if str(row["operation_id"]) not in existing_ids
-    ]
-    inserted = await _insert_rows(
-        dst_conn,
-        apply=apply,
-        sql=(
-            "INSERT INTO user_favorability_adjustment_ledger ("
-            "    operation_id, user_id, requested_delta, before_value, "
-            "    after_value, result_updated_at, created_at"
-            ") VALUES ($1, $2, $3, $4, $5, $6, $7) "
-            "ON CONFLICT (operation_id) DO NOTHING "
-            "RETURNING operation_id"
         ),
         rows=params,
     )
@@ -698,7 +634,7 @@ async def run_migration(
 
     return {
         "dry_run": not apply,
-        "target_revision": REQUIRED_BASELINE_REVISION,
+        "target_revision": REQUIRED_TARGET_REVISION,
         "excluded_legacy_assets": [
             "komari_plugin_configs",
             "komari_prompt_configs",
@@ -714,7 +650,6 @@ async def _execute_table_migrations(
     apply: bool,
 ) -> dict[str, TableMigrationSummary]:
     fav_summary = await _migrate_user_favorability(src_conn, dst_conn, apply=apply)
-    ledger_summary = await _migrate_favorability_ledger(src_conn, dst_conn, apply=apply)
     knowledge_summary = await _migrate_knowledge(src_conn, dst_conn, apply=apply)
     bans_summary = await _migrate_user_bans(src_conn, dst_conn, apply=apply)
     pending_bans = bans_summary.inserted_rows if apply else bans_summary.planned_insert_rows
@@ -728,7 +663,6 @@ async def _execute_table_migrations(
     help_summary = await _migrate_help_manual(src_conn, dst_conn, apply=apply)
     return {
         "user_favorability": fav_summary,
-        "user_favorability_adjustment_ledger": ledger_summary,
         "komari_knowledge": knowledge_summary,
         "komari_user_bans": bans_summary,
         "komari_user_ban_cache_state": ban_cache_summary,
@@ -757,7 +691,10 @@ def _format_human_report(report: dict[str, Any]) -> str:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="离线把 v1.3.2 核心业务数据只读搬运至 v2.0.0（0001）目标库"
+        description=(
+            "离线把 v1.3.2 核心业务数据只读搬运至 v2.0.0"
+            f"（迁移 head {REQUIRED_TARGET_REVISION}）目标库"
+        )
     )
     parser.add_argument(
         "--source-dsn",

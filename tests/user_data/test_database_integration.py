@@ -1,29 +1,30 @@
 """user_data ORM 仓储 PostgreSQL 集成测试（依赖已 alembic upgrade head 的 schema）。
 
 覆盖原 asyncpg fake 池单测的行为契约：首次读取建档、读取不覆盖既有值、
-set 的 before 语义与边界值、adjust 的钳制与账本、账本清理保留期、
-总用户数与未初始化保护。数据准备与清理走同一套 SQLModel 表模型，
-断言全部通过仓储公共接口。
+set 的 before 语义与边界值、adjust 的钳制与并发串行化、总用户数与未初始化
+保护。数据准备与清理走同一套 SQLModel 表模型，断言全部通过仓储公共接口。
+
+ADR-0026 / TSK-229 起 ``user_favorability_adjustment_ledger`` 随回复履约幂等
+账本删除，``adjust_user_favorability`` 不再接受 ``operation_id``；普通好感度
+读写语义保持不变。
 """
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import os
 from contextlib import suppress
-from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select
 
 from komari_bot.plugins.user_data.config_schema import DynamicConfigSchema
 from komari_bot.plugins.user_data.database import UserDataDB
-from komari_bot.plugins.user_data.orm_models import (
-    UserFavorabilityAdjustmentLedgerRow,
-    UserFavorabilityRow,
-)
+from komari_bot.plugins.user_data.orm_models import UserFavorabilityRow
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -85,22 +86,13 @@ async def _insert_rows(rows: list[object]) -> None:
         await session.close()
 
 
-async def _cleanup(user_ids: list[str], operation_ids: list[str] | None = None) -> None:
+async def _cleanup(user_ids: list[str]) -> None:
     session = _open_session()
     try:
         if user_ids:
             await session.execute(
                 delete(UserFavorabilityRow).where(
                     UserFavorabilityRow.__table__.c.user_id.in_(user_ids)
-                )
-            )
-        op_ids = operation_ids or []
-        if op_ids:
-            await session.execute(
-                delete(UserFavorabilityAdjustmentLedgerRow).where(
-                    UserFavorabilityAdjustmentLedgerRow.__table__.c.operation_id.in_(
-                        op_ids
-                    )
                 )
             )
         await session.commit()
@@ -302,97 +294,37 @@ async def test_adjust_clamps_at_floor_and_ceiling() -> None:
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
-async def test_adjust_duplicate_operation_reuses_stored_result_and_rejects_conflict() -> (
-    None
-):
+async def test_concurrent_adjustments_serialize_without_operation_id() -> None:
+    """并发 adjust 仍按行锁串行化；operation_id 幂等参数已删除。"""
     if not _same_database(POSTGRES_URL, _configured_database_url()):
         pytest.skip(
             "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
         )
     user_id = _make_user_id()
-    operation_id = f"op-{uuid4().hex}"
     await _reset_shared_orm_engine()
     try:
         database = _build_db(initial_favorability=100)
         await database.initialize()
 
-        first = await database.adjust_user_favorability(
-            user_id, 5, operation_id=operation_id
-        )
-        duplicate = await database.adjust_user_favorability(
-            user_id, 5, operation_id=operation_id
+        results = await asyncio.gather(
+            *(database.adjust_user_favorability(user_id, 7) for _ in range(5))
         )
 
-        assert first.before == duplicate.before == 100
-        assert first.after == duplicate.after == 105
-        assert await _fetch_score(user_id) == 105
-
-        with pytest.raises(ValueError, match="载荷冲突"):
-            await database.adjust_user_favorability(
-                user_id, 99, operation_id=operation_id
-            )
-        assert await _fetch_score(user_id) == 105
-
-        with pytest.raises(ValueError, match="不能为空"):
-            await database.adjust_user_favorability(user_id, 5, operation_id="  ")
+        assert [result.delta for result in results] == [7, 7, 7, 7, 7]
+        assert sorted(result.before for result in results) == [100, 107, 114, 121, 128]
+        assert await _fetch_score(user_id) == 135
     finally:
-        await _cleanup([user_id], [operation_id])
+        await _cleanup([user_id])
         await _reset_shared_orm_engine()
 
 
-@pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
-async def test_cleanup_ledger_removes_only_rows_older_than_retention() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
-    old_op = f"old-{uuid4().hex}"
-    new_op = f"new-{uuid4().hex}"
-    user_id = _make_user_id()
-    now = datetime.now(UTC)
-    await _reset_shared_orm_engine()
-    await _insert_rows(
-        [
-            UserFavorabilityAdjustmentLedgerRow(
-                operation_id=old_op,
-                user_id=user_id,
-                requested_delta=5,
-                created_at=now - timedelta(days=3),
-            ),
-            UserFavorabilityAdjustmentLedgerRow(
-                operation_id=new_op,
-                user_id=user_id,
-                requested_delta=5,
-                created_at=now,
-            ),
-        ]
-    )
-    try:
-        database = _build_db()
-        await database.initialize()
-
-        deleted = await database.cleanup_adjustment_ledger(retention_days=1)
-
-        assert deleted == 1
-        session = _open_session()
-        try:
-            remaining = (
-                await session.execute(
-                    select(func.count())
-                    .select_from(UserFavorabilityAdjustmentLedgerRow)
-                    .where(
-                        UserFavorabilityAdjustmentLedgerRow.__table__.c.user_id
-                        == user_id
-                    )
-                )
-            ).scalar_one()
-        finally:
-            await session.close()
-        assert remaining == 1
-    finally:
-        await _cleanup([user_id], [old_op, new_op])
-        await _reset_shared_orm_engine()
+async def test_adjust_no_longer_accepts_operation_id() -> None:
+    """ADR-0026：下游幂等账本删除后 adjust 不再接受 operation_id。"""
+    database = _build_db()
+    parameters = inspect.signature(database.adjust_user_favorability).parameters
+    assert "operation_id" not in parameters
+    assert list(parameters) == ["user_id", "delta"]
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
@@ -439,8 +371,6 @@ async def test_database_methods_raise_before_initialize() -> None:
             await database.set_user_favorability(user_id, 100)
         with pytest.raises(RuntimeError, match="UserDataDB 连接池未初始化"):
             await database.adjust_user_favorability(user_id, 5)
-        with pytest.raises(RuntimeError, match="UserDataDB 连接池未初始化"):
-            await database.cleanup_adjustment_ledger(retention_days=1)
         with pytest.raises(RuntimeError, match="UserDataDB 连接池未初始化"):
             await database.get_user_count()
     finally:

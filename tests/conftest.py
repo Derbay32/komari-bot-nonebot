@@ -293,19 +293,6 @@ class _DummyBindingManager:
 
 
 class _DummyChatPlugin:
-    class ReplyFulfillmentOpsConflictError(Exception):
-        pass
-
-    class ReplyFulfillmentOpsNotFoundError(Exception):
-        pass
-
-    class ReplyFulfillmentOpsValidationError(Exception):
-        pass
-
-    @staticmethod
-    def get_reply_fulfillment_ops_service() -> object | None:
-        return None
-
     @staticmethod
     async def generate_debug_reply(**kwargs: object) -> object:
         request_trace_id = kwargs.get("request_trace_id")
@@ -535,18 +522,6 @@ _inject_package_exports(
     "komari_chat",
     {
         "generate_debug_reply": _DummyChatPlugin.generate_debug_reply,
-        "get_reply_fulfillment_ops_service": (
-            _DummyChatPlugin.get_reply_fulfillment_ops_service
-        ),
-        "ReplyFulfillmentOpsConflictError": (
-            _DummyChatPlugin.ReplyFulfillmentOpsConflictError
-        ),
-        "ReplyFulfillmentOpsNotFoundError": (
-            _DummyChatPlugin.ReplyFulfillmentOpsNotFoundError
-        ),
-        "ReplyFulfillmentOpsValidationError": (
-            _DummyChatPlugin.ReplyFulfillmentOpsValidationError
-        ),
     },
 )
 

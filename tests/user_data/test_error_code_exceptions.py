@@ -1,17 +1,17 @@
 """TSK-112：user_data error_code 类属性异常类型验收测试。
 
 验收点：
-1. 顶层导出与类型契约：``UserDataUnavailableError`` /
-   ``FavorabilityIdempotencyConflictError`` 由 user_data 插件顶层导出并列入
-   ``__all__``，且在 ``database`` 模块中定义（顶层 re-export 同一类对象）；
-   isinstance 基类与类属性 ``error_code`` 符合约定（类上直接可取，不实例化）。
+1. 顶层导出与类型契约：``UserDataUnavailableError`` 由 user_data 插件顶层
+   导出并列入 ``__all__``，且在 ``database`` 模块中定义（顶层 re-export 同一
+   类对象）；isinstance 基类与类属性 ``error_code`` 符合约定（类上直接可取，
+   不实例化）。
 2. 未初始化路径行为：未初始化的 ``UserDataDB`` 经 ``_require_ready``（直接
    调用或任一公共入口）抛出 ``UserDataUnavailableError``，消息逐字为
    「UserDataDB 连接池未初始化」，兼容 ``RuntimeError``，实例
    ``error_code == "service_unavailable"``。
-3. 幂等冲突类型契约（无需数据库）：``FavorabilityIdempotencyConflictError``
-   实例是 ``ValueError``，``error_code == "idempotency_conflict"``，消息逐字
-   保持。
+3. 退役断言（ADR-0026 / TSK-229）：``FavorabilityIdempotencyConflictError``
+   随回复履约幂等账本删除，不再出现在包顶层、``__all__`` 或 ``database``
+   模块中。
 
 import 方式：conftest 以 shim 覆盖 ``komari_bot.plugins.user_data`` 包名，
 按既有测试约定（tests/user_data/test_plugin.py）经
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from nonebug import App
 
 _UNINITIALIZED_MESSAGE = "UserDataDB 连接池未初始化"
-_CONFLICT_MESSAGE = "好感度 operation_id 与既有请求载荷冲突"
+_RETIRED_CONFLICT_NAME = "FavorabilityIdempotencyConflictError"
 
 
 @pytest.fixture
@@ -61,11 +61,17 @@ def _build_uninitialized_db() -> UserDataDB:
 def test_error_types_exported_from_package_top_level(
     user_data_module: Any,
 ) -> None:
-    """验收点 1：两个异常类型由插件顶层导出并列入 __all__。"""
+    """验收点 1：服务不可用异常由插件顶层导出并列入 __all__。"""
     assert hasattr(user_data_module, "UserDataUnavailableError")
-    assert hasattr(user_data_module, "FavorabilityIdempotencyConflictError")
     assert "UserDataUnavailableError" in user_data_module.__all__
-    assert "FavorabilityIdempotencyConflictError" in user_data_module.__all__
+
+
+def test_retired_idempotency_conflict_is_not_exported(
+    user_data_module: Any,
+) -> None:
+    """验收点 3：幂等冲突异常已从包顶层与 __all__ 移除。"""
+    assert not hasattr(user_data_module, _RETIRED_CONFLICT_NAME)
+    assert _RETIRED_CONFLICT_NAME not in user_data_module.__all__
 
 
 def test_error_types_defined_in_database_module(
@@ -75,15 +81,17 @@ def test_error_types_defined_in_database_module(
     import komari_bot.plugins.user_data.database as database_module
 
     assert hasattr(database_module, "UserDataUnavailableError")
-    assert hasattr(database_module, "FavorabilityIdempotencyConflictError")
     assert (
         database_module.UserDataUnavailableError
         is user_data_module.UserDataUnavailableError
     )
-    assert (
-        database_module.FavorabilityIdempotencyConflictError
-        is user_data_module.FavorabilityIdempotencyConflictError
-    )
+
+
+def test_retired_idempotency_conflict_is_not_imported_by_database() -> None:
+    """验收点 3：database 模块不再导入或重导出幂等冲突异常。"""
+    import komari_bot.plugins.user_data.database as database_module
+
+    assert not hasattr(database_module, _RETIRED_CONFLICT_NAME)
 
 
 def test_user_data_unavailable_error_type_contract(
@@ -95,17 +103,6 @@ def test_user_data_unavailable_error_type_contract(
 
     assert issubclass(cls, RuntimeError)
     assert error_code == "service_unavailable"
-
-
-def test_favorability_idempotency_conflict_error_type_contract(
-    user_data_module: Any,
-) -> None:
-    """验收点 1：基类与类属性 error_code（类上直接可取，不实例化）。"""
-    cls = user_data_module.FavorabilityIdempotencyConflictError
-    error_code = getattr(cls, "error_code", None)
-
-    assert issubclass(cls, ValueError)
-    assert error_code == "idempotency_conflict"
 
 
 def test_require_ready_raises_user_data_unavailable_error(
@@ -139,15 +136,3 @@ async def test_uninitialized_entry_point_raises_user_data_unavailable_error(
     assert str(exc) == _UNINITIALIZED_MESSAGE
     assert isinstance(exc, RuntimeError)
     assert error_code == "service_unavailable"
-
-
-def test_favorability_idempotency_conflict_error_instance_contract(
-    user_data_module: Any,
-) -> None:
-    """验收点 3：以既有消息正文实例化，类型 / error_code / 消息逐字保持。"""
-    exc = user_data_module.FavorabilityIdempotencyConflictError(_CONFLICT_MESSAGE)
-    error_code = getattr(exc, "error_code", None)
-
-    assert isinstance(exc, ValueError)
-    assert error_code == "idempotency_conflict"
-    assert str(exc) == _CONFLICT_MESSAGE

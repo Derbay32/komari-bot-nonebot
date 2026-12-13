@@ -1,9 +1,12 @@
 """user_data 插件异常类型单一家园。
 
-三个同族异常类型（两个服务不可用态 + 一个幂等冲突）统一
-定义于此，``database`` 子模块与插件顶层入口均以 from-import 引用同一类
-对象；``error_code`` 统一为带 :class:`typing.ClassVar` 注解的类属性，
-供上游按结构化错误码分类。
+两个同族服务不可用态异常统一定义于此，``database`` 子模块与插件顶层
+入口均以 from-import 引用同一类对象；``error_code`` 统一为带
+:class:`typing.ClassVar` 注解的类属性，供上游按结构化错误码分类。
+
+ADR-0026 / TSK-229 起回复履约的下游好感度幂等账本退役，随之专用的幂等
+冲突异常（``error_code == "idempotency_conflict"``）已无任何消费者，
+一并删除。
 """
 
 from __future__ import annotations
@@ -25,13 +28,3 @@ class UserDataUnavailableError(RuntimeError):
     """
 
     error_code: ClassVar[str] = "service_unavailable"
-
-
-class FavorabilityIdempotencyConflictError(ValueError):
-    """好感度 operation_id 与既有请求载荷冲突时抛出的异常。
-
-    ``error_code == "idempotency_conflict"``，供上游按结构化错误码
-    区分幂等冲突；沿用既有 ValueError 语义。
-    """
-
-    error_code: ClassVar[str] = "idempotency_conflict"

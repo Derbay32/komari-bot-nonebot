@@ -200,7 +200,11 @@ def test_permission_implication_uses_explicit_table_only() -> None:
         permissions=frozenset({"announce:send"}),
     ).has_permission("announce:read")
     assert ManagementPrincipal(
-        operator_id="fulfillment-manager",
+        operator_id="roulette-manager",
+        permissions=frozenset({"roulette:manage"}),
+    ).has_permission("roulette:read")
+    assert not ManagementPrincipal(
+        operator_id="retired-fulfillment-manager",
         permissions=frozenset({"reply_fulfillment:manage"}),
     ).has_permission("reply_fulfillment:read")
     assert not ManagementPrincipal(

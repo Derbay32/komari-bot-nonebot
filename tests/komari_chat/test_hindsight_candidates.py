@@ -99,21 +99,6 @@ class _CooldownRedis:
         return True
 
 
-class _Fulfillment:
-    def __init__(self, *, duplicate: bool = False) -> None:
-        self.duplicate = duplicate
-        self.pending: list[Any] = []
-        self.duplicate_checks: list[str] = []
-
-    async def is_duplicate_event(self, fulfillment_id: str) -> bool:
-        self.duplicate_checks.append(fulfillment_id)
-        return self.duplicate
-
-    async def fulfill(self, pending_reply: Any, **_kwargs: object) -> bool:
-        self.pending.append(pending_reply)
-        return True
-
-
 class _Lease:
     async def __aenter__(self) -> Self:
         return self
@@ -325,13 +310,11 @@ def _handler(
     memory: Any,
     *,
     redis: _Redis | None = None,
-    fulfillment: _Fulfillment | None = None,
     orchestrator: Any | None = None,
 ) -> Any:
     handler = mh.MessageHandler.__new__(mh.MessageHandler)
     handler.redis = redis or _Redis()  # type: ignore[assignment]
     handler.hindsight_memory = memory
-    handler.reply_fulfillment = fulfillment or _Fulfillment()  # type: ignore[assignment]
     handler.proactive_reservation = _Reservation()  # type: ignore[assignment]
     handler.decision_engine = SimpleNamespace()  # type: ignore[assignment]
     handler._reaction_tasks = set()
@@ -759,7 +742,6 @@ async def test_chat_ban_candidate_enters_buffer_without_reply_permission(
     assert memory.retain_calls == []
     assert wired.generate_calls == []
     assert dispatch.claim_routes == []
-    assert handler.reply_fulfillment.pending == []
     assert decisions[-1]["reply_action"] == "blocked_by_user_ban"
     assert decisions[-1]["conversation_buffer_appended"] is True
 
@@ -932,7 +914,6 @@ async def test_session_unavailable_aborts_reply_but_message_still_buffered(
     assert len(redis.pushed) == 1
     assert bot.calls == []
     assert wired.generate_calls == []
-    assert handler.reply_fulfillment.pending == []
     assert decisions[-1]["reply_action"] == "memory_failed"
     assert decisions[-1]["memory_failure_reason"] == "bank_unavailable"
 
@@ -959,29 +940,6 @@ async def test_debug_dry_run_never_writes_buffer(monkeypatch: pytest.MonkeyPatch
 # ---------------------------------------------------------------------------
 # 交接与准入边界：不合格消息不得误入缓冲
 # ---------------------------------------------------------------------------
-
-
-async def test_fulfillment_duplicate_stops_before_session_and_buffer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    wired = _wire_entry(monkeypatch)
-    memory = FakeHindsightMemory()
-    redis = _Redis()
-    orchestrator = _RecordingOrchestrator()
-    fulfillment = _Fulfillment(duplicate=True)
-    handler = _handler(
-        memory, redis=redis, fulfillment=fulfillment, orchestrator=orchestrator
-    )
-    dispatch = _ScriptedDispatch(_request(), _result(route="chat", force_reply=True))
-
-    result = await _run(handler, dispatch)
-
-    assert result is None
-    assert memory.open_calls == 0
-    assert orchestrator.calls == []
-    assert redis.pushed == []
-    assert wired.generate_calls == []
-    assert dispatch.claim_routes == []
 
 
 async def test_refused_chat_handoff_stops_before_session_and_buffer(
@@ -1089,7 +1047,6 @@ async def test_post_handoff_admission_loss_never_buffers_or_opens_memory(
     assert orchestrator.calls == []
     assert redis.pushed == []
     assert wired.generate_calls == []
-    assert handler.reply_fulfillment.pending == []
 
 
 # ---------------------------------------------------------------------------
@@ -1616,7 +1573,6 @@ async def test_real_engine_ban_buffers_but_never_hands_off_or_generates(
     assert len(redis.pushed) == 1
     assert memory.open_calls == 0
     assert repository.handoffs == []
-    assert handler.reply_fulfillment.pending == []
     await engine.close()
 
 

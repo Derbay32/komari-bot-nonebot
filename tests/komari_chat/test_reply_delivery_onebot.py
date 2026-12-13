@@ -1,4 +1,10 @@
-"""OneBot 回复发送能力的结果翻译验收测试。"""
+"""OneBot 回复发送能力的结果翻译验收测试（ADR-0026 两态直发）。
+
+发送边界只保留两个互斥状态：``delivered``（已送达，平台消息 ID 可缺失）
+与 ``not_delivered``（失败，携带可上报的失败类型/摘要）。平台异常细节只
+在本边界内翻译，超时 / ``NetworkError`` / 两次 ``ActionFailed`` / 未知异常
+统一按发送失败处理；不再存在待确认态，也不做发送前时效丢弃。
+"""
 
 from __future__ import annotations
 
@@ -84,32 +90,67 @@ async def test_explicit_rich_failure_falls_back_to_plain_text() -> None:
 
 
 async def test_two_explicit_failures_are_not_delivered() -> None:
+    """两次 ``ActionFailed`` 明确未送达，并保留可上报的失败信息。"""
     module = _onebot_module()
     bot = _Bot([_action_failed("富文本失败"), _action_failed("纯文本失败")])
 
     result = await module.OneBotReplySender(bot)(_request())
 
-    assert result == module.ReplyDeliveryResult.not_delivered()
+    assert result.state == "not_delivered"
+    assert result.platform_message_id is None
+    assert result.error_type == "ActionFailed"
+    assert result.error_summary is not None
+    assert "纯文本失败" in result.error_summary
     assert len(bot.calls) == 2
 
 
 @pytest.mark.parametrize(
-    "error",
+    ("error", "expected_type"),
     [
-        TimeoutError(),
-        NetworkError("OneBot V11", "网络中断"),
+        (TimeoutError("超时"), "TimeoutError"),
+        (NetworkError("OneBot V11", "网络中断"), "NetworkError"),
     ],
 )
-async def test_uncertain_platform_errors_are_pending_confirmation(
+async def test_uncertain_platform_errors_are_not_delivered(
     error: Exception,
+    expected_type: str,
 ) -> None:
+    """超时与网络错误统一按发送失败处理，不再有待确认对账态。"""
     module = _onebot_module()
     bot = _Bot([error])
 
     result = await module.OneBotReplySender(bot)(_request())
 
-    assert result == module.ReplyDeliveryResult.pending_confirmation()
+    assert result.state == "not_delivered"
+    assert result.platform_message_id is None
+    assert result.error_type == expected_type
+    assert result.error_summary is not None
     assert len(bot.calls) == 1
+
+
+async def test_unknown_exception_is_not_delivered() -> None:
+    """未知异常同样翻译为发送失败，并带上异常类型与一行摘要。"""
+    module = _onebot_module()
+    bot = _Bot([RuntimeError("未知平台故障")])
+
+    result = await module.OneBotReplySender(bot)(_request())
+
+    assert result.state == "not_delivered"
+    assert result.error_type == "RuntimeError"
+    assert result.error_summary is not None
+    assert "未知平台故障" in result.error_summary
+
+
+async def test_unknown_exception_during_plain_retry_is_not_delivered() -> None:
+    """降级纯文本重试时的未知异常也按发送失败处理。"""
+    module = _onebot_module()
+    bot = _Bot([_action_failed(), RuntimeError("降级后故障")])
+
+    result = await module.OneBotReplySender(bot)(_request())
+
+    assert result.state == "not_delivered"
+    assert result.error_type == "RuntimeError"
+    assert len(bot.calls) == 2
 
 
 async def test_success_without_platform_message_id_is_still_delivered() -> None:
@@ -129,3 +170,25 @@ async def test_cancelled_error_propagates() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await module.OneBotReplySender(bot)(_request())
+
+
+async def test_cancelled_error_during_plain_retry_propagates() -> None:
+    module = _onebot_module()
+    bot = _Bot([_action_failed(), asyncio.CancelledError()])
+
+    with pytest.raises(asyncio.CancelledError):
+        await module.OneBotReplySender(bot)(_request())
+
+
+def test_result_has_exactly_two_states() -> None:
+    """结果类型不再暴露任何待确认构造入口。"""
+    module = _onebot_module()
+
+    assert not hasattr(module.ReplyDeliveryResult, "pending_confirmation")
+    states = {
+        module.ReplyDeliveryResult.delivered("1").state,
+        module.ReplyDeliveryResult.not_delivered(
+            error_type="ActionFailed",
+        ).state,
+    }
+    assert states == {"delivered", "not_delivered"}

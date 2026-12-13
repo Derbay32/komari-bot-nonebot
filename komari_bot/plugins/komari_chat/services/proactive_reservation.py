@@ -5,10 +5,10 @@
 komari_chat 顶层 __all__，不允许其他插件 import。
 
 TSK-132 起为租约形态：``reserve`` 返回 ``ProactiveLease | ReservationDenied``
-联合；生成期经 ``async with`` 激活内部续租、``handoff()`` 内联一次续租
-裁决后移交窄凭据（``ReservationHandoff``）。频控拒绝以领域对象暴露，
-不再暴露裸字面量字符串。Redis 键布局与四个 Lua 脚本（含行首标记
-注释）逐字保留，滑动窗口 / 惰性剪枝 / 预占即写冷却键 / 续租延长 /
+联合；``async with`` 期间内部自动续租。ADR-0026 / TSK-228 删除了面向履约
+链的移交对象，改由租约直接 ``confirm()``：确认成功后退出上下文不再释放
+预占；未确认退出（生成失败、发送失败、准入受限）自动尽力释放。Redis 键布局与四个 Lua 脚本（含行首
+标记注释）逐字保留，滑动窗口 / 惰性剪枝 / 预占即写冷却键 / 续租延长 /
 孤儿预占纯 TTL 淘汰 / confirm 过期补记语义全部不变。
 """
 
@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Literal, Protocol, Self, cast
 
 from nonebot import logger
@@ -162,50 +162,16 @@ class ReservationDenied:
     reason: ReservationDeniedReason
 
 
-class ReservationLostError(RuntimeError):
-    """预占丢失（handoff 裁决时抛出）。携带 group_id / reservation_id 属性。"""
-
-    def __init__(self, *, group_id: str, reservation_id: str) -> None:
-        self.group_id = group_id
-        self.reservation_id = reservation_id
-        super().__init__(
-            f"主动回复预占已丢失: group={group_id} reservation={reservation_id}"
-        )
-
-
-class ReservationStateError(RuntimeError):
-    """租约状态机非法迁移（重复 handoff、终态后操作）。"""
-
-
-@dataclass(frozen=True)
-class ReservationHandoff:
-    """移交窄凭据：只保留释放能力与冻结快照。release() 幂等，永不撤销 confirmed 名额。"""
-
-    group_id: str
-    reservation_id: str
-    cooldown_seconds: int  # reserve 时刻冻结快照
-    _service: ProactiveReservationService = field(repr=False, compare=False)
-
-    async def release(self) -> bool:
-        """按冻结身份幂等释放 pending 名额并清除自持冷却键。
-
-        Returns:
-            是否移除了 pending 名额；永不撤销 confirmed 名额。
-        """
-        return await self._service.release(self.group_id, self.reservation_id)
-
-
 class ProactiveLease:
-    """生成期主动回复租约：async with 上下文管理器。
+    """主动回复预占租约：生成与发送共享的 async with 上下文管理器。
 
     __aenter__ 内部启动续租任务（节奏 ttl/3，收为内部实现细节）；
-    __aexit__ 停止续租任务；未移交则尽力自动释放（释放失败只记日志等
-    TTL，绝不抛出）；handoff() 内联一次续租裁决——pending 丢失抛
-    ReservationLostError，已确认视为存活；成功则停止续租、迁移到
-    handed_off 终态并返回 ReservationHandoff；重复 handoff 或终态后
-    handoff 抛 ReservationStateError。无公开 release；不公开
+    ``confirm()`` 把预占登记为已送达（冷却 + 一小时窗口名额），确认后
+    退出上下文不再释放；``__aexit__`` 停止续租并按未确认即尽力自动
+    释放（释放失败只记日志等 TTL，绝不抛出）。``confirm()`` 幂等，
+    已释放的租约再确认是安全的空操作；不公开 release；不公开
     max_per_hour / reservation_ttl_seconds；不维护 lost event，内部
-    续租失败只记日志（不误杀，handoff 时以续租结果为唯一裁决）。
+    续租失败只记日志。
     """
 
     def __init__(
@@ -224,7 +190,7 @@ class ProactiveLease:
         self._reservation_ttl_seconds = reservation_ttl_seconds
         self._cooldown_seconds = cooldown_seconds
         self._renew_task: asyncio.Task[None] | None = None
-        self._handed_off = False
+        self._confirmed = False
         self._released = False
 
     def _renew_interval_seconds(self) -> float:
@@ -267,7 +233,7 @@ class ProactiveLease:
         _tb: object,
     ) -> None:
         await self._stop_renewal()
-        if self._handed_off or self._released:
+        if self._confirmed or self._released:
             return
         self._released = True
         try:
@@ -288,37 +254,23 @@ class ProactiveLease:
         with suppress(asyncio.CancelledError):
             await task
 
-    async def handoff(self) -> ReservationHandoff:
-        """内联一次续租裁决；存活则停止续租并移交窄凭据。
+    async def confirm(self) -> None:
+        """把本租约的预占登记为已送达（冷却 + 一小时滑动窗口名额）。
 
-        Raises:
-            ReservationLostError: pending 已过期/丢失（含惰性剪枝后）。
-            ReservationStateError: 重复 handoff 或终态（已释放）后调用。
+        确认成功后 ``__aexit__`` 不再释放名额；重复确认与已释放租约上的
+        确认都是幂等空操作（不复活已释放名额、不重复登记）。冷却时长取
+        ``reserve()`` 时刻冻结的快照，不受配置热更漂移影响。确认成功后
+        立即停止后台续租（名额已是 confirmed 记录）。
         """
-        if self._handed_off:
-            msg = "主动回复租约已移交，禁止重复 handoff"
-            raise ReservationStateError(msg)
-        if self._released:
-            msg = "主动回复租约已释放退出，终态后禁止 handoff"
-            raise ReservationStateError(msg)
-        alive = await self._service._renew_reservation(
-            group_id=self.group_id,
-            reservation_id=self.reservation_id,
-            reservation_ttl_seconds=self._reservation_ttl_seconds,
-        )
-        if not alive:
-            raise ReservationLostError(
-                group_id=self.group_id,
-                reservation_id=self.reservation_id,
-            )
-        self._handed_off = True
-        await self._stop_renewal()
-        return ReservationHandoff(
-            group_id=self.group_id,
-            reservation_id=self.reservation_id,
+        if self._confirmed or self._released:
+            return
+        await self._service.confirm(
+            self.group_id,
+            self.reservation_id,
             cooldown_seconds=self._cooldown_seconds,
-            _service=self._service,
         )
+        self._confirmed = True
+        await self._stop_renewal()
 
 
 class ProactiveReservationService:

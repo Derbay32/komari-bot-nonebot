@@ -713,7 +713,6 @@ def build_management_components() -> Any:
         register_user_ban_api=register_user_ban_api,
         user_ban_service_getter=lambda: None,
         register_group_admission_api=register_group_admission_api,
-        reply_fulfillment_service_getter=lambda: None,
         config_resources=(
             ManagedConfigResource(
                 resource_id="komari_management",

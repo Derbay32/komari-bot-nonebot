@@ -1,4 +1,9 @@
-"""聊天插件入口权限测试。"""
+"""聊天插件入口编排测试（ADR-0026 同步两态直发）。
+
+入口只负责：门禁 → 判定载体 → 用户封禁 → 调用消息处理器 → 提供发送前
+准入的 OneBot 发送窄接缝。回复履约工作流、后台恢复 worker 与共享 PG
+连接池依赖已全部删除。
+"""
 
 from __future__ import annotations
 
@@ -6,7 +11,6 @@ import asyncio
 import importlib.util
 import sys
 import types
-from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -14,11 +18,11 @@ from typing import TYPE_CHECKING, Any, cast
 import nonebot.plugin
 import pytest
 from nonebot.adapters.onebot.v11 import ActionFailed
+from nonebot.exception import NetworkError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
     from nonebug import App
 
 
@@ -26,7 +30,6 @@ def _install_allowed_entry_dependencies(
     chat_module: Any,
     monkeypatch: pytest.MonkeyPatch,
     handler: object,
-    workflow: object | None = None,
 ) -> SimpleNamespace:
     config = SimpleNamespace(
         chat_enabled=True,
@@ -50,12 +53,6 @@ def _install_allowed_entry_dependencies(
 
     monkeypatch.setattr(chat_module, "get_config", lambda: config)
     monkeypatch.setattr(chat_module, "_get_or_build_handler", lambda: handler)
-    monkeypatch.setattr(
-        chat_module,
-        "_get_or_build_reply_fulfillment",
-        lambda: workflow,
-        raising=False,
-    )
 
     def _adjudicate_allowed(_groups: object) -> object:
         return SimpleNamespace(
@@ -96,6 +93,16 @@ def _pending_reply(
         request_trace_id=request_trace_id,
         reason="platform_summon",
         reaction_sent=reaction_sent,
+        decision_payload={"reply_action": "replied"},
+    )
+
+
+def _action_failed(message: str) -> ActionFailed:
+    return ActionFailed(
+        status="failed",
+        retcode=100,
+        data=None,
+        message=message,
     )
 
 
@@ -160,12 +167,74 @@ def _install_dispatch(
     return dispatch
 
 
+# ── 导出面与生命周期：履约工作流与共享 PG 依赖已彻底移除 ─────────
+
+
+def test_top_level_export_surface_only_exposes_debug_reply(
+    chat_module: Any,
+) -> None:
+    """ADR-0026：插件的跨插件暴露面只剩 ``generate_debug_reply``。"""
+    assert chat_module.__all__ == ["generate_debug_reply"]
+
+
+def test_entry_no_longer_depends_on_reply_fulfillment_or_shared_pool(
+    chat_module: Any,
+) -> None:
+    """入口不再持有履约工作流、运维服务或共享 ORM 连接池依赖。"""
+    removed_symbols = (
+        "_reply_fulfillment",
+        "_reply_fulfillment_components",
+        "_reply_fulfillment_ops",
+        "_reply_fulfillment_ops_components",
+        "_reply_fulfillment_worker_task",
+        "_handler_workflow",
+        "_resolve_fulfillment_components",
+        "_resolve_ops_components",
+        "_get_or_build_reply_fulfillment",
+        "_get_recovery_senders",
+        "_get_superusers",
+        "_get_reply_fulfillment_config",
+        "_reply_fulfillment_worker",
+        "_start_reply_fulfillment_worker",
+        "_stop_reply_fulfillment_worker",
+        "get_reply_fulfillment_ops_service",
+        "get_shared_orm_connection_pool",
+        "build_reply_fulfillment_workflow",
+        "build_reply_fulfillment_ops_service",
+        "ReplyFulfillmentOpsConflictError",
+        "ReplyFulfillmentOpsNotFoundError",
+        "ReplyFulfillmentOpsValidationError",
+    )
+    for symbol in removed_symbols:
+        assert not hasattr(chat_module, symbol), f"入口不应再保留履约符号 {symbol}"
+
+
+def test_lifecycle_hooks_only_cover_conversation_flush(chat_module: Any) -> None:
+    """片段刷盘钩子保留；履约后台恢复 worker 的启停钩子已删除。"""
+    lifespan = chat_module.driver._lifespan
+    assert chat_module._start_conversation_flush_worker in lifespan._startup_funcs
+    assert chat_module._stop_conversation_flush_worker in lifespan._shutdown_funcs
+
+    def _own(hooks: list[Any]) -> set[str]:
+        return {
+            str(getattr(hook, "__name__", ""))
+            for hook in hooks
+            if getattr(hook, "__module__", None) == chat_module.__name__
+        }
+
+    assert _own(lifespan._startup_funcs) == {"_start_conversation_flush_worker"}
+    assert _own(lifespan._shutdown_funcs) == {"_stop_conversation_flush_worker"}
+
+
+# ── 入口门禁 ────────────────────────────────────────────────
+
+
 @pytest.mark.asyncio
 async def test_admission_gate_controls_group_message_processing(
     chat_module: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = SimpleNamespace(process=False, dispatch=None)
+    calls = SimpleNamespace(process=False, dispatch=None, send_reply=None)
     config = SimpleNamespace(chat_enabled=True)
 
     def _adjudicate_allowed(_groups: object) -> object:
@@ -194,6 +263,7 @@ async def test_admission_gate_controls_group_message_processing(
         ) -> None:
             calls.process = True
             calls.dispatch = kwargs.get("decision_dispatch")
+            calls.send_reply = kwargs.get("send_reply")
 
     monkeypatch.setattr(chat_module, "get_config", lambda: config)
     monkeypatch.setattr(chat_module, "_get_or_build_handler", lambda: _Handler())
@@ -202,89 +272,14 @@ async def test_admission_gate_controls_group_message_processing(
     dispatch = _install_dispatch(chat_module, monkeypatch)
 
     await chat_module.handle_group_message(
-        cast("Bot", cast("Any", object())),
-        cast("GroupMessageEvent", SimpleNamespace(group_id=114514)),
+        cast("Any", object()),
+        cast("Any", SimpleNamespace(group_id=114514)),
         {},
     )
 
     assert calls.process
     assert calls.dispatch is dispatch
-
-
-def test_reply_fulfillment_ops_does_not_require_decision_engine(
-    chat_module: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """履约运维只依赖 PostgreSQL/Redis，不应被判定引擎故障拖垮。"""
-    store = SimpleNamespace(redis=object())
-    pg_pool = object()
-    built: list[tuple[object, object]] = []
-    service = object()
-
-    monkeypatch.setattr(
-        chat_module,
-        "context_plugin",
-        SimpleNamespace(get_context_store=lambda: store),
-    )
-    monkeypatch.setattr(
-        chat_module,
-        "get_shared_orm_connection_pool",
-        lambda: pg_pool,
-    )
-    monkeypatch.setattr(chat_module, "get_decision_engine", lambda: None)
-    monkeypatch.setattr(
-        chat_module,
-        "build_reply_fulfillment_ops_service",
-        lambda *, pg_pool, redis_client: (
-            built.append((pg_pool, redis_client)) or service
-        ),
-    )
-    monkeypatch.setattr(chat_module, "_reply_fulfillment_ops", None)
-    monkeypatch.setattr(chat_module, "_reply_fulfillment_ops_components", None)
-
-    assert chat_module.get_reply_fulfillment_ops_service() is service
-    assert built == [(pg_pool, store.redis)]
-
-
-def test_fulfillment_stays_buildable_without_memory_or_decision(
-    chat_module: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Context + shared PG are sufficient for recovery/workflow construction."""
-    store = SimpleNamespace(redis=object())
-    pg_pool = object()
-    workflow = object()
-    built: list[dict[str, object]] = []
-
-    monkeypatch.setattr(
-        chat_module,
-        "context_plugin",
-        SimpleNamespace(get_context_store=lambda: store),
-    )
-    monkeypatch.setattr(
-        chat_module,
-        "get_shared_orm_connection_pool",
-        lambda: pg_pool,
-    )
-    monkeypatch.setattr(
-        chat_module,
-        "memory_plugin",
-        SimpleNamespace(get_hindsight_memory=lambda: None),
-    )
-    monkeypatch.setattr(chat_module, "get_decision_engine", lambda: None)
-    monkeypatch.setattr(
-        chat_module,
-        "build_reply_fulfillment_workflow",
-        lambda **kwargs: built.append(kwargs) or workflow,
-    )
-    monkeypatch.setattr(chat_module, "_reply_fulfillment", None)
-    monkeypatch.setattr(chat_module, "_reply_fulfillment_components", None)
-
-    assert chat_module._resolve_runtime_components() is None
-    assert chat_module._get_or_build_reply_fulfillment() is workflow
-    assert built
-    assert built[0]["pg_pool"] is pg_pool
-    assert built[0]["redis"] is store
+    assert callable(calls.send_reply), "入口必须把发送窄接缝交给消息处理器"
 
 
 def test_handler_rebuilds_when_decision_engine_changes(
@@ -295,6 +290,7 @@ def test_handler_rebuilds_when_decision_engine_changes(
     memory = SimpleNamespace()
     engine_ref = SimpleNamespace(value=object())
     built_engines: list[object] = []
+    built_reservations: list[object] = []
 
     class _Handler:
         def __init__(
@@ -303,12 +299,15 @@ def test_handler_rebuilds_when_decision_engine_changes(
             redis: object,
             hindsight_memory: object,
             decision_engine: object,
+            proactive_reservation: object,
             **_kwargs: object,
         ) -> None:
             self.redis = redis
             self.hindsight_memory = hindsight_memory
             self.decision_engine = decision_engine
+            self.proactive_reservation = proactive_reservation
             built_engines.append(decision_engine)
+            built_reservations.append(proactive_reservation)
 
     monkeypatch.setattr(
         chat_module,
@@ -334,90 +333,256 @@ def test_handler_rebuilds_when_decision_engine_changes(
 
     assert first is not second
     assert built_engines == [first.decision_engine, second.decision_engine]
+    # 主动回复预占服务由入口从同一 Redis 客户端直接构建，不再经履约工作流
+    assert len(built_reservations) == 2
+    assert built_reservations[0] is not None
 
 
 @pytest.mark.asyncio
-async def test_send_failure_does_not_commit_reply_side_effects(
+async def test_handler_is_reused_for_same_runtime_components(
     chat_module: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = SimpleNamespace(
-        fulfill=0,
-        send=False,
+    """同一 Redis / Memory / 引擎组合只构建一次消息处理器。"""
+    redis = SimpleNamespace(redis=object())
+    memory = SimpleNamespace()
+    engine = object()
+    built: list[int] = []
+
+    class _Handler:
+        def __init__(
+            self,
+            *,
+            redis: object,
+            hindsight_memory: object,
+            decision_engine: object,
+            **_kwargs: object,
+        ) -> None:
+            built.append(1)
+            self.redis = redis
+            self.hindsight_memory = hindsight_memory
+            self.decision_engine = decision_engine
+
+    monkeypatch.setattr(
+        chat_module,
+        "context_plugin",
+        SimpleNamespace(get_context_store=lambda: redis),
     )
-    pending_reply = _pending_reply(request_trace_id="test-trace-send-fail")
-    reported_failures: list[Any] = []
+    monkeypatch.setattr(
+        chat_module,
+        "memory_plugin",
+        SimpleNamespace(get_hindsight_memory=lambda: memory),
+    )
+    monkeypatch.setattr(chat_module, "get_decision_engine", lambda: engine)
+    monkeypatch.setattr(chat_module, "MessageHandler", _Handler)
+    monkeypatch.setattr(chat_module, "_handler", None)
+
+    assert chat_module._get_or_build_handler() is chat_module._get_or_build_handler()
+    assert built == [1]
+
+
+# ── 发送窄接缝：两态直发（真实 OneBotReplySender） ──────────────
+
+
+async def _drive_entry(
+    chat_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    bot: object,
+    pending: object,
+    environment: dict[str, object] | None = None,
+) -> SimpleNamespace:
+    """驱动入口一次消息处理，返回接缝观测结果与失败上报记录。"""
+    observed = SimpleNamespace(
+        results=[],
+        reported=[],
+        pending=pending,
+        environment=environment or {},
+    )
 
     class _Handler:
         @staticmethod
         async def process_message(
             _bot: object,
             _event: object,
-            **_kwargs: object,
+            **kwargs: object,
         ) -> object:
-            return pending_reply
+            send_reply = cast("Callable[[Any], Any]", kwargs["send_reply"])
+            result = await send_reply(observed.pending)
+            observed.results.append(result)
+            if result is None or result.state != "delivered":
+                return None
+            return SimpleNamespace(**vars(observed.pending))
 
         @staticmethod
         async def report_reply_failure(**kwargs: object) -> None:
-            reported_failures.append(kwargs["failure"])
+            observed.reported.append(kwargs["failure"])
 
-    bot = _EntryBot(
-        [
-            ActionFailed(
-                status="failed",
-                retcode=100,
-                data=None,
-                message="模拟富文本发送失败",
-            ),
-            ActionFailed(
-                status="failed",
-                retcode=100,
-                data=None,
-                message="模拟纯文本发送失败",
-            ),
-        ]
-    )
-
-    class _Workflow:
-        @staticmethod
-        async def fulfill(
-            actual_pending_reply: object,
-            *,
-            send_reply: Callable[[object], Any],
-            **_kwargs: object,
-        ) -> None:
-            assert actual_pending_reply is pending_reply
-            calls.fulfill += 1
-            result = await send_reply(actual_pending_reply)
-            calls.send = result.state == "not_delivered"
-
-    _install_allowed_entry_dependencies(
-        chat_module,
-        monkeypatch,
-        _Handler(),
-        _Workflow(),
-    )
-
+    _install_allowed_entry_dependencies(chat_module, monkeypatch, _Handler())
+    monkeypatch.setattr(chat_module, "logger", _LoggerStub())
     await chat_module.handle_group_message(
-        cast("Bot", cast("Any", bot)),
-        cast("GroupMessageEvent", SimpleNamespace(group_id=114514)),
+        cast("Any", bot),
+        cast("Any", SimpleNamespace(group_id=114514, message_id=99)),
         {},
     )
+    return observed
 
-    assert calls.fulfill == 1
-    assert calls.send
-    assert len(bot.calls) == 2
-    assert reported_failures == []
+
+class _LoggerStub:
+    def exception(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+    def debug(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+    def warning(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+    def info(self, *_args: object, **_kwargs: object) -> None:
+        return None
 
 
 @pytest.mark.asyncio
-async def test_successful_send_is_delegated_once_to_reply_fulfillment(
+async def test_entry_sends_rich_reply_and_reports_delivered(
     chat_module: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fulfill_calls: list[object] = []
-    delivery_responses: list[object] = []
-    pending_reply = _pending_reply()
+    """富文本发送成功：接缝返回已送达并携带平台消息 ID。"""
+    bot = _EntryBot([{"message_id": 7788}])
+    observed = await _drive_entry(
+        chat_module,
+        monkeypatch,
+        bot=bot,
+        pending=_pending_reply(reply_to_message_id="9"),
+    )
+
+    assert len(bot.calls) == 1
+    assert bot.calls[0]["api"] == "send_group_msg"
+    assert len(observed.results) == 1
+    assert observed.results[0].state == "delivered"
+    assert observed.results[0].platform_message_id == "7788"
+    assert observed.reported == []
+
+
+@pytest.mark.asyncio
+async def test_entry_falls_back_to_plain_text_after_action_failed(
+    chat_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """富文本被平台明确拒绝后降级纯文本再试一次并成功送达。"""
+    bot = _EntryBot([_action_failed("富文本失败"), {"message_id": "plain-1"}])
+    observed = await _drive_entry(
+        chat_module,
+        monkeypatch,
+        bot=bot,
+        pending=_pending_reply(reply_to_message_id="9"),
+    )
+
+    assert len(bot.calls) == 2
+    plain = cast("list[Any]", bot.calls[1]["message"])
+    assert plain[0].type == "text"
+    assert observed.results[0].state == "delivered"
+    assert observed.results[0].platform_message_id == "plain-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcomes", "expected_type", "expected_calls"),
+    [
+        ([_action_failed("一"), _action_failed("二")], "ActionFailed", 2),
+        ([TimeoutError("超时")], "TimeoutError", 1),
+        ([NetworkError("OneBot V11", "网络中断")], "NetworkError", 1),
+        ([RuntimeError("未知故障")], "RuntimeError", 1),
+    ],
+)
+async def test_entry_maps_every_send_failure_to_not_delivered(
+    chat_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    outcomes: list[object],
+    expected_type: str,
+    expected_calls: int,
+) -> None:
+    """两次 ActionFailed / 超时 / NetworkError / 未知异常统一按发送失败翻译。"""
+    bot = _EntryBot(outcomes)
+    observed = await _drive_entry(
+        chat_module,
+        monkeypatch,
+        bot=bot,
+        pending=_pending_reply(reply_to_message_id="9"),
+    )
+
+    assert len(bot.calls) == expected_calls
+    result = observed.results[0]
+    assert result.state == "not_delivered"
+    assert result.error_type == expected_type
+    assert result.error_summary is not None
+
+
+@pytest.mark.asyncio
+async def test_entry_drops_reply_when_pre_send_admission_denied(
+    chat_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """发送前群准入受限：安静丢弃，不发送、不进入失败上报。
+
+    入口门禁获准（消息进入处理器），但发送前逐效果裁决受限：接缝返回
+    ``None``，不发出任何群消息，也不把「准入受限」误报为发送失败。
+    """
+    import komari_bot.plugins.group_admission as admission_pkg
+    from komari_bot.plugins.group_admission.contracts import (
+        AdmissionQualification,
+        AdmissionResult,
+    )
+
+    pending = _pending_reply(reply_to_message_id="9")
+    observed = SimpleNamespace(results=[], reported=[])
+    bot = _EntryBot([{"message_id": 7788}])
+
+    class _Handler:
+        @staticmethod
+        async def process_message(
+            _bot: object,
+            _event: object,
+            **kwargs: object,
+        ) -> object:
+            send_reply = cast("Callable[[Any], Any]", kwargs["send_reply"])
+            observed.results.append(await send_reply(pending))
+            return None
+
+        @staticmethod
+        async def report_reply_failure(**kwargs: object) -> None:
+            observed.reported.append(kwargs["failure"])
+
+    _install_allowed_entry_dependencies(chat_module, monkeypatch, _Handler())
+    monkeypatch.setattr(
+        admission_pkg,
+        "adjudicate",
+        lambda *_args, **_kwargs: AdmissionResult(
+            qualification=AdmissionQualification.REJECTED,
+            effective_revision=1,
+            reason_code="policy_restricted",
+        ),
+    )
+
+    await chat_module.handle_group_message(
+        cast("Any", bot),
+        cast("Any", SimpleNamespace(group_id=114514, message_id=99)),
+        {},
+    )
+
+    assert observed.results == [None], "受限时接缝必须返回 None（安静丢弃）"
+    assert bot.calls == [], "受限时不得发出群消息"
+    assert observed.reported == [], "准入受限不是发送失败，不得上报失败"
+
+
+@pytest.mark.asyncio
+async def test_entry_does_not_send_when_handler_returns_no_reply(
+    chat_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """处理器未产出回复（未触发/频控/封禁）时不进入发送。"""
+    bot = _EntryBot([])
+    sent: list[object] = []
 
     class _Handler:
         @staticmethod
@@ -425,40 +590,19 @@ async def test_successful_send_is_delegated_once_to_reply_fulfillment(
             _bot: object,
             _event: object,
             **_kwargs: object,
-        ) -> object:
-            return pending_reply
-
-    class _Workflow:
-        @staticmethod
-        async def fulfill(
-            actual_pending_reply: object,
-            *,
-            send_reply: Callable[[object], Any],
-            **_kwargs: object,
         ) -> None:
-            fulfill_calls.append(actual_pending_reply)
-            delivery_responses.append(await send_reply(actual_pending_reply))
+            sent.append("processed")
 
-    bot = _EntryBot([{"message_id": 7788}])
-    _install_allowed_entry_dependencies(
-        chat_module,
-        monkeypatch,
-        _Handler(),
-        _Workflow(),
-    )
+    _install_allowed_entry_dependencies(chat_module, monkeypatch, _Handler())
 
     await chat_module.handle_group_message(
-        cast("Bot", cast("Any", bot)),
-        cast("GroupMessageEvent", SimpleNamespace(group_id=114514)),
+        cast("Any", bot),
+        cast("Any", SimpleNamespace(group_id=114514, message_id=99)),
         {},
     )
 
-    assert fulfill_calls == [pending_reply]
-    assert len(delivery_responses) == 1
-    delivery_response = cast("Any", delivery_responses[0])
-    assert delivery_response.state == "delivered"
-    assert delivery_response.platform_message_id == "7788"
-    assert len(bot.calls) == 1
+    assert sent == ["processed"]
+    assert bot.calls == []
 
 
 @pytest.mark.asyncio
@@ -467,57 +611,28 @@ async def test_llm_cq_literal_is_sent_as_one_plain_text_segment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cq_literal = "[CQ:reply,id=1][CQ:at,qq=all][CQ:image,file=evil]"
-    pending_reply = _pending_reply(reply=cq_literal)
-
-    class _Handler:
-        @staticmethod
-        async def process_message(
-            _bot: object,
-            _event: object,
-            **_kwargs: object,
-        ) -> object:
-            return pending_reply
-
-    class _Workflow:
-        @staticmethod
-        async def fulfill(
-            actual_pending_reply: object,
-            *,
-            send_reply: Callable[[object], Any],
-            **_kwargs: object,
-        ) -> None:
-            await send_reply(actual_pending_reply)
-
     bot = _EntryBot([{}])
-    _install_allowed_entry_dependencies(
+    observed = await _drive_entry(
         chat_module,
         monkeypatch,
-        _Handler(),
-        _Workflow(),
-    )
-
-    await chat_module.handle_group_message(
-        cast("Bot", cast("Any", bot)),
-        cast("GroupMessageEvent", SimpleNamespace(group_id=114514)),
-        {},
+        bot=bot,
+        pending=_pending_reply(reply=cq_literal, reply_to_message_id="9"),
     )
 
     assert len(bot.calls) == 1
     message = cast("list[dict[str, object]]", bot.calls[0]["message"])
-    assert message == [{"type": "text", "data": {"text": cq_literal}}]
+    assert message[0] == {"type": "reply", "data": {"id": "9"}}
+    assert message[1] == {"type": "text", "data": {"text": cq_literal}}
+    assert observed.results[0].state == "delivered"
 
 
 @pytest.mark.asyncio
-async def test_fulfillment_failure_after_send_is_reported_by_entry(
+async def test_entry_reports_unexpected_orchestration_failure(
     chat_module: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = SimpleNamespace(send=False, fulfill=0)
-    pending_reply = _pending_reply(
-        request_trace_id="test-trace-commit-fail",
-        reaction_sent=True,
-    )
-    reported_failures: list[Any] = []
+    """处理器抛出未预期异常时，入口仍走既有的 process 阶段失败善后。"""
+    reported: list[Any] = []
 
     class _Handler:
         @staticmethod
@@ -525,108 +640,127 @@ async def test_fulfillment_failure_after_send_is_reported_by_entry(
             _bot: object,
             _event: object,
             **_kwargs: object,
-        ) -> object:
-            return pending_reply
+        ) -> None:
+            msg = "模拟未预期编排异常"
+            raise RuntimeError(msg)
 
         @staticmethod
         async def report_reply_failure(**kwargs: object) -> None:
-            reported_failures.append(kwargs["failure"])
+            reported.append(kwargs["failure"])
 
-    class _Workflow:
-        @staticmethod
-        async def fulfill(
-            actual_pending_reply: object,
-            *,
-            send_reply: Callable[[object], Any],
-            **_kwargs: object,
-        ) -> None:
-            calls.fulfill += 1
-            result = await send_reply(actual_pending_reply)
-            calls.send = result.state == "delivered"
-            raise RuntimeError("模拟送达后的履约提交失败")
-
-    bot = _EntryBot([{}])
-    _install_allowed_entry_dependencies(
-        chat_module,
-        monkeypatch,
-        _Handler(),
-        _Workflow(),
-    )
+    _install_allowed_entry_dependencies(chat_module, monkeypatch, _Handler())
+    monkeypatch.setattr(chat_module, "logger", _LoggerStub())
 
     await chat_module.handle_group_message(
-        cast("Bot", cast("Any", bot)),
-        cast("GroupMessageEvent", SimpleNamespace(group_id=114514)),
+        cast("Any", _EntryBot([])),
+        cast("Any", SimpleNamespace(group_id=114514, message_id=99)),
         {},
     )
 
-    assert calls.send
-    assert calls.fulfill == 1
-    # KOMARIBOT-11：送达后提交失败，reaction_sent 改读 pending_reply 字段真源
-    assert len(reported_failures) == 1
-    assert reported_failures[0].reaction_sent is True
+    assert len(reported) == 1
+    assert reported[0].stage == "process"
+    assert reported[0].error_type == "RuntimeError"
+    assert reported[0].reaction_sent is False
 
 
 @pytest.mark.asyncio
-async def test_unknown_send_result_is_owned_by_reply_fulfillment(
+async def test_entry_logs_decision_payload_after_delivery(
     chat_module: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = SimpleNamespace(fulfill=0)
-    pending_reply = SimpleNamespace(
-        reply="测试回复",
-        reply_to_message_id=None,
-        operation_id="reply-operation-unknown",
-        request_trace_id="test-trace-unknown",
-        reason="platform_summon",
-        reaction_sent=False,
-    )
+    """送达后入口输出判定日志（payload 来自处理器返回的已送达回复）。"""
+    logged: list[object] = []
 
     class _Handler:
         @staticmethod
         async def process_message(
             _bot: object,
             _event: object,
-            **_kwargs: object,
+            **kwargs: object,
         ) -> object:
-            return pending_reply
+            send_reply = cast("Callable[[Any], Any]", kwargs["send_reply"])
+            pending = _pending_reply(reply_to_message_id="9")
+            await send_reply(pending)
+            return pending
 
         @staticmethod
-        async def report_reply_failure(
-            **_kwargs: object,
-        ) -> None:
-            return None
+        def _log_decision(payload: object) -> None:
+            logged.append(payload)
 
-    class _Workflow:
-        @staticmethod
-        async def fulfill(
-            actual_pending_reply: object,
-            *,
-            send_reply: Callable[[object], Any],
-            **_kwargs: object,
-        ) -> None:
-            calls.fulfill += 1
-            await send_reply(actual_pending_reply)
-
-    async def _unknown_send(_message: object) -> None:
-        msg = "网络超时，平台是否接收未知"
-        raise TimeoutError(msg)
-
-    _install_allowed_entry_dependencies(
-        chat_module,
-        monkeypatch,
-        _Handler(),
-        _Workflow(),
-    )
-    monkeypatch.setattr(chat_module.matcher, "send", _unknown_send)
-    _install_dispatch(chat_module, monkeypatch)
+    _install_allowed_entry_dependencies(chat_module, monkeypatch, _Handler())
 
     await chat_module.handle_group_message(
-        cast("Bot", cast("Any", object())),
-        cast("GroupMessageEvent", SimpleNamespace(group_id=114514)),
+        cast("Any", _EntryBot([{"message_id": 1}])),
+        cast("Any", SimpleNamespace(group_id=114514, message_id=99)),
         {},
     )
 
-    assert calls.fulfill == 1
+    assert logged == [{"reply_action": "replied"}]
+
+
+@pytest.mark.asyncio
+async def test_entry_keeps_delivered_reply_when_decision_logging_fails(
+    chat_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """已送达后的判定日志失败：只记安全诊断，绝不补发群内错误文本。
+
+    入口只有在同步发送与三项后置动作全部成功后才拿到 ``pending_reply``；
+    此后的判定日志属于送达后尽力而为的观测，失败不得回流到
+    ``report_reply_failure``（那会把成功送达误报成失败并二次发群）。
+    """
+    from komari_bot.plugins.komari_chat.handlers.message_handler import (
+        GROUP_ERROR_TEXT,
+    )
+
+    observed = SimpleNamespace(reported=[], logged=[])
+    bot = _EntryBot([{"message_id": 7788}])
+
+    class _Handler:
+        @staticmethod
+        async def process_message(
+            _bot: object,
+            _event: object,
+            **kwargs: object,
+        ) -> object:
+            send_reply = cast("Callable[[Any], Any]", kwargs["send_reply"])
+            pending = _pending_reply(reply_to_message_id="9")
+            result = await send_reply(pending)
+            assert result is not None and result.state == "delivered"
+            return pending
+
+        @staticmethod
+        def _log_decision(payload: object) -> None:
+            observed.logged.append(payload)
+            msg = "模拟判定日志写入失败"
+            raise RuntimeError(msg)
+
+        @staticmethod
+        async def report_reply_failure(**kwargs: object) -> None:
+            observed.reported.append(kwargs["failure"])
+
+    _install_allowed_entry_dependencies(chat_module, monkeypatch, _Handler())
+    monkeypatch.setattr(chat_module, "logger", _LoggerStub())
+
+    await chat_module.handle_group_message(
+        cast("Any", bot),
+        cast("Any", SimpleNamespace(group_id=114514, message_id=99)),
+        {},
+    )
+
+    assert observed.logged == [{"reply_action": "replied"}]
+    assert observed.reported == [], "已送达后的日志失败不得上报回复失败"
+    assert len(bot.calls) == 1, "已送达回复不得因日志失败被再次发送"
+    sent_texts = [
+        cast("dict[str, Any]", segment)["data"]["text"]
+        for call in bot.calls
+        for segment in cast("list[dict[str, Any]]", call["message"])
+        if cast("dict[str, Any]", segment)["type"] == "text"
+    ]
+    assert GROUP_ERROR_TEXT not in sent_texts
+
+
+# ── 片段刷盘生命周期（保留） ──────────────────────────────────
 
 
 class _FakeAsyncio:
@@ -673,244 +807,6 @@ async def _wait_for(
             msg = "等待 worker 节拍超时"
             raise AssertionError(msg)
         await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
-async def test_startup_hook_starts_worker_and_shutdown_cancels_it(
-    chat_module: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """startup 钩子启动履约轮询任务，shutdown 钩子取消并等待其终结。"""
-    # 模块加载时两个生命周期钩子已注册到 driver（nonebot lifespan 内部存储）
-    lifespan = chat_module.driver._lifespan
-    assert chat_module._start_reply_fulfillment_worker in lifespan._startup_funcs
-    assert chat_module._stop_reply_fulfillment_worker in lifespan._shutdown_funcs
-
-    fake_asyncio = _FakeAsyncio()
-    monkeypatch.setattr(chat_module, "asyncio", fake_asyncio)
-    retry_calls: list[int] = []
-
-    class _Workflow:
-        @staticmethod
-        async def recover_pending() -> int:
-            retry_calls.append(1)
-            return 0
-
-    monkeypatch.setattr(
-        chat_module,
-        "get_config",
-        lambda: SimpleNamespace(reply_fulfillment_worker_interval_seconds=30),
-    )
-    monkeypatch.setattr(
-        chat_module,
-        "_get_or_build_reply_fulfillment",
-        lambda: _Workflow(),
-        raising=False,
-    )
-
-    await chat_module._start_reply_fulfillment_worker()
-    task = chat_module._reply_fulfillment_worker_task
-    assert task is not None
-    assert task is fake_asyncio.created_tasks[-1]
-    assert not task.done()
-
-    # 重复 start 幂等：任务已在运行时不重复创建
-    await chat_module._start_reply_fulfillment_worker()
-    assert len(fake_asyncio.created_tasks) == 1
-
-    # 第一拍：构建 handler、执行 retry，随后按配置间隔睡眠
-    await _wait_for(lambda: len(fake_asyncio.sleep_calls) == 1)
-    assert retry_calls == [1]
-    assert fake_asyncio.sleep_calls == [30]
-
-    # shutdown：取消任务并等待退出，全局引用清空
-    await chat_module._stop_reply_fulfillment_worker()
-    assert chat_module._reply_fulfillment_worker_task is None
-    assert task.cancelled()
-    assert task.done()
-
-
-@pytest.mark.asyncio
-async def test_worker_interval_shrinks_to_five_seconds_after_polling_exception(
-    chat_module: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """一轮轮询抛出普通异常后，下一拍等待间隔收缩到 5 秒并记录错误日志。"""
-    fake_asyncio = _FakeAsyncio()
-    monkeypatch.setattr(chat_module, "asyncio", fake_asyncio)
-    monkeypatch.setattr(
-        chat_module,
-        "get_config",
-        lambda: SimpleNamespace(reply_fulfillment_worker_interval_seconds=30),
-    )
-    errors_logged: list[int] = []
-
-    def _record_exception(*_args: object, **_kwargs: object) -> None:
-        errors_logged.append(1)
-
-    monkeypatch.setattr(
-        chat_module,
-        "logger",
-        SimpleNamespace(exception=_record_exception),
-    )
-
-    attempts = {"count": 0}
-
-    class _Workflow:
-        @staticmethod
-        async def recover_pending() -> int:
-            attempts["count"] += 1
-            if attempts["count"] == 1:
-                msg = "模拟履约轮询失败"
-                raise RuntimeError(msg)
-            return 0
-
-    monkeypatch.setattr(
-        chat_module,
-        "_get_or_build_reply_fulfillment",
-        lambda: _Workflow(),
-        raising=False,
-    )
-
-    await chat_module._start_reply_fulfillment_worker()
-    task = chat_module._reply_fulfillment_worker_task
-    assert task is not None
-
-    # 第一拍抛出普通异常：间隔收缩到 5 秒，并记录一条错误日志
-    await _wait_for(lambda: len(fake_asyncio.sleep_calls) == 1)
-    assert fake_asyncio.sleep_calls == [5]
-    assert errors_logged == [1]
-
-    # 放行后第二拍恢复正常：按配置读取的间隔继续轮询
-    fake_asyncio.release_next_sleep()
-    await _wait_for(lambda: len(fake_asyncio.sleep_calls) == 2)
-    assert fake_asyncio.sleep_calls[1] == 30
-
-    await chat_module._stop_reply_fulfillment_worker()
-    assert task.cancelled()
-
-
-@pytest.mark.asyncio
-async def test_worker_cancel_exits_cleanly_without_extra_side_effects(
-    chat_module: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """外部取消任务：CancelledError 不被吞掉，任务以 cancelled 结束且无多余轮询。"""
-    fake_asyncio = _FakeAsyncio()
-    monkeypatch.setattr(chat_module, "asyncio", fake_asyncio)
-    monkeypatch.setattr(
-        chat_module,
-        "get_config",
-        lambda: SimpleNamespace(reply_fulfillment_worker_interval_seconds=30),
-    )
-    retry_calls: list[int] = []
-
-    class _Workflow:
-        @staticmethod
-        async def recover_pending() -> int:
-            retry_calls.append(1)
-            return 0
-
-    monkeypatch.setattr(
-        chat_module,
-        "_get_or_build_reply_fulfillment",
-        lambda: _Workflow(),
-        raising=False,
-    )
-
-    await chat_module._start_reply_fulfillment_worker()
-    task = chat_module._reply_fulfillment_worker_task
-    assert task is not None
-    await _wait_for(lambda: len(fake_asyncio.sleep_calls) == 1)
-    assert len(retry_calls) == 1
-
-    task.cancel()
-    with suppress(asyncio.CancelledError):
-        await task
-
-    # 干净退出：任务以 cancelled 状态终结，且不再产生 retry / sleep 副作用
-    assert task.cancelled()
-    assert retry_calls == [1]
-    assert fake_asyncio.sleep_calls == [30]
-
-    # 收尾：shutdown 语义对已终结任务幂等，全局引用清空
-    await chat_module._stop_reply_fulfillment_worker()
-    assert chat_module._reply_fulfillment_worker_task is None
-
-
-@pytest.mark.asyncio
-async def test_worker_rethrows_cancelled_error_from_handler(
-    chat_module: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """handler 内部冒出的 CancelledError 被原样重抛：不降级、不继续循环、无错误日志。"""
-    fake_asyncio = _FakeAsyncio()
-    monkeypatch.setattr(chat_module, "asyncio", fake_asyncio)
-    monkeypatch.setattr(
-        chat_module,
-        "get_config",
-        lambda: SimpleNamespace(reply_fulfillment_worker_interval_seconds=30),
-    )
-    errors_logged: list[int] = []
-
-    def _record_exception(*_args: object, **_kwargs: object) -> None:
-        errors_logged.append(1)
-
-    monkeypatch.setattr(
-        chat_module,
-        "logger",
-        SimpleNamespace(exception=_record_exception),
-    )
-    retry_calls: list[int] = []
-
-    class _Workflow:
-        @staticmethod
-        async def recover_pending() -> int:
-            retry_calls.append(1)
-            raise asyncio.CancelledError
-
-    monkeypatch.setattr(
-        chat_module,
-        "_get_or_build_reply_fulfillment",
-        lambda: _Workflow(),
-        raising=False,
-    )
-
-    await chat_module._start_reply_fulfillment_worker()
-    task = chat_module._reply_fulfillment_worker_task
-    assert task is not None
-    with suppress(asyncio.CancelledError):
-        await task
-
-    # CancelledError 未被吞掉：任务以 cancelled 终结，未降级为 5 秒、未继续轮询
-    assert task.cancelled()
-    assert retry_calls == [1]
-    assert fake_asyncio.sleep_calls == []
-    assert errors_logged == []
-
-
-def test_fulfillment_config_reads_only_the_chat_config_owner(
-    chat_module: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """TSK-192 phase B / TSK-197: fulfillment never reads retired context controls."""
-    from komari_bot.plugins.komari_chat.config_schema import (
-        KomariChatConfigSchema,
-    )
-
-    chat_config = KomariChatConfigSchema(
-        proactive_cooldown=44,
-        reply_fulfillment_batch_size=17,
-    )
-    monkeypatch.setattr(chat_module, "get_config", lambda: chat_config)
-
-    fulfillment_config = chat_module._get_reply_fulfillment_config()
-
-    assert fulfillment_config.proactive_cooldown == 44
-    assert fulfillment_config.reply_fulfillment_batch_size == 17
-    assert not hasattr(fulfillment_config, "global_interaction_enabled")
-    assert not hasattr(fulfillment_config, "global_interaction_trigger_size")
-    assert not hasattr(chat_module, "get_context_config")
 
 
 @pytest.mark.asyncio
@@ -1034,7 +930,7 @@ async def test_conversation_flush_seam_stays_closed_after_shutdown(
     await chat_module._stop_conversation_flush_worker()
 
     assert chat_module.get_conversation_flush_orchestrator() is None, (
-        "关闭竞态中的送达承诺必须拿到 None 并转入重试，而不是写入已收束实例"
+        "关闭竞态中的本次后置写入必须拿到 None 并安静跳过，而不是写入已收束实例"
     )
     assert chat_module.conversation_runtime.get_conversation_flush_orchestrator() is None
     assert state.orchestrator is None

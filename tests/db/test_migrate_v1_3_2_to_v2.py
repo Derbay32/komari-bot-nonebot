@@ -366,7 +366,7 @@ async def test_dry_run_and_preflight_guards() -> None:
             "--json",
         )
         assert unready.returncode != 0
-        assert "0001" in (unready.stdout + unready.stderr)
+        assert "0002" in (unready.stdout + unready.stderr)
         assert src_url not in (unready.stdout + unready.stderr)
         assert dst_url not in (unready.stdout + unready.stderr)
 
@@ -456,12 +456,10 @@ async def test_apply_idempotency_sequences_and_source_readonly() -> None:
         first_report = json.loads(first.stdout)
         assert first_report["dry_run"] is False
         assert first_report["tables"]["user_favorability"]["inserted_rows"] == 2
-        assert (
-            first_report["tables"]["user_favorability_adjustment_ledger"][
-                "inserted_rows"
-            ]
-            == 1
-        )
+        # ADR-0026 / TSK-229: the downstream idempotency ledger is retired, so
+        # the script no longer migrates it and must not report the table.
+        assert "user_favorability_adjustment_ledger" not in first_report["tables"]
+        assert first_report["target_revision"] == "0002"
         assert first_report["tables"]["komari_knowledge"]["inserted_rows"] == 2
         assert first_report["tables"]["komari_user_bans"]["inserted_rows"] == 1
         assert (
@@ -547,7 +545,6 @@ async def test_apply_idempotency_sequences_and_source_readonly() -> None:
         second_report = json.loads(second.stdout)
         for table_name in (
             "user_favorability",
-            "user_favorability_adjustment_ledger",
             "komari_knowledge",
             "komari_user_bans",
             "komari_user_ban_notification_outbox",

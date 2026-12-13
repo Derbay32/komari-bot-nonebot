@@ -191,10 +191,6 @@ class _RedisBuffer:
         self.pushed.append(message)
 
 
-class _UnusedFulfillment:
-    pass
-
-
 class _UnusedReservation:
     pass
 
@@ -203,11 +199,11 @@ class _UnusedDecision:
     pass
 
 
-async def test_real_dsh_result_enters_existing_pending_fulfillment_seam(
+async def test_real_dsh_result_enters_pending_reply_delivery_seam(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A real DSH result reaches the existing PendingReply fulfillment object."""
+    """A real DSH result reaches the PendingReply delivery payload."""
     responses = (
         ToolCallResponse("final_response", {"content": "进入履约的回复"}),
         ToolCallResponse(
@@ -244,7 +240,6 @@ async def test_real_dsh_result_enters_existing_pending_fulfillment_seam(
         handler = handler_module.MessageHandler(
             redis=_RedisBuffer([_message(1)]),
             hindsight_memory=memory,
-            reply_fulfillment=_UnusedFulfillment(),
             proactive_reservation=_UnusedReservation(),
             decision_engine=_UnusedDecision(),
             dsh_chat=service,
@@ -275,7 +270,7 @@ async def test_real_dsh_result_enters_existing_pending_fulfillment_seam(
     assert pending.reply_to_message_id == "m-0"
     assert not hasattr(pending, "hindsight_target_fingerprint")
     assert not hasattr(pending.reply_result, "hindsight_target_fingerprint")
-    assert pending.fulfillment_id
+    assert pending.message.message_id == "m-0"
 
 
 class _DebugReservedError(AssertionError):
@@ -330,7 +325,6 @@ async def test_real_dsh_debug_uses_same_preset_without_side_effects(
         handler = handler_module.MessageHandler(
             redis=redis,
             hindsight_memory=memory,
-            reply_fulfillment=_UnusedFulfillment(),
             proactive_reservation=_ForbiddenReservation(),
             decision_engine=_UnusedDecision(),
             dsh_chat=service,

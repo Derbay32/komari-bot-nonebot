@@ -1,9 +1,10 @@
-"""Neutral Redis key definitions for recent-context and fulfillment evidence.
+"""Neutral Redis key definitions for the shared recent-context buffer.
 
-The strings are live fulfillment identities and must remain byte-for-byte
-stable.  Memory-only staging/processing/global-interaction keys and the dead
-session/last-message metadata no longer have a runtime reader or writer and are
-not defined here.
+The key string is the live recent-context identity and must remain
+byte-for-byte stable.  Memory-only staging/processing/global-interaction keys,
+the dead session/last-message metadata and (since ADR-0026 / TSK-229) the
+retired chat fulfillment evidence namespace no longer have a runtime reader or
+writer and are not defined here.
 """
 
 
@@ -15,18 +16,10 @@ class RedisKeys:
     # Recent message buffer
     BUFFER = f"{PREFIX}:buffer:%s"
 
-    # Chat fulfillment idempotency evidence
-    CHAT_COMMIT_STEP = f"{PREFIX}:chat_commit:%s:%s"
-
     @classmethod
     def buffer(cls, group_id: str) -> str:
         """Return the recent-message buffer key for a group."""
         return cls.BUFFER % group_id
-
-    @classmethod
-    def chat_commit_step(cls, operation_id: str, step: str) -> str:
-        """Return the once-only chat fulfillment evidence key."""
-        return cls.CHAT_COMMIT_STEP % (operation_id, step)
 
 
 __all__ = ["RedisKeys"]

@@ -11,31 +11,26 @@ SQLModel 字段在 Pyright 下被推断为 Python 值类型而非列表达式，
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
 
 from nonebot import logger
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 
-from .errors import FavorabilityIdempotencyConflictError, UserDataUnavailableError
+from .errors import UserDataUnavailableError
 from .models import (
     FavorabilityAdjustmentResult,
     FavorabilitySetResult,
     UserFavorability,
 )
-from .orm_models import (
-    UserFavorabilityAdjustmentLedgerRow,
-    UserFavorabilityRow,
-)
+from .orm_models import UserFavorabilityRow
 
 if TYPE_CHECKING:
-    from sqlalchemy.engine import CursorResult
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from .config_schema import DynamicConfigSchema
 
 _FAV = UserFavorabilityRow.__table__
-_LEDGER = UserFavorabilityAdjustmentLedgerRow.__table__
 
 
 def _open_session() -> "AsyncSession":
@@ -72,7 +67,7 @@ class UserDataDB:
 
         未就绪时抛 :class:`UserDataUnavailableError`，其类属性
         ``error_code == "service_unavailable"``，供上游（如 komari_chat
-        承诺执行器）按结构化错误码分类；消息正文保持原状。
+        好感度后置动作）按结构化错误码分类；消息正文保持原状。
         """
         if not self._ready:
             msg = "UserDataDB 连接池未初始化"
@@ -112,77 +107,19 @@ class UserDataDB:
         self,
         user_id: str,
         delta: int,
-        *,
-        operation_id: str | None = None,
     ) -> FavorabilityAdjustmentResult:
         """原子调整用户当前好感度，并限制在 [0, 400]。"""
         self._require_ready()
 
         logger.debug(
-            "[UserDataDB] 开始调整好感度: user={} delta={} initial={} idempotent={}",
+            "[UserDataDB] 开始调整好感度: user={} delta={} initial={}",
             user_id,
             delta,
             self.config.initial_favorability,
-            operation_id is not None,
         )
         session = _open_session()
         try:
             async with session.begin():
-                if operation_id is not None:
-                    operation_id = operation_id.strip()
-                    if not operation_id:
-                        msg = "operation_id 不能为空"
-                        raise ValueError(msg)
-                    claimed = (
-                        await session.execute(
-                            postgres_insert(UserFavorabilityAdjustmentLedgerRow)
-                            .values(
-                                operation_id=operation_id,
-                                user_id=user_id,
-                                requested_delta=delta,
-                            )
-                            .on_conflict_do_nothing()
-                            .returning(_LEDGER.c.operation_id)
-                        )
-                    ).scalar_one_or_none()
-                    if claimed is None:
-                        existing = (
-                            await session.execute(
-                                select(
-                                    _LEDGER.c.user_id,
-                                    _LEDGER.c.requested_delta,
-                                    _LEDGER.c.before_value,
-                                    _LEDGER.c.after_value,
-                                    _LEDGER.c.result_updated_at,
-                                ).where(_LEDGER.c.operation_id == operation_id)
-                            )
-                        ).one_or_none()
-                        if existing is None:
-                            msg = "好感度幂等账本记录不可用"
-                            raise RuntimeError(msg)
-                        existing_user = str(existing[0])
-                        existing_delta = int(existing[1])
-                        before_value = existing[2]
-                        after_value = existing[3]
-                        result_updated_at = existing[4]
-                        if (
-                            before_value is None
-                            or after_value is None
-                            or result_updated_at is None
-                        ):
-                            msg = "好感度幂等账本记录不可用"
-                            raise RuntimeError(msg)
-                        if existing_user != user_id or existing_delta != delta:
-                            msg = "好感度 operation_id 与既有请求载荷冲突"
-                            raise FavorabilityIdempotencyConflictError(msg)
-                        return FavorabilityAdjustmentResult.from_values(
-                            user_id=existing_user,
-                            before=int(before_value),
-                            delta=existing_delta,
-                            after=int(after_value),
-                            updated_at=result_updated_at.isoformat(),
-                        )
-
                 statement = postgres_insert(UserFavorabilityRow).values(
                     user_id=user_id,
                     favorability=self.config.initial_favorability,
@@ -223,17 +160,6 @@ class UserDataDB:
                         )
                     )
                 ).one()
-
-                if operation_id is not None:
-                    await session.execute(
-                        update(UserFavorabilityAdjustmentLedgerRow)
-                        .where(_LEDGER.c.operation_id == operation_id)
-                        .values(
-                            before_value=before,
-                            after_value=int(row[1]),
-                            result_updated_at=row[2],
-                        )
-                    )
         finally:
             await session.close()
 
@@ -254,48 +180,6 @@ class UserDataDB:
             after=after,
             updated_at=row[2].isoformat(),
         )
-
-    async def delete_favorability_operation(self, operation_id: str) -> bool:
-        """精确删除一条好感度幂等账本，幂等返回是否实际删除。
-
-        只按 ``operation_id`` 主键删除单条账本，不影响好感度现值；
-        履约终态清理在保护期结束时用它清除下游幂等证据。
-        """
-        self._require_ready()
-        session = _open_session()
-        try:
-            async with session.begin():
-                result = cast(
-                    "CursorResult[Any]",
-                    await session.execute(
-                        delete(UserFavorabilityAdjustmentLedgerRow).where(
-                            _LEDGER.c.operation_id == operation_id
-                        )
-                    ),
-                )
-        finally:
-            await session.close()
-        return int(result.rowcount or 0) > 0
-
-    async def cleanup_adjustment_ledger(self, *, retention_days: int) -> int:
-        """清理超过防重窗口的好感度 operation 账本。"""
-        self._require_ready()
-        session = _open_session()
-        try:
-            async with session.begin():
-                result = cast(
-                    "CursorResult[Any]",
-                    await session.execute(
-                        delete(UserFavorabilityAdjustmentLedgerRow).where(
-                            _LEDGER.c.created_at
-                            < func.now()
-                            - func.make_interval(0, 0, 0, max(1, retention_days))
-                        )
-                    ),
-                )
-        finally:
-            await session.close()
-        return int(result.rowcount or 0)
 
     async def set_user_favorability(
         self,
