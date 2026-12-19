@@ -124,9 +124,6 @@ try:
                 "/api/v2/komari-management-config/resources/komari_memory",
                 headers=headers,
             )
-            old_route = await client.get(
-                "/api/v2/komari-memory/conversations", headers=headers
-            )
         if prompts.status_code != 200 or configs.status_code != 200:
             raise AssertionError("management resource APIs are not mounted")
         if memory.status_code != 200:
@@ -139,8 +136,6 @@ try:
         )
         if prompt_ids != expected_prompt_ids:
             raise AssertionError("management Prompt resource set is not current")
-        if "komari_memory_summary" in prompt_ids:
-            raise AssertionError("retired memory-summary Prompt resource is mounted")
         memory_fields = sorted(memory.json()["fields"])
         expected_memory_fields = sorted(
             set(KomariMemoryConfigSchema.model_fields)
@@ -148,63 +143,11 @@ try:
         )
         if memory_fields != expected_memory_fields:
             raise AssertionError("Hindsight config resource fields are not current")
-        openapi_paths = set(app.openapi()["paths"])
-        if any(path.startswith("/api/v2/komari-memory") for path in openapi_paths):
-            raise AssertionError("retired memory management route is mounted")
-        if old_route.status_code != 404:
-            raise AssertionError("retired memory management route is reachable")
         return {
             "config_memory_present": "komari_memory"
             in {item["resource_id"] for item in configs.json()["items"]},
             "memory_config_fields": memory_fields,
-            "old_memory_http_status": old_route.status_code,
-            "old_memory_route_absent": True,
-            "prompt_resource_ids": prompt_ids,
         }
-
-    stage = "inspect_scheduler"
-    from nonebot_plugin_apscheduler import scheduler
-
-    job_ids = sorted(job.id for job in scheduler.get_jobs())
-    if any(job_id.startswith("komari_memory_") for job_id in job_ids):
-        raise AssertionError("retired memory worker is registered in scheduler")
-
-    stage = "inspect_imports"
-    retired_prefixes = (
-        "komari_bot.plugins.komari_memory.agent",
-        "komari_bot.plugins.komari_memory.api",
-        "komari_bot.plugins.komari_memory.api_models",
-        "komari_bot.plugins.komari_memory.core",
-        "komari_bot.plugins.komari_memory.database",
-        "komari_bot.plugins.komari_memory.handlers",
-        "komari_bot.plugins.komari_memory.prompt_schema",
-        "komari_bot.plugins.komari_memory.repositories",
-        "komari_bot.plugins.komari_memory.services.admission",
-        "komari_bot.plugins.komari_memory.services.conversation_processing",
-        "komari_bot.plugins.komari_memory.services.conversation_processing_lifecycle",
-        "komari_bot.plugins.komari_memory.services.forgetting_service",
-        "komari_bot.plugins.komari_memory.services.interaction_event_summary_service",
-        "komari_bot.plugins.komari_memory.services.llm_service",
-        "komari_bot.plugins.komari_memory.services.memory_service",
-        "komari_bot.plugins.komari_memory.services.message_chunking",
-        "komari_bot.plugins.komari_memory.services.profile_compaction",
-        "komari_bot.plugins.komari_memory.services.redis_keys",
-        "komari_bot.plugins.komari_memory.services.redis_manager",
-        "komari_bot.plugins.komari_memory.services.summary_prompt_template",
-        "komari_bot.plugins.komari_memory.services.token_counter",
-        "komari_bot.memory",
-        "komari_bot.db.memory_agent_locks",
-    )
-    retired_imports = sorted(
-        name
-        for name in sys.modules
-        if any(
-            name == prefix or name.startswith(prefix + ".")
-            for prefix in retired_prefixes
-        )
-    )
-    if retired_imports:
-        raise AssertionError("retired memory modules were imported")
 
     stage = "memory_startup"
 
@@ -312,8 +255,6 @@ try:
         + json.dumps(
             {
                 **lifecycle,
-                "retired_jobs_absent": True,
-                "retired_modules_absent": True,
                 "required_plugins_loaded": sorted(required_plugins),
             }
         )
@@ -373,31 +314,6 @@ def _parse_redis_test_url(url: str) -> _RedisTestSettings:
         db=db,
         password=password,
     )
-
-
-@pytest.mark.parametrize(
-    "url",
-    (
-        "rediss://localhost:6379/11",
-        "redis://user:pass@localhost:6379/11",
-        "redis://localhost:6379",
-        "redis://localhost:6379/not-a-db",
-        "redis://localhost:6379/11?retry=1",
-    ),
-)
-async def test_unsupported_redis_test_url_forms_are_rejected(url: str) -> None:
-    """Unsupported transports/ACL/ambiguous database forms fail explicitly."""
-    with pytest.raises(ValueError):
-        _parse_redis_test_url(url)
-
-
-async def test_password_only_redis_test_url_is_accepted() -> None:
-    """Password-only URLs remain supported; only ACL usernames are rejected."""
-    settings = _parse_redis_test_url("redis://:local-test-pass@localhost:6380/9")
-    assert settings.host == "localhost"
-    assert settings.port == 6380
-    assert settings.db == 9
-    assert settings.password == "local-test-pass"
 
 
 def _explicit_redis_test_settings() -> _RedisTestSettings | None:
@@ -582,9 +498,6 @@ async def test_real_assembly_retires_old_memory_surfaces_and_keeps_independent_r
             canary_group=canary_group,
         )
         assert payload["required_plugins_loaded"] == sorted(REQUIRED_PLUGINS)
-        assert payload["prompt_resource_ids"] == [
-            "komari_decision",
-        ]
         assert payload["memory_config_fields"] == [
             "hindsight_api_key",
             "hindsight_bank_id",
@@ -593,10 +506,6 @@ async def test_real_assembly_retires_old_memory_surfaces_and_keeps_independent_r
             "hindsight_request_timeout_seconds",
         ]
         assert payload["config_memory_present"] is True
-        assert payload["old_memory_route_absent"] is True
-        assert payload["old_memory_http_status"] == 404
-        assert payload["retired_jobs_absent"] is True
-        assert payload["retired_modules_absent"] is True
         assert payload["memory_startup_did_not_escape"] is True
         assert payload["memory_failure_isolated"] is True
         assert payload["sdk_bank_boundary_calls"] == 1

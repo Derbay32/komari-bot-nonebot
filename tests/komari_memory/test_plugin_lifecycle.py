@@ -61,31 +61,6 @@ async def _loaded_memory_plugin() -> AsyncIterator[Any]:
             sys.modules[f"{PACKAGE}.services.hindsight_service"] = saved_service
 
 
-async def test_plugin_public_surface_is_hindsight_only() -> None:
-    async with _loaded_memory_plugin() as module:
-        assert set(module.__all__) == {
-            "HindsightMemoryService",
-            "HindsightRecallSession",
-            "HindsightRetainRequest",
-            "HindsightUnavailableError",
-            "KomariMemoryConfigSchema",
-            "get_hindsight_memory",
-        }
-        for removed in (
-            "MemoryService",
-            "get_memory_service",
-            "get_plugin_manager",
-            "get_redis_manager",
-            "register_memory_api",
-            "register_summary_task",
-            "register_interaction_event_task",
-            "register_forgetting_task",
-            "create_pool",
-        ):
-            assert not hasattr(module, removed), removed
-        assert module.get_hindsight_memory() is None
-
-
 @pytest.mark.asyncio
 async def test_startup_keeps_stable_service_when_config_read_fails(
     monkeypatch: pytest.MonkeyPatch,

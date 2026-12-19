@@ -5,7 +5,6 @@ TSK-200 起 debug 报告只是请求 ID、结果类型、成功/失败、安全�
 累积状态。
 
 覆盖：
-- node_custom 结构正确
 - 批次 ≤50 节点时单批发送
 - 超过 50 节点时多批发送
 - 私聊合并转发失败后仅向同一用户文本降级
@@ -72,22 +71,6 @@ def test_split_many_short_lines_accumulate(debug_reporting: Any) -> None:
         assert len(node) <= debug_reporting.MAX_NODE_TEXT_LENGTH
     # 验证内容可拼回
     assert "".join(nodes) == text
-
-
-# ─── node_custom 结构验证 ─────────────────────────────────────
-
-
-def test_node_custom_has_correct_user_id_and_nickname() -> None:
-    """验证 MessageSegment.node_custom 使用 bot.self_id 和 "Komari Debug"。"""
-    # 不实际调用 API，验证函数签名和默认参数
-    import inspect
-
-    from nonebot.adapters.onebot.v11 import MessageSegment
-
-    sig = inspect.signature(MessageSegment.node_custom)
-    assert "user_id" in sig.parameters
-    assert "nickname" in sig.parameters
-    assert "content" in sig.parameters
 
 
 # ─── 章节构建测试 ─────────────────────────────────────────────

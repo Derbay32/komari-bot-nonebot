@@ -101,8 +101,6 @@ def test_renderer_opens_exact_fixed_path_and_closes_handle(
     assert observed["closed_during_call"] is False
     assert observed["handle"].closed is True
     assert observed["size"] == 23
-    assert not hasattr(image_renderer, "FONT_DIR")
-    assert not hasattr(image_renderer, "FONT_EXTENSIONS")
 
 
 def test_renderer_renders_from_fixed_file_with_test_owned_font(

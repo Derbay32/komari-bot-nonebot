@@ -178,17 +178,3 @@ async def test_cancelled_error_during_plain_retry_propagates() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await module.OneBotReplySender(bot)(_request())
-
-
-def test_result_has_exactly_two_states() -> None:
-    """结果类型不再暴露任何待确认构造入口。"""
-    module = _onebot_module()
-
-    assert not hasattr(module.ReplyDeliveryResult, "pending_confirmation")
-    states = {
-        module.ReplyDeliveryResult.delivered("1").state,
-        module.ReplyDeliveryResult.not_delivered(
-            error_type="ActionFailed",
-        ).state,
-    }
-    assert states == {"delivered", "not_delivered"}

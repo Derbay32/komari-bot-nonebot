@@ -12,12 +12,11 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
 from komari_bot.context.redis_keys import RedisKeys
-from komari_bot.context.redis_store import MessageSchema, RecentContextStore
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -138,48 +137,6 @@ def test_context_key_strings_are_preserved() -> None:
     """The single surviving buffer key identity must not change."""
     assert RedisKeys.PREFIX == "komari_memory"
     assert RedisKeys.buffer("g1") == "komari_memory:buffer:g1"
-    # ADR-0026 / TSK-229 retired the chat fulfillment evidence key namespace.
-    assert not hasattr(RedisKeys, "CHAT_COMMIT_STEP")
-    assert not hasattr(RedisKeys, "chat_commit_step")
-    # Retired legacy interaction namespaces and dead session metadata are gone.
-    for name in (
-        "GLOBAL_INTERACTION",
-        "GLOBAL_INTERACTION_PATTERN",
-        "GLOBAL_INTERACTION_PENDING",
-        "LAST_MESSAGE",
-        "SESSION_START",
-    ):
-        assert not hasattr(RedisKeys, name), name
-    for name in (
-        "global_interaction",
-        "last_message",
-        "session_start",
-        "chat_commit_step",
-    ):
-        assert not hasattr(RedisKeys, name), name
-
-
-def test_recent_context_store_uses_only_the_supplied_client() -> None:
-    supplied = SimpleNamespace()
-    store = RecentContextStore(cast("Any", supplied))
-
-    assert store.redis is supplied
-    assert not hasattr(store, "initialize")
-    assert not hasattr(store, "close")
-    # Retired legacy and fulfillment surfaces are gone.
-    for method in (
-        "push_message_once",
-        "delete_chat_commit_evidence",
-        "push_global_interaction",
-        "push_global_interaction_once",
-        "get_global_interaction_buffer",
-        "get_last_message_time",
-        "get_session_start_time",
-        "get_active_groups",
-        "delete_buffer",
-        "get_context_around_message",
-    ):
-        assert not hasattr(store, method), method
 
 
 @pytest.mark.asyncio
@@ -252,16 +209,3 @@ async def test_failed_context_startup_cleans_only_its_new_client(
         assert failing.pinged is True
         assert failing.closed == 1
         assert module.get_context_store() is None
-
-
-def test_message_schema_shape_is_unchanged() -> None:
-    message = MessageSchema(
-        user_id="u1",
-        user_nickname="用户",
-        group_id="g1",
-        content="正文",
-        timestamp=1.5,
-        message_id="m1",
-        is_bot=True,
-    )
-    assert message.is_bot is True

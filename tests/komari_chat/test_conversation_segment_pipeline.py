@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import inspect
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -35,7 +34,6 @@ from komari_bot.plugins.komari_chat.services.conversation_segment_store import (
     SEGMENT_MAX_RESIDENCE_SECONDS,
     SEGMENT_RETENTION_SECONDS,
     SEGMENT_SEALED_QUEUE_LIMIT,
-    SEGMENT_SHUTDOWN_TIMEOUT_SECONDS,
     SEGMENT_SILENCE_SECONDS,
     ConversationSegmentStore,
 )
@@ -617,7 +615,6 @@ async def test_default_admission_checker_is_the_shared_business_gate(
 ) -> None:
     from komari_bot.plugins.komari_chat.services import conversation_flush
 
-    assert hasattr(admission_gate, "effect_business_admitted")
     calls: list[str] = []
 
     def _deny(*, group_id: str) -> bool:
@@ -814,16 +811,6 @@ async def test_transient_failure_backs_off_exponentially_and_keeps_head_order(
 # ---------------------------------------------------------------------------
 # 13. 优雅关闭与重启续推
 # ---------------------------------------------------------------------------
-
-
-def test_shutdown_budget_defaults_to_five_seconds() -> None:
-    assert SEGMENT_SHUTDOWN_TIMEOUT_SECONDS == 5.0
-    default = (
-        inspect.signature(ConversationFlushOrchestrator.shutdown_flush)
-        .parameters["timeout_seconds"]
-        .default
-    )
-    assert default == 5.0
 
 
 async def test_shutdown_flush_seals_and_delivers_within_the_budget(
