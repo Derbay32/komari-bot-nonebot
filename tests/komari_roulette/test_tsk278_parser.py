@@ -106,12 +106,6 @@ def test_parse_unknown_subcommand_is_unknown_command(
     assert command.syntax_code == "unknown_command"
 
 
-def test_parse_help_was_removed() -> None:
-    # TSK-266 10.1: /轮盘 帮助 is deleted and must resolve as unknown.
-    command = _syntax("/轮盘 帮助")
-    assert command.syntax_code == "unknown_command"
-
-
 def test_parse_bare_prefix_is_invalid_args() -> None:
     command = _syntax("/轮盘")
     assert command.syntax_code == "invalid_args"

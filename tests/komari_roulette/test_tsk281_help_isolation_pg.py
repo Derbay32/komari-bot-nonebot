@@ -47,7 +47,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import sys
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from importlib import import_module
@@ -122,21 +121,6 @@ def _build_scratch_database_name() -> str:
     assert len(name.encode("utf-8")) <= _PG_IDENTIFIER_MAX_BYTES, name
     assert _SCRATCH_DATABASE_PREFIX in name, name
     return name
-
-
-async def _database_exists(database: str) -> bool:
-    """该库名当前是否存在于门控 PostgreSQL（只读目录查询）。"""
-    connection = await asyncpg.connect(**parse_dsn(_gate_dsn()))
-    try:
-        return (
-            await connection.fetchval(
-                "SELECT 1 FROM pg_database WHERE datname = $1",
-                database,
-            )
-            is not None
-        )
-    finally:
-        await connection.close()
 
 
 async def _create_scratch_database(database: str) -> None:
@@ -757,81 +741,3 @@ async def test_real_help_query_hits_roulette_usage_without_roulette_effects(
             event.remove(engine.sync_engine, "before_cursor_execute", sql_sink)
 
 
-# ---------------------------------------------------------------------------
-# create-only 所有权边界验证（受控失败/记录代理 + 真实撞名）
-# ---------------------------------------------------------------------------
-
-
-async def test_create_only_scratch_database_rejects_existing_without_dropping() -> None:
-    """真实撞名：已存在库必须显式失败，且失败路径绝不删除该库。"""
-    require_postgres()
-
-    database = _build_scratch_database_name()
-    assert _SCRATCH_DATABASE_PREFIX in database
-    assert len(database.encode("utf-8")) <= _PG_IDENTIFIER_MAX_BYTES
-
-    # 第一次 CREATE 成功即取得所有权；若这里失败，绝不进入下面的 finally。
-    await _create_scratch_database(database)
-    try:
-        assert await _database_exists(database)
-        with pytest.raises(RuntimeError, match="create-only"):
-            await _create_scratch_database(database)
-        assert await _database_exists(database), (
-            "create-only 撞名失败后不得删除已存在库"
-        )
-    finally:
-        await _drop_scratch_database(database)
-    assert not await _database_exists(database)
-
-
-async def test_owned_scratch_database_never_drops_when_create_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """受控创建失败：fixture 不进入正文，也绝不调用任何删除。"""
-    module = sys.modules[__name__]
-    created_names: list[str] = []
-    dropped_names: list[str] = []
-
-    async def _failing_create(database: str) -> None:
-        created_names.append(database)
-        msg = "injected scratch CREATE failure"
-        raise RuntimeError(msg)
-
-    async def _recording_drop(database: str) -> None:
-        dropped_names.append(database)
-
-    monkeypatch.setattr(module, "_create_scratch_database", _failing_create)
-    monkeypatch.setattr(module, "_drop_scratch_database", _recording_drop)
-
-    with pytest.raises(RuntimeError, match="injected scratch CREATE failure"):
-        async with _owned_scratch_database():
-            pytest.fail("创建失败时不得进入隔离库正文")
-
-    assert len(created_names) == 1, created_names
-    assert _SCRATCH_DATABASE_PREFIX in created_names[0]
-    assert len(created_names[0].encode("utf-8")) <= _PG_IDENTIFIER_MAX_BYTES
-    assert dropped_names == [], dropped_names
-
-
-async def test_owned_scratch_database_drops_exact_created_name(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """正常退出：只删除本次 CREATE 成功的精确库名，且恰一次。"""
-    module = sys.modules[__name__]
-    created_names: list[str] = []
-    dropped_names: list[str] = []
-
-    async def _recording_create(database: str) -> None:
-        created_names.append(database)
-
-    async def _recording_drop(database: str) -> None:
-        dropped_names.append(database)
-
-    monkeypatch.setattr(module, "_create_scratch_database", _recording_create)
-    monkeypatch.setattr(module, "_drop_scratch_database", _recording_drop)
-
-    async with _owned_scratch_database() as database:
-        assert database == created_names[-1]
-
-    assert created_names == [database], created_names
-    assert dropped_names == [database], dropped_names

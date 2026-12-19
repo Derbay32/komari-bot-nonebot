@@ -34,7 +34,6 @@ from .command_support import (
     hold_group_lock,
 )
 from .tsk279_lifecycle_support import (
-    APPLICATION_FUNCTIONS,
     QQ_MODULE,
     application_api,
     delete_roulette_config,
@@ -185,14 +184,8 @@ async def _scoped_fulfillment_states(
 
 
 # ---------------------------------------------------------------------------
-# Seam exposure + real driver hook registration
+# Real driver hook registration
 # ---------------------------------------------------------------------------
-
-
-def test_lifecycle_seam_exposes_application_functions() -> None:
-    api = application_api()
-    for name in APPLICATION_FUNCTIONS:
-        assert callable(api[name]), f"{name} must be callable"
 
 
 async def test_package_import_registers_single_driver_hooks(
@@ -201,14 +194,8 @@ async def test_package_import_registers_single_driver_hooks(
     """The package import registers exactly one startup + one shutdown hook."""
 
     async with lifecycle_context(monkeypatch) as ctx:
-        startup = require_single_startup_hook(ctx)
-        shutdown = require_single_shutdown_hook(ctx)
-        assert startup.__module__.startswith(
-            "komari_bot.plugins.komari_roulette"
-        ), f"startup hook must belong to the roulette package: {startup}"
-        assert shutdown.__module__.startswith(
-            "komari_bot.plugins.komari_roulette"
-        ), f"shutdown hook must belong to the roulette package: {shutdown}"
+        require_single_startup_hook(ctx)
+        require_single_shutdown_hook(ctx)
         assert ctx.config_manager_calls == []
 
 

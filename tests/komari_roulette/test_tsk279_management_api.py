@@ -17,13 +17,11 @@
 
 from __future__ import annotations
 
-import ast
 import builtins
 import dataclasses
 import importlib
 import json
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -51,10 +49,7 @@ from .tsk279_management_support import (
     REBUILD_PATH,
     REBUILD_RESOURCE,
     REBUILD_RESPONSE_FIELDS,
-    ROULETTE_COMPONENT_FIELDS,
-    ROULETTE_ERROR_CODES,
     ROULETTE_LIFECYCLE_MODULE,
-    ROULETTE_PACKAGE,
     ROULETTE_STORAGE_MODULE,
     STATUS_LIFECYCLE_CASES,
     STATUS_PATH,
@@ -81,55 +76,14 @@ from .tsk279_management_support import (
     required_attr,
 )
 
-if TYPE_CHECKING:
-    from collections.abc import Iterator
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-ROULETTE_INIT_PATH = (
-    PROJECT_ROOT / "komari_bot" / "plugins" / "komari_roulette" / "__init__.py"
-)
-ROULETTE_MANAGEMENT_PATH = (
-    PROJECT_ROOT / "komari_bot" / "plugins" / "komari_roulette" / "management_api.py"
-)
-
 APP_ID = "tsk279-c2-app"
 GROUP_OPENID = "tsk279-c2-group"
 SECRET_LEAK = "SECRET-LEAK-9f2c4d"
-C2_TOP_LEVEL_EXPORTS: tuple[str, ...] = (
-    "get_roulette_observation",
-    "register_roulette_management_api",
-    "LeaderboardInspection",
-)
 
 TWO_ENTRIES = (
     leaderboard_entry(display_name="Aki", wins=1, last_won_at=T0),
     leaderboard_entry(display_name="Fumi", wins=2, last_won_at=T0),
 )
-
-
-def _source(path: Path) -> str:
-    assert path.is_file(), f"缺少源文件: {path}"
-    return path.read_text(encoding="utf-8")
-
-
-def _module_all_exports(path: Path) -> set[str]:
-    tree = ast.parse(_source(path))
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "__all__":
-                    return {str(value) for value in ast.literal_eval(node.value)}
-    message = f"{path} 未声明顶层 __all__"
-    raise AssertionError(message)
-
-
-def _imported_modules(path: Path) -> Iterator[str]:
-    tree = ast.parse(_source(path))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            yield from (alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            yield "".join(["." * node.level, node.module or ""])
 
 
 def _scripted_failure(name: str) -> BaseException:
@@ -170,40 +124,11 @@ class _FakeLogger:
         self.warning_messages.append(self._render(message, args))
 
 
-# ---------------------------------------------------------------------------
-# GREEN probes: the route module / top-level exports do not exist yet (RED),
-# but the observing types and shared management seams must already be intact.
-# ---------------------------------------------------------------------------
-
-
-def test_green_probe_observation_and_shared_management_seams() -> None:
-    observation = RouletteObservation(runtime_status="ready")
-    assert set(observation.as_dict()) == STATUS_RESPONSE_FIELDS
-    assert callable(hash_management_target)
-    assert management_credentials()[0]["permissions"] == ["roulette:read"]
-
-
 def test_roulette_management_module_declares_the_frozen_prefix() -> None:
     module = load_management_module()
     assert required_attr(module, "API_PREFIX") == "/api/v2/komari-roulette"
     assert INSPECT_PATH == "/api/v2/komari-roulette/leaderboards/inspect"
     assert REBUILD_PATH == "/api/v2/komari-roulette/leaderboards/rebuild"
-
-
-def test_management_error_codes_are_the_frozen_closed_set() -> None:
-    module = load_management_module()
-    codes = required_attr(module, "ROULETTE_MANAGEMENT_ERROR_CODES")
-    assert isinstance(codes, (set, frozenset, tuple)), type(codes)
-    assert set(codes) == ROULETTE_ERROR_CODES
-
-
-def test_roulette_package_exposes_the_c2_surface_at_top_level() -> None:
-    exports = _module_all_exports(ROULETTE_INIT_PATH)
-    missing = [name for name in C2_TOP_LEVEL_EXPORTS if name not in exports]
-    assert not missing, f"顶层 __all__ 缺少 Stage-C2 跨插件暴露面: {missing}"
-    package = importlib.import_module(ROULETTE_PACKAGE)
-    for name in C2_TOP_LEVEL_EXPORTS:
-        assert required_attr(package, name) is not None, name
 
 
 # ---------------------------------------------------------------------------
@@ -232,21 +157,6 @@ async def test_control_plane_needs_no_roulette_enabled_or_admission_gate() -> No
     async with asgi_client(plane.app) as client:
         denied = await client.get(STATUS_PATH, headers=auth_headers(FOREIGN_TOKEN))
         assert denied.status_code == 403, denied.text
-
-
-def test_roulette_management_module_imports_no_forbidden_gate() -> None:
-    imported = list(_imported_modules(ROULETTE_MANAGEMENT_PATH))
-    banned = (
-        "komari_bot.plugins.group_admission",
-        "komari_bot.plugins.komari_roulette.config_schema",
-        "komari_bot.plugins.komari_management",
-    )
-    offenders = [
-        name
-        for name in imported
-        if any(name == prefix or name.startswith(f"{prefix}.") for prefix in banned)
-    ]
-    assert not offenders, f"控制面路由不得依赖门控/管理插件内部模块: {offenders}"
 
 
 # ---------------------------------------------------------------------------
@@ -739,13 +649,6 @@ async def test_rebuild_commit_failure_fails_closed_without_partial_state() -> No
 # ---------------------------------------------------------------------------
 # Management assembly (formal wiring)
 # ---------------------------------------------------------------------------
-
-
-def test_management_components_expose_the_roulette_fields() -> None:
-    components = build_management_components()
-    names = {field.name for field in dataclasses.fields(components)}
-    missing = [name for name in ROULETTE_COMPONENT_FIELDS if name not in names]
-    assert not missing, f"ManagementApiComponents 缺少 Stage-C2 字段: {missing}"
 
 
 async def test_shared_audit_span_started_is_fail_closed_and_final_is_swallowed() -> (

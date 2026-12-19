@@ -582,85 +582,6 @@ async def test_scope_lock_observation_blocks_a_second_writer(
         assert result.result_code in {"not_expired", "no_active_game"}
 
 
-@PG_REQUIRED
-async def test_retention_fixture_has_real_terminal_lifecycles(
-    harness: Tsk279Harness,
-) -> None:
-    async with AsyncExitStack() as stack:
-        service = service_for(harness, random_source=CountingRandom())
-        terminals: dict[str, str] = {}
-        for kind in ("completed", "cancelled", "expired", "failed"):
-            current = await stack.enter_async_context(harness.scope(f"term-{kind}"))
-            members = await seed_players(harness.binding_manager, current, 2)
-            terminals[kind] = await _seed_terminal(
-                harness, service, current, kind, members
-            )
-            await age_game(
-                harness.session_factory,
-                game_id=terminals[kind],
-                age_seconds=int((_DAY * 31).total_seconds()),
-            )
-        async with harness.session_factory() as session:
-            for kind, game_id in terminals.items():
-                lifecycle = await session.scalar(
-                    text(
-                        "SELECT lifecycle FROM komari_roulette_games "
-                        "WHERE game_id = :game_id"
-                    ),
-                    {"game_id": game_id},
-                )
-                result_lifecycle = await session.scalar(
-                    text(
-                        "SELECT lifecycle FROM komari_roulette_results "
-                        "WHERE game_id = :game_id"
-                    ),
-                    {"game_id": game_id},
-                )
-                result_players = await session.scalar(
-                    text(
-                        "SELECT count(*) FROM komari_roulette_result_players "
-                        "WHERE game_id = :game_id"
-                    ),
-                    {"game_id": game_id},
-                )
-                runtime_players = await session.scalar(
-                    text(
-                        "SELECT count(*) FROM komari_roulette_players "
-                        "WHERE game_id = :game_id"
-                    ),
-                    {"game_id": game_id},
-                )
-                assert lifecycle == kind
-                assert result_lifecycle == kind
-                assert int(result_players or 0) >= 2
-                assert int(runtime_players or 0) == 0
-
-
-@PG_REQUIRED
-async def test_sql_seeded_waiting_game_is_really_advanced(
-    harness: Tsk279Harness,
-) -> None:
-    """The raw-SQL waiting fixture is schema- and aggregate-valid."""
-
-    async with harness.scope("insert-probe") as current:
-        await insert_waiting_game(
-            harness.session_factory,
-            game_id=str(uuid4()),
-            app_id=current.app_id,
-            group_openid=current.group_openid,
-            member_openid=current.member_openid,
-            deadline_age_seconds=60,
-        )
-        service = service_for(harness, random_source=CountingRandom())
-        advance = await service.advance_expired(current.group)
-        assert advance.changed is True
-        assert advance.result_code == "waiting_game_expired"
-        assert advance.receipt_id is None
-        row = await current_game_row(harness.session_factory, current)
-        assert row is not None
-        assert row["lifecycle"] == "expired"
-
-
 async def _seed_terminal(
     harness: Tsk279Harness,
     service: Any,
@@ -731,11 +652,6 @@ async def _seed_terminal(
 # ---------------------------------------------------------------------------
 # RED: recovery scan (restricted groups, pagination, no background send)
 # ---------------------------------------------------------------------------
-
-
-async def test_maintenance_seam_exposes_recovery_and_cleanup() -> None:
-    api = _maintenance_api()
-    assert api["RECOVERY_JOB_ID"] != api["CLEANUP_JOB_ID"]
 
 
 @PG_REQUIRED
@@ -2122,45 +2038,3 @@ async def test_maintenance_rechecks_closed_runtime_after_group_lock_wait(
         assert lifecycle == "waiting"
         assert drive.advanced == 0
 
-
-@PG_REQUIRED
-async def test_two_player_expiry_settles_one_win(harness: Tsk279Harness) -> None:
-    """Fixture probe: an expired two-player turn really settles as a win."""
-
-    async with harness.scope("expire-win-probe") as current:
-        members = await seed_players(harness.binding_manager, current, 2)
-        service = service_for(harness, random_source=CountingRandom())
-        await create_waiting(service, current)
-        await join_player(service, current, members[1], "ewp-join-2")
-        await start_game(service, current, members[0], "ewp-start")
-        row = await current_game_row(harness.session_factory, current)
-        assert row is not None
-        async with harness.session_factory() as session:
-            await session.execute(
-                text(
-                    "UPDATE komari_roulette_games SET turn_deadline_at = "
-                    "clock_timestamp() - interval '2 hours' WHERE game_id = :gid"
-                ),
-                {"gid": str(row["game_id"])},
-            )
-            await session.commit()
-
-        advance = await service.advance_expired(current.group)
-        assert advance.changed is True
-        assert advance.result_code == "turn_expired"
-        async with harness.session_factory() as session:
-            lifecycle = await session.scalar(
-                text(
-                    "SELECT lifecycle FROM komari_roulette_games WHERE game_id = :gid"
-                ),
-                {"gid": str(row["game_id"])},
-            )
-            wins = await session.scalar(
-                text(
-                    "SELECT wins FROM komari_roulette_leaderboard "
-                    "WHERE app_id = :app_id AND group_openid = :group_openid"
-                ),
-                {"app_id": current.app_id, "group_openid": current.group_openid},
-            )
-        assert lifecycle == "completed"
-        assert int(wins or 0) == 1

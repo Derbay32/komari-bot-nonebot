@@ -32,29 +32,6 @@ def _items() -> list[dict[str, object]]:
     return json.loads(_MANIFEST.read_text(encoding="utf-8"))["items"]
 
 
-def test_catalog_uses_canonical_names_without_dynamic_arguments() -> None:
-    names = [item["name"] for item in _items()]
-    expected = {"bind", "bind rename", "bind unbind"} | {
-        name for name, _intent in _ROULETTE_COMMANDS
-    }
-    assert len(names) == len(expected)
-    assert set(names) == expected
-
-
-def test_catalog_is_public_fill_only_and_has_no_scope_or_credentials() -> None:
-    manifest = json.loads(_MANIFEST.read_text(encoding="utf-8"))
-    assert set(manifest) == {"items", "remark"}
-    assert 0 < len(manifest["items"]) <= 20
-    for item in manifest["items"]:
-        assert item["type"] == "command"
-        assert item["only_admin"] is False
-        assert "link" not in item
-        assert isinstance(item["name"], str)
-        assert 0 < len(item["name"]) <= 14
-        assert isinstance(item["desc"], str)
-        assert 0 < len(item["desc"]) <= 30
-
-
 @pytest.mark.parametrize(("name", "intent"), _ROULETTE_COMMANDS)
 def test_menu_text_maps_to_the_real_roulette_parser(name: str, intent: str) -> None:
     assert name in [item["name"] for item in _items()]

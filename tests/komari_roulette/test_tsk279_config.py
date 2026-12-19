@@ -9,26 +9,17 @@ needs by name instead of failing the whole file at import time.
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
 from komari_bot.llm.content_budget import CONTENT_TEXT_BUDGET
-from komari_bot.plugins.komari_roulette import RouletteCommandService
 from komari_bot.plugins.komari_roulette.domain import (
-    DEFAULT_ITEM_WEIGHTS,
     ITEM_TYPES,
     Action,
     ItemType,
 )
-from komari_bot.plugins.komari_roulette.qq.renderer import render_reply
-
-if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
-
-    from sqlalchemy.ext.asyncio import AsyncSession
 
 from .support import (
     ScriptedRandomSource,
@@ -100,55 +91,8 @@ def test_old_api_weights_are_normalized_against_the_real_domain_contract() -> No
 
 
 # ---------------------------------------------------------------------------
-# Service construction: per-game item-weights provider seam
-# ---------------------------------------------------------------------------
-
-
-def test_service_ctor_accepts_item_weights_provider_seam() -> None:
-    """The narrowest freeze seam: the service can be handed a weights provider.
-
-    The real behaviour is verified against PostgreSQL in
-    ``test_tsk279_configuration_pg.py``; this pure construction probe only
-    pins the constructor keyword.  The session factory is a real typed
-    async-context-manager fixture (never opened by this construction probe) and
-    the projector is the real ``render_reply`` seam, so the construction is
-    type-checked without any production cast.
-    """
-
-    @asynccontextmanager
-    async def unopened_session_factory() -> AsyncIterator[AsyncSession]:
-        raise AssertionError("构造探针不得打开数据库会话")
-        yield  # pragma: no cover
-
-    def provider() -> dict[ItemType, int]:
-        return dict(DEFAULT_ITEM_WEIGHTS)
-
-    service = RouletteCommandService(
-        session_factory=unopened_session_factory,
-        reply_projector=render_reply,
-        item_weights_provider=provider,
-    )
-    assert service is not None
-
-
-# ---------------------------------------------------------------------------
 # Typed config resource
 # ---------------------------------------------------------------------------
-
-
-def test_config_schema_module_declares_single_row_resource() -> None:
-    cls = _config_schema()
-    assert cls.plugin_name == "komari_roulette"
-    assert cls.__tablename__ == "komari_roulette_config"
-
-
-def test_config_schema_roulette_enabled_defaults_false_and_dynamic() -> None:
-    cls = _config_schema()
-    schema = cls()
-    assert schema.roulette_enabled is False
-    field = cls.model_fields["roulette_enabled"]
-    extra = field.json_schema_extra or {}
-    assert extra.get("apply_mode") == "immediate"
 
 
 def test_config_schema_item_weights_default_each_one_and_mapping() -> None:

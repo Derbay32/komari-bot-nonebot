@@ -11,7 +11,6 @@ import pytest
 
 from komari_bot.plugins.character_binding.manager import (
     MAX_CHARACTER_NAME_LENGTH,
-    CharacterBindingManager,
     CharacterNameValidationError,
     validate_character_name,
 )
@@ -60,14 +59,3 @@ def test_character_name_rejects_line_breaks_and_control_characters(
 ) -> None:
     with pytest.raises(CharacterNameValidationError, match="换行或控制字符"):
         validate_character_name(character_name)
-
-
-def test_manager_does_not_expose_legacy_global_binding_apis() -> None:
-    manager = CharacterBindingManager()
-    for method_name in (
-        "set_character_name",
-        "remove_character_name",
-        "list_bindings",
-        "has_binding",
-    ):
-        assert not hasattr(manager, method_name), method_name

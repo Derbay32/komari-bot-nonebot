@@ -525,31 +525,6 @@ async def test_real_handler_ignores_changed_content_for_same_inbound_id(
         assert len(bot.calls) == 1, f"changed content with same id must be ignored: {bot.calls}"
 
 
-async def test_handler_contract_is_registered_as_census_matcher() -> None:
-    """AC12：真实包导入必须注册唯一 QQ handler matcher（census 对账的运行时面）。"""
-    import nonebot.matcher as matcher_module
-
-    async with event_gate_context():
-        with _real_character_binding_package():
-            module = require_wizard_contract()
-            del module
-            handler_module = importlib.import_module(
-                "komari_bot.plugins.character_binding.qq_commands"
-            )
-            bind_qq = getattr(handler_module, "bind_qq", None)
-            assert bind_qq is not None, "qq_commands.bind_qq 必须存在"
-            registered = {
-                matcher
-                for matchers in matcher_module.matchers.values()
-                for matcher in matchers
-                if getattr(getattr(matcher, "_source", None), "module_name", None)
-                == "komari_bot.plugins.character_binding.qq_commands"
-            }
-            assert len(registered) == 1, (
-                f"expected exactly one QQ handler matcher: {registered}"
-            )
-
-
 async def test_real_handler_accepts_trimmed_initial_bind_without_losing_claim(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

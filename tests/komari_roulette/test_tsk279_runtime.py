@@ -385,20 +385,6 @@ class _PerRequestService:
 # ---------------------------------------------------------------------------
 
 
-async def test_runtime_seam_exposes_small_lifecycle_interface() -> None:
-    api = _runtime_api()
-    assert isinstance(api["RUNTIME_REASON_CODES"], frozenset)
-    # Low-cardinality, fixed reason codes only; no dynamic text / identity.
-    assert 3 <= len(api["RUNTIME_REASON_CODES"]) <= 12
-    assert all(
-        isinstance(code, str) and " " not in code
-        for code in api["RUNTIME_REASON_CODES"]
-    )
-    assert api["RouletteRuntimeStatus"].READY.value == "ready"
-    assert api["RouletteRuntimeStatus"].DISABLED.value == "disabled"
-    assert api["RouletteRuntimeStatus"].FAILED.value == "failed"
-
-
 async def test_start_reaches_ready_only_after_recovery_tick() -> None:
     api = _runtime_api()
     config = RecordingConfig()

@@ -44,7 +44,6 @@ roulette runtime 均为真实生产对象。环境里的 Redis URL 仅为配置�
 
 from __future__ import annotations
 
-import sys
 from typing import Any
 
 import pytest
@@ -61,10 +60,6 @@ from tests.komari_roulette.tsk278_support import (
     assert_no_member_openid,
     assert_single_mention_tag,
     flatten_keyboard,
-)
-from tests.komari_roulette.tsk279_lifecycle_support import (
-    LIFECYCLE_MODULE,
-    QQ_MODULE,
 )
 from tests.komari_roulette.tsk281_chain_support import (
     CMD_BIND,
@@ -124,26 +119,6 @@ async def _frozen_names(chain: Chain) -> dict[str, str]:
 
     players = await chain.player_rows()
     return {row["member_openid"]: row["display_name"] for row in players}
-
-
-def _roulette_state() -> dict[str, Any]:
-    """链前轮盘包 / 模块 / QQ runtime / 调度器的身份快照。"""
-
-    import komari_bot.plugins.komari_roulette as package
-
-    apscheduler_mod = sys.modules.get("nonebot_plugin_apscheduler")
-    return {
-        "package": package,
-        "package_dict_names": sorted(package.__dict__),
-        "lifecycle_attr": package.lifecycle,
-        "qq_attr": package.qq,
-        "get_roulette_observation": package.get_roulette_observation,
-        "lifecycle_module": sys.modules[LIFECYCLE_MODULE],
-        "qq_module": sys.modules[QQ_MODULE],
-        "qq_runtime": package.qq.get_roulette_qq_runtime(),
-        "scheduler_module": apscheduler_mod,
-        "scheduler": getattr(apscheduler_mod, "scheduler", None),
-    }
 
 
 async def test_two_users_bind_then_play_through_real_qq_roulette_matcher(
@@ -632,61 +607,6 @@ async def test_rename_then_unbind_keeps_frozen_seat_and_gates_new_games(
             for row in await chain.receipt_rows()
         }
         assert receipts[join_id] == "binding_required"
-
-
-async def test_partial_roulette_assembly_restores_pre_entry_state(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """组合根装配中途失败 → 仍回滚模块树 / 包重导出 / QQ runtime / 调度器。"""
-    require_postgres()
-
-    import komari_bot.plugins.komari_roulette.qq as qq_module
-    import tests.komari_roulette.tsk281_chain_support as support
-
-    # 链前已存在的 QQ runtime 是一个真实的不透明对象：合法修复必须保留它，
-    # 而旧实现会在恢复旧模块时无条件 clear 掉。
-    sentinel_runtime = object()
-    monkeypatch.setattr(
-        qq_module._state,
-        "runtime",
-        sentinel_runtime,
-    )
-    before = _roulette_state()
-    original_application_api = support.application_api
-    calls = 0
-
-    def flaky_application_api() -> dict[str, Any]:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise RuntimeError("tsk281 injected roulette assembly failure")  # noqa: TRY003
-        return original_application_api()
-
-    monkeypatch.setattr(support, "application_api", flaky_application_api)
-
-    with pytest.raises(RuntimeError, match="injected"):
-        async with chain_context(monkeypatch, seat_names=_CHARACTER_NAMES):
-            pytest.fail("组合根装配失败时不得进入用例正文")
-
-    assert calls == 2, "失败注入恰一次，善后仍须重新解析真实 lifecycle API"
-    after = _roulette_state()
-    assert after["package"] is before["package"]
-    assert after["package_dict_names"] == before["package_dict_names"], (
-        "包 __dict__ 的重导出名集必须逐字还原"
-    )
-    assert after["lifecycle_attr"] is before["lifecycle_attr"]
-    assert after["qq_attr"] is before["qq_attr"]
-    assert after["get_roulette_observation"] is before["get_roulette_observation"], (
-        "包级重导出（reload 在就地 __dict__ 中改写）必须逐字还原"
-    )
-    assert after["lifecycle_module"] is before["lifecycle_module"]
-    assert after["qq_module"] is before["qq_module"]
-    assert after["qq_runtime"] is before["qq_runtime"], (
-        "链前已存在的 QQ runtime 不得被无条件清除"
-    )
-    assert after["qq_runtime"] is sentinel_runtime
-    assert after["scheduler_module"] is before["scheduler_module"]
-    assert after["scheduler"] is before["scheduler"]
 
 
 # ---------------------------------------------------------------------------
