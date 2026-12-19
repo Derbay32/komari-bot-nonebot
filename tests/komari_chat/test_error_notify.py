@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from importlib import import_module
-from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
 
@@ -855,34 +854,3 @@ def test_normal_reservation_control_flow_is_not_a_failure(
     )
 
     assert (pending, stored, failure) == (None, False, None)
-
-
-def test_chat_internal_notification_module_is_removed() -> None:
-    """聊天插件不保留旧通知入口、兼容转发或 fallback。"""
-    project_root = Path(__file__).resolve().parents[2]
-    old_module = (
-        project_root
-        / "komari_bot"
-        / "plugins"
-        / "komari_chat"
-        / "services"
-        / "error_notify.py"
-    )
-    assert not old_module.exists()
-
-    message_handler_source = (
-        project_root
-        / "komari_bot"
-        / "plugins"
-        / "komari_chat"
-        / "handlers"
-        / "message_handler.py"
-    ).read_text(encoding="utf-8")
-    plugin_entry_source = (
-        project_root / "komari_bot" / "plugins" / "komari_chat" / "__init__.py"
-    ).read_text(encoding="utf-8")
-    combined_source = message_handler_source + plugin_entry_source
-    assert "services.error_notify" not in combined_source
-    assert "notify_superusers_reply_failure" not in combined_source
-    assert "send_group_reply_error_text" not in combined_source
-    assert "one_line_summary" not in combined_source

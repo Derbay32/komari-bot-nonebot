@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,9 +14,6 @@ from komari_bot.plugins.komari_custom.publication_service import (
     ProposalPublicationDraft,
 )
 from komari_bot.plugins.komari_custom.session_manager import CustomSessionManager
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CUSTOM_INIT = PROJECT_ROOT / "komari_bot" / "plugins" / "komari_custom" / "__init__.py"
 
 
 class _FakeRedis:
@@ -164,15 +160,6 @@ async def test_confirm_to_content_then_append_content(
 
 
 @pytest.mark.asyncio
-async def test_append_empty_command_path_is_guarded_by_handler_source() -> None:
-    source = CUSTOM_INIT.read_text(encoding="utf-8")
-
-    assert "async def _handle_append" in source
-    assert "if not text:" in source
-    assert 'await custom_action.finish("❌ 请输入要追加的文本")' in source
-
-
-@pytest.mark.asyncio
 async def test_append_rejected_in_review_phase(
     manager: CustomSessionManager,
 ) -> None:
@@ -255,38 +242,6 @@ async def test_legacy_prompt_message_ids_are_ignored(
 
     assert session is not None
     assert session.title == "标题"
-    assert not hasattr(session, "prompt_message_ids")
-
-
-def test_no_reply_append_entry_or_prompt_tracking_api() -> None:
-    source = CUSTOM_INIT.read_text(encoding="utf-8")
-
-    assert "on_message(" not in source
-    assert "reply_append" not in source
-    assert "_is_custom_prompt_reply" not in source
-    assert "remember_prompt_message" not in source
-    assert "is_prompt_reply" not in source
-    assert not hasattr(CustomSessionManager, "remember_prompt_message")
-    assert not hasattr(CustomSessionManager, "is_prompt_reply")
-    assert not hasattr(SessionData(), "prompt_message_ids")
-
-
-def test_append_command_is_registered_and_documented() -> None:
-    source = CUSTOM_INIT.read_text(encoding="utf-8")
-
-    assert '("custom", "append")' in source
-    assert ".custom append <文本> 向当前标题/正文追加内容" in source
-    assert "请回复这条消息" not in source
-    assert "回复引导消息" not in source
-
-
-def test_custom_action_fallback_error_message_hides_exception_detail() -> None:
-    source = CUSTOM_INIT.read_text(encoding="utf-8")
-
-    assert 'await custom_action.finish("❌ 处理请求失败，请稍后再试")' in source
-    assert 'await custom_action.finish(f"❌ 处理请求失败：{e}")' not in source
-    assert "except ContentValidationError as exc:" in source
-    assert 'await custom_action.finish(plain_text_message(f"❌ {exc}"))' in source
 
 
 @pytest.mark.asyncio

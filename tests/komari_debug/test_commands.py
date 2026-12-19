@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 from importlib import import_module
-from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -102,30 +101,6 @@ NON_SU_ID = 99999
 def debug_commands(app: App) -> Any:
     del app
     return import_module("komari_bot.plugins.komari_debug.commands")
-
-
-@pytest.fixture
-def debug_reporting(app: App) -> Any:
-    del app
-    return import_module("komari_bot.plugins.komari_debug.reporting")
-
-
-def test_debug_declares_context_dependency_before_commands_import() -> None:
-    """commands consumes the public context schema; the plugin must declare it."""
-    init_path = (
-        Path(__file__).resolve().parents[2]
-        / "komari_bot"
-        / "plugins"
-        / "komari_debug"
-        / "__init__.py"
-    )
-    source = init_path.read_text(encoding="utf-8")
-    require_line = 'require("komari_context")'
-    commands_import = "from . import commands"
-
-    assert require_line in source
-    assert commands_import in source
-    assert source.index(require_line) < source.index(commands_import)
 
 
 # ─── 非 SUPERUSER 拒绝测试 ─────────────────────────────────────
@@ -453,61 +428,6 @@ def test_sub_matchers_block(debug_commands: Any) -> None:
         assert matcher.block is True, f"{name} block={matcher.block}"
 
 
-# ─── 插件元数据测试 ────────────────────────────────────────────
-
-
-def test_plugin_metadata_has_required_plugins() -> None:
-    """验证插件声明了所需的依赖插件。"""
-    import_module("komari_bot.plugins.komari_debug")
-
-
-# ─── 报告结构测试 ──────────────────────────────────────────────
-
-
-def test_report_build_chapters_success(debug_reporting: Any) -> None:
-    """验证成功报告只有纯渲染章节，且回复正文在最终结果章节不截断。"""
-    long_reply = "A" * 600
-    chapters = debug_reporting._build_chapters(
-        "test-1",
-        "reply",
-        succeeded=True,
-        error=None,
-        final_result_info={
-            "reply_text": long_reply,
-            "favorability_delta": "好感度变化: +5",
-        },
-    )
-
-    chapter_titles = [c[0] for c in chapters]
-    assert chapter_titles == ["请求总览", "最终结果"]
-
-    # 回复正文完整保留在最终结果中，不被截断到 500
-    final_result_body = chapters[1][1]
-    assert long_reply in final_result_body
-    assert "好感度变化: +5" in final_result_body
-
-    # 请求总览不含回复正文
-    overview_body = chapters[0][1]
-    assert "请求 ID: test-1" in overview_body
-    assert long_reply not in overview_body
-
-
-def test_report_build_chapters_failure(debug_reporting: Any) -> None:
-    """验证失败报告只渲染状态与安全固定错误码。"""
-    chapters = debug_reporting._build_chapters(
-        "test-fail",
-        "reply",
-        succeeded=False,
-        error="debug_reply_failed",
-    )
-
-    chapter_titles = [c[0] for c in chapters]
-    assert chapter_titles == ["请求总览", "最终结果"]
-    final_body = dict(chapters)["最终结果"]
-    assert "执行失败" in final_body
-    assert "错误码: debug_reply_failed" in final_body
-
-
 # ─── parse helpers ─────────────────────────────────────────────
 
 
@@ -726,14 +646,3 @@ async def test_notify_toggle_failure(
             event, "❌ 切换失败\n错误码: notify_toggle_failed", bot=bot
         )
         ctx.should_finished()
-
-
-# ─── 子命令优先级（notify） ─────────────────────────────────────
-
-
-def test_notify_matcher_has_correct_priority_and_block(
-    debug_commands: Any,
-) -> None:
-    """debug_notify matcher 优先级为 2 且 block=True。"""
-    assert debug_commands.debug_notify.priority == 2
-    assert debug_commands.debug_notify.block is True

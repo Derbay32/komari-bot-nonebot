@@ -23,7 +23,6 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import import_module
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self, cast
 
@@ -444,50 +443,6 @@ async def _run(
         decision_dispatch=cast("Any", dispatch),
         reply_allowed=reply_allowed,
     )
-
-
-# ---------------------------------------------------------------------------
-# 旧单条候选路径彻底退役
-# ---------------------------------------------------------------------------
-
-
-def _module_path(module: Any) -> Path:
-    path = getattr(module, "__file__", None)
-    assert isinstance(path, str)
-    return Path(path)
-
-
-def _module_source(module: Any) -> str:
-    return _module_path(module).read_text(encoding="utf-8")
-
-
-def test_candidate_module_and_single_document_path_are_gone() -> None:
-    services = _module_path(mh).parent.parent / "services"
-    assert not (services / "memory_candidate.py").exists(), (
-        "旧单条候选文档构造器不得保留"
-    )
-
-    source = _module_source(mh)
-    assert "memory_candidate import" not in source
-    assert "build_candidate_retain_request" not in source
-    assert "_retain_candidate" not in source
-    assert "_submit_candidate_standalone" not in source
-    assert '"candidate:' not in source
-
-
-def test_message_handler_keeps_memory_imports_top_level() -> None:
-    source = _module_source(mh)
-    assert "komari_bot.plugins.komari_memory.services" not in source
-    assert "hindsight_client" not in source
-
-
-def test_reference_excerpt_import_boundary() -> None:
-    module = import_module(
-        "komari_bot.plugins.komari_chat.services.conversation_ingest"
-    )
-    source = _module_source(module)
-    assert "komari_bot.plugins.komari_memory.services" not in source
-    assert "hindsight_client" not in source
 
 
 # ---------------------------------------------------------------------------

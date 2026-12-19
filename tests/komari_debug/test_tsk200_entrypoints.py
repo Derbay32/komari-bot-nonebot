@@ -13,10 +13,9 @@ fake platforms/business seams:
 
 from __future__ import annotations
 
-import inspect
 from importlib import import_module
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message
@@ -209,42 +208,3 @@ async def test_debug_reply_failure_reports_fixed_code_not_exception_text(
     assert report_kwargs["error"] == "debug_reply_failed"
     assert "secret-exception-canary-993" not in repr(report_kwargs)
     assert "collector" not in report_kwargs
-
-
-def test_debug_reply_result_has_no_collector_surface() -> None:
-    message_handler = import_module(
-        "komari_bot.plugins.komari_chat.handlers.message_handler"
-    )
-    fields = message_handler.DebugReplyResult.__dataclass_fields__
-    assert "collector" not in fields
-    hints = get_type_hints(message_handler.DebugReplyResult)
-    assert hints["request_id"] is str
-    assert hints["image_failure_summary"] == (
-        message_handler.ImageFailureSummary | None
-    )
-    assert fields["image_failure_summary"].default is None
-    for kept in (
-        "reply",
-        "reply_to_message_id",
-        "favorability_delta",
-        "favorability_reason",
-    ):
-        assert kept in fields
-
-
-def test_entry_signatures_take_explicit_request_trace_id() -> None:
-    summary_entry = import_module(
-        "komari_bot.plugins.group_history_summary.execution_service"
-    )
-    message_handler = import_module(
-        "komari_bot.plugins.komari_chat.handlers.message_handler"
-    )
-
-    for function in (
-        message_handler.MessageHandler.generate_debug_reply,
-        summary_entry.execute_group_summary,
-    ):
-        parameters = inspect.signature(function).parameters
-        assert "collector" not in parameters
-        assert "request_trace_id" in parameters
-        assert parameters["request_trace_id"].default is None

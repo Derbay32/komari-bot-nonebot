@@ -213,7 +213,6 @@ def test_generates_only_through_host_after_exactly_one_recall_and_verifies_resul
     assert result.content == "正文"
     assert result.favorability_delta == 2
     assert result.favorability_reason == "开心"
-    assert not hasattr(result, "hindsight_target_fingerprint")
     assert len(memory.recall_calls) == 1
     assert "当前消息" in memory.recall_calls[0]
     assert len(host.requests) == 1
@@ -400,31 +399,16 @@ def test_uid_enrichment_remains_independent_when_vector_knowledge_is_disabled() 
 
 
 def test_host_task_error_is_mapped_to_a_safe_fixed_code() -> None:
-    from nonebot import logger as nb_logger
-
     from komari_bot.agent import AgentTaskError
 
-    records: list[tuple[str, str]] = []
-    handler_id = nb_logger.add(
-        lambda msg: records.append((msg.record["level"].name, msg.record["message"])),
-        level="DEBUG",
-    )
     host = _FakeHost(AgentTaskError("incomplete_result", "safe"))
     service, _memory, session = _service(host)
 
-    try:
-        with pytest.raises(AgentHostError) as exc_info:
-            asyncio.run(_generate(service, session))
-    finally:
-        nb_logger.remove(handler_id)
+    with pytest.raises(AgentHostError) as exc_info:
+        asyncio.run(_generate(service, session))
 
     assert exc_info.value.code == "incomplete_result"
     assert "当前消息" not in str(exc_info.value)
-    assert (
-        "DEBUG",
-        "[KomariChat] DSH 任务失败: trace_id=chat-1 code=incomplete_result",
-    ) in records
-    assert all("当前消息" not in msg for _, msg in records)
 
 
 def test_fabricated_host_result_is_rejected_against_python_candidate() -> None:

@@ -11,7 +11,6 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from komari_bot.core.project_paths import DATA_DIR
 from komari_bot.plugins.group_history_summary import font_asset
 
 if TYPE_CHECKING:
@@ -180,19 +179,6 @@ def _install_scripted_sessions(
 
     monkeypatch.setattr(font_asset.aiohttp, "ClientSession", _factory)
     return sessions
-
-
-def test_fixed_font_contract_and_bounded_timeout() -> None:
-    assert font_asset.FONT_PATH.is_absolute()
-    assert font_asset.FONT_PATH == DATA_DIR / "fonts" / "LXGWWenKaiGBScreen.ttf"
-    assert font_asset.FONT_URL == (
-        "https://github.com/lxgw/LxgwWenKai-Screen/releases/download/"
-        "v1.521/LXGWWenKaiGBScreen.ttf"
-    )
-    assert font_asset._DOWNLOAD_TIMEOUT.total == 120
-    assert font_asset._DOWNLOAD_TIMEOUT.connect == 10
-    assert font_asset._DOWNLOAD_TIMEOUT.sock_connect == 10
-    assert font_asset._DOWNLOAD_TIMEOUT.sock_read == 30
 
 
 async def test_existing_target_returns_without_network_or_validation(

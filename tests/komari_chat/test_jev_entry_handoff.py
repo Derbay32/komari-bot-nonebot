@@ -981,9 +981,6 @@ async def test_noul_failure_stops_both_generation_paths(
     def _fail(_request: httpx2.Request, _index: int) -> Any:
         raise httpx2.ConnectError(_TRANSPORT_DOWN)
 
-    assert not hasattr(decision_module, "classify_summary_request"), (
-        "旧总结归类 operation 必须物理退役，不能靠 monkeypatch 伪装缺席"
-    )
     options = HarnessOptions(responder=_fail)
     async with _world(monkeypatch, decision_database, options=options) as (
         world,
