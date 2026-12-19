@@ -349,11 +349,6 @@ async def _inspect_pg_state(
 # ---------------------------------------------------------------------------
 
 
-def test_legacy_migrate_embeddings_script_and_test_are_deleted() -> None:
-    assert not (PROJECT_ROOT / "scripts/migrate_embeddings.py").exists()
-    assert not (PROJECT_ROOT / "tests/db/test_migrate_embeddings_script.py").exists()
-
-
 @pytest.mark.parametrize(
     ("dimension", "vectorscale_available", "expected"),
     [

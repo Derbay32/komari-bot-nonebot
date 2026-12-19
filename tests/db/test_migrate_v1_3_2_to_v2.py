@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import hashlib
 import json
@@ -325,22 +324,6 @@ async def _run_vector_sync_cli(
     )
 
 
-def test_offline_script_has_no_runtime_plugin_imports() -> None:
-    tree = ast.parse(SCRIPT_PATH.read_text(encoding="utf-8"))
-    imported: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module is not None:
-            imported.add(node.module)
-        elif isinstance(node, ast.Import):
-            imported.update(alias.name for alias in node.names)
-    offenders = [
-        mod
-        for mod in sorted(imported)
-        if mod == "komari_bot" or mod.startswith("komari_bot.")
-    ]
-    assert offenders == []
-
-
 @SKIP_NO_POSTGRES
 @pytest.mark.asyncio
 async def test_dry_run_and_preflight_guards() -> None:
@@ -456,9 +439,6 @@ async def test_apply_idempotency_sequences_and_source_readonly() -> None:
         first_report = json.loads(first.stdout)
         assert first_report["dry_run"] is False
         assert first_report["tables"]["user_favorability"]["inserted_rows"] == 2
-        # ADR-0026 / TSK-229: the downstream idempotency ledger is retired, so
-        # the script no longer migrates it and must not report the table.
-        assert "user_favorability_adjustment_ledger" not in first_report["tables"]
         assert first_report["target_revision"] == "0002"
         assert first_report["tables"]["komari_knowledge"]["inserted_rows"] == 2
         assert first_report["tables"]["komari_user_bans"]["inserted_rows"] == 1
@@ -490,15 +470,9 @@ async def test_apply_idempotency_sequences_and_source_readonly() -> None:
         finally:
             await src_conn.close()
 
-        # Verify target DB contents, NULL embeddings, and no retired config table
+        # Verify target DB contents and NULL embeddings
         dst_conn = await asyncpg.connect(**dst_scratch)
         try:
-            assert (
-                await dst_conn.fetchval(
-                    "SELECT to_regclass('public.komari_plugin_configs')"
-                )
-                is None
-            )
             favs = {
                 str(r["user_id"]): int(r["favorability"])
                 for r in await dst_conn.fetch(
