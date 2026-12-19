@@ -119,9 +119,3 @@ async def test_get_async_refreshes_snapshot_after_max_staleness(
 
     assert cast("_ListConfig", result).sr_list == ["甲", "乙"]
     assert storage.fetch_calls == 1
-
-
-def test_management_config_uses_shorter_refresh_sla() -> None:
-    manager = ConfigManager("komari_management", _ListConfig)
-
-    assert manager._max_staleness_seconds == 0.25

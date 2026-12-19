@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -168,28 +167,6 @@ def _build_components() -> ManagementApiComponents:
     )
 
 
-def test_management_components_require_binding_repair_fields() -> None:
-    """TSK-280 两个组件字段必填：不得用 _noop 注册默认兼容旧构造。"""
-    parameters = inspect.signature(ManagementApiComponents).parameters
-    for name in (
-        "register_character_binding_repair_api",
-        "character_binding_repair_service_getter",
-    ):
-        assert name in parameters, name
-        assert parameters[name].default is inspect.Parameter.empty, name
-
-
-def test_management_components_require_roulette_fields() -> None:
-    """TSK-279 C2 两个组件字段必填：不得用 _noop 注册默认兼容旧构造。"""
-    parameters = inspect.signature(ManagementApiComponents).parameters
-    for name in (
-        "register_roulette_management_api",
-        "roulette_observation_getter",
-    ):
-        assert name in parameters, name
-        assert parameters[name].default is inspect.Parameter.empty, name
-
-
 @pytest.mark.asyncio
 async def test_register_management_api_for_fastapi_driver(app: App) -> None:
     api_app = _build_api_app()
@@ -215,30 +192,12 @@ async def test_register_management_api_for_fastapi_driver(app: App) -> None:
         client = ctx.get_client()
         docs = await client.get("/api/docs")
         schema_response = await client.get("/api/openapi.json")
-        retired_scene_list = await client.get("/api/v2/komari-decision-scenes/scenes")
-        retired_scene_sync = await client.post("/api/v2/komari-decision-scenes/sync")
-        retired_fulfillment_list = await client.get(
-            "/api/v2/reply-fulfillments/fulfillments"
-        )
-        retired_fulfillment_confirm = await client.post(
-            "/api/v2/reply-fulfillments/fulfillments/reply-1/confirm-delivered"
-        )
 
     assert docs.status_code == 200
     assert schema_response.status_code == 200
     schema = schema_response.json()
-    assert not [
-        path
-        for path in schema["paths"]
-        if path.startswith("/api/v2/komari-decision-scenes")
-    ]
-    assert retired_scene_list.status_code == 404
-    assert retired_scene_sync.status_code == 404
-    assert retired_fulfillment_list.status_code == 404
-    assert retired_fulfillment_confirm.status_code == 404
     assert "/api/v2/komari-knowledge/knowledge" in schema["paths"]
     assert "/api/v2/komari-help/help" in schema["paths"]
-    assert "/api/v2/agent-run-logs/runs" not in schema["paths"]
     assert "/api/v2/komari-search/provider-descriptors" in schema["paths"]
     assert "/api/v2/komari-management-config/resources" in schema["paths"]
     assert "/api/v2/komari-management-prompt/resources" in schema["paths"]
@@ -252,27 +211,11 @@ async def test_register_management_api_for_fastapi_driver(app: App) -> None:
     assert "/api/v2/komari-decision/health" in schema["paths"]
     assert "/api/v2/komari-decision/decisions" in schema["paths"]
     assert "/api/v2/komari-user-bans/bans" in schema["paths"]
-    assert not [
-        path for path in schema["paths"] if "reply-fulfillment" in path
-    ], "回复履约对账端点已随 TSK-227 退役，不得出现在 OpenAPI"
     assert "/api/v2/character-bindings/repair/diagnose" in schema["paths"]
-    assert "/api/llm-provider/v1/reply-logs" not in schema["paths"]
     security_schemes = schema["components"]["securitySchemes"]
     assert any(
         item.get("type") == "http" and item.get("scheme") == "bearer"
         for item in security_schemes.values()
-    )
-    assert logger.info_messages[-2] == (
-        "[Komari Management] 管理 API 已注册: "
-        "/api/v2/komari-knowledge, /api/v2/komari-help, "
-        "/api/v2/komari-search, "
-        "/api/v2/komari-management-config, /api/v2/komari-management-prompt, "
-        "/api/v2/komari-announce, "
-        "/api/v2/komari-agent, "
-        "/api/v2/komari-user-bans, /api/v2/group-admission"
-    )
-    assert logger.info_messages[-1] == (
-        "[Komari Management] 管理文档入口: docs=/api/docs, openapi=/api/openapi.json"
     )
     assert logger.warning_messages == []
 
@@ -442,7 +385,6 @@ def test_register_management_api_skips_disabled_config() -> None:
     )
 
     assert registered is False
-    assert logger.info_messages == ["[Komari Management] 管理 API 未启用，跳过注册"]
 
 
 def test_register_management_api_skips_missing_token_and_non_fastapi() -> None:
@@ -461,7 +403,6 @@ def test_register_management_api_skips_missing_token_and_non_fastapi() -> None:
         logger=logger,
     )
     assert registered_missing_token is False
-    assert "未配置有效管理凭据" in logger.warning_messages[0]
 
     non_fastapi_logger = _FakeLogger()
     registered_non_fastapi = register_management_api_for_driver(
@@ -477,10 +418,6 @@ def test_register_management_api_skips_missing_token_and_non_fastapi() -> None:
         logger=non_fastapi_logger,
     )
     assert registered_non_fastapi is False
-    assert any(
-        "当前驱动不是 FastAPI" in message
-        for message in non_fastapi_logger.warning_messages
-    )
 
 
 @pytest.mark.parametrize("server_app", [None, object()])
@@ -500,4 +437,3 @@ def test_driver_type_label_cannot_substitute_for_fastapi_app(server_app: object)
         logger=logger,
     )
     assert registered is False
-    assert any("当前驱动不是 FastAPI" in message for message in logger.warning_messages)

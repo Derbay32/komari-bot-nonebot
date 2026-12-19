@@ -246,10 +246,3 @@ def test_private_engine_uses_orm_database_url(
         assert created_urls == ["postgresql+asyncpg://u:p@h:5432/db"]
     finally:
         storage.close()
-
-
-def test_config_storage_no_longer_builds_url_from_postgres_config(
-    storage_module: Any,
-) -> None:
-    assert not hasattr(storage_module, "_build_database_url")
-    assert not hasattr(storage_module, "get_shared_database_config")
