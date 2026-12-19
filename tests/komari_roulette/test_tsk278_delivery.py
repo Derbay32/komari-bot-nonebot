@@ -1,16 +1,16 @@
-"""TSK-278 RED baseline: one-shot QQ delivery seam.
+"""TSK-278: one-shot QQ delivery seam.
 
-The red roots for this file are the missing ``RouletteDelivery`` /
-``DeliveryOutcome`` / ``SendNotAcceptedError`` symbols in
+Covers the ``RouletteDelivery`` / ``DeliveryOutcome`` /
+``SendNotAcceptedError`` symbols in
 ``komari_bot.plugins.komari_roulette.qq.delivery``.  Assertions follow
-``TSK-278-contract.md`` section 6 and TSK-267: frozen payload built from the
-committed receipt *before* any claim, then claim → final runtime recheck →
-send → mark; msg_id=inbound, msg_seq=1, no message_reference; at most one
-send; no retry after unknown outcomes; no network call on claim failure /
-duplicate / pre-send failure (build failure, 5-min credential expiry, plugin
-disabled, admission rejected).  The payload is a *real* QQ ``Message`` with a
-real ``MessageSegment.markdown`` (single native mention verified in body
-content) and a real ``MessageKeyboard`` rebuilt from the frozen spec.
+TSK-267: frozen payload built from the committed receipt *before* any claim,
+then claim → final runtime recheck → send → mark; msg_id=inbound, msg_seq=1,
+no message_reference; at most one send; no retry after unknown outcomes; no
+network call on claim failure / duplicate / pre-send failure (build failure,
+5-min credential expiry, plugin disabled, admission rejected).  The payload
+is a *real* QQ ``Message`` with a real ``MessageSegment.markdown`` (single
+native mention verified in body content) and a real ``MessageKeyboard`` rebuilt
+from the frozen spec.
 """
 
 from __future__ import annotations
@@ -93,9 +93,7 @@ async def test_deliver_success_marks_delivered() -> None:
     assert outcome is DeliveryOutcome.DELIVERED
     assert len(sender.calls) == 1
     assert len(sender.network_calls) == 1
-    assert service.mark_delivered_calls == [
-        (claim("receipt-1"), "qq-platform-msg-9")
-    ]
+    assert service.mark_delivered_calls == [(claim("receipt-1"), "qq-platform-msg-9")]
     assert service.mark_not_delivered_calls == []
 
 
@@ -148,9 +146,7 @@ async def test_deliver_object_with_usable_platform_id_is_delivered() -> None:
     outcome = await _delivery(service=service).deliver(_success_receipt(), sender)
 
     assert outcome is DeliveryOutcome.DELIVERED
-    assert service.mark_delivered_calls == [
-        (claim("receipt-1"), "real-platform-id")
-    ]
+    assert service.mark_delivered_calls == [(claim("receipt-1"), "real-platform-id")]
 
 
 async def test_deliver_uses_inbound_msg_id_and_seq_1_without_reference() -> None:
@@ -191,9 +187,7 @@ async def test_deliver_empty_keyboard_sends_markdown_only() -> None:
     service = FakeCommandService()
     service.claim_result = claim("receipt-1")
     sender = FakeSender()
-    frozen = receipt(
-        reply=projection("> 无按钮正文。", keyboard_spec='{"rows": []}')
-    )
+    frozen = receipt(reply=projection("> 无按钮正文。", keyboard_spec='{"rows": []}'))
     await _delivery(service=service).deliver(frozen, sender)
 
     message = sender.calls[0]["message"]
@@ -205,9 +199,7 @@ async def test_deliver_sends_real_keyboard_from_frozen_spec() -> None:
     service = FakeCommandService()
     service.claim_result = claim("receipt-1")
     sender = FakeSender()
-    spec = json.dumps(
-        {"rows": [[{"label": "🔫开枪", "data": "/轮盘 开枪"}]]}
-    )
+    spec = json.dumps({"rows": [[{"label": "🔫开枪", "data": "/轮盘 开枪"}]]})
     frozen = receipt(
         reply=projection("> 测试。", keyboard_spec=spec),
     )
@@ -602,9 +594,7 @@ async def test_deliver_mark_failure_after_send_is_unknown_no_retry() -> None:
     assert outcome is DeliveryOutcome.UNKNOWN
     assert len(sender.network_calls) == 1
     assert len(sender.calls) == 1
-    assert service.mark_delivered_calls == [
-        (claim("receipt-1"), "qq-platform-msg-9")
-    ]
+    assert service.mark_delivered_calls == [(claim("receipt-1"), "qq-platform-msg-9")]
 
 
 # ---------------------------------------------------------------------------
@@ -678,9 +668,7 @@ async def test_duplicate_platform_id_is_idempotent() -> None:
     service.claim_result = None
     await delivery.deliver(_success_receipt(), sender)
 
-    assert service.mark_delivered_calls == [
-        (claim("receipt-1"), "qq-platform-msg-9")
-    ]
+    assert service.mark_delivered_calls == [(claim("receipt-1"), "qq-platform-msg-9")]
 
 
 async def test_deliver_never_reads_game_state() -> None:

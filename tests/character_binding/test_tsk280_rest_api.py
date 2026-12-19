@@ -1,9 +1,7 @@
-"""TSK-280 真实 FastAPI 修复路由契约（无服务阶段为缺失业务模块 RED）。
+"""TSK-280 真实 FastAPI 修复路由契约。
 
-生产 ``management_api`` 路由模块尚未实现：本文件顶层 import 失败即基线 RED
-证据；实现落地后这些用例固定 REST 控制面（权限分权、理由/请求 ID、错误映射、
-审计脱敏与路由闭集），与 ``TSK-280-contract.md`` 一致。路由经
-``service_getter`` 注入桩服务，仅观察真实 HTTP seam。
+固定 REST 控制面（权限分权、理由/请求 ID、错误映射、审计脱敏与路由闭集）。
+路由经 ``service_getter`` 注入桩服务，仅观察真实 HTTP seam。
 """
 
 from __future__ import annotations
@@ -134,7 +132,9 @@ async def test_read_only_credential_cannot_preview_or_confirm(app: App) -> None:
         asgi=cast("Any", _build_app(service, api_token=READ_CREDENTIALS))
     ) as ctx:
         client = ctx.get_client()
-        headers = write_headers(request_id="readonly-write", token="reader-token-00000000")
+        headers = write_headers(
+            request_id="readonly-write", token="reader-token-00000000"
+        )
         preview = await client.post(
             f"{management_api.API_PREFIX}/preview",
             headers=headers,
@@ -466,9 +466,7 @@ async def test_revoked_manage_credential_cannot_access_repair(app: App) -> None:
     service.diagnosis = diagnosis_payload(current, members=[member_view(current)])
     service.preview_result = preview_payload(current)
     service.confirm_result = confirm_result_payload(current)
-    headers = write_headers(
-        request_id="revoked-write", token="revoked-token-000000"
-    )
+    headers = write_headers(request_id="revoked-write", token="revoked-token-000000")
 
     async with app.test_server(
         asgi=cast("Any", _build_app(service, api_token=REVOKED_MANAGE_CREDENTIALS))
@@ -508,7 +506,9 @@ class _SelectiveRaisingAuditRecorder:
     都独立失败。
     """
 
-    def __init__(self, *, raise_started: bool = False, raise_final: bool = False) -> None:
+    def __init__(
+        self, *, raise_started: bool = False, raise_final: bool = False
+    ) -> None:
         self.raise_started = raise_started
         self.raise_final = raise_final
         self.events: list[ManagementAuditEvent] = []

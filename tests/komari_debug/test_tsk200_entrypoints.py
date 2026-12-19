@@ -7,8 +7,7 @@ fake platforms/business seams:
 - the private report renders request ID/type/status/safe error code and only
   whitelisted final-result fields;
 - the group receipt never carries input/output/exception text;
-- the image-failure safe summary is surfaced without URL/base64/vision text;
-- ``DebugReplyResult``/entry signatures expose no collector alias.
+- the image-failure safe summary is surfaced without URL/base64/vision text.
 """
 
 from __future__ import annotations

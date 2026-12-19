@@ -8,11 +8,11 @@
 - PUT 一次修订覆盖全部十一个字段，PATCH 只改目标字段（含指令列与分选项
   标准列）并保留其余十个字段；
 - 过期/缺失/弱 ``If-Match`` 按既有规则被拒（409/422）且不改写已存储数据；
-- 未知字段、缺失字段、空白正文与超预算正文由既有校验规则拒绝（404/422）；
+- 未知字段、缺失字段、空白正文与非法 UTF-8 由既有校验规则拒绝（404/422）；
 - 既有的 ``prompt:read`` / ``prompt:write`` 权限分离在真实 HTTP 调用下生效。
 
 测试缝只替换 ``prompt_storage.get_prompt_storage``（持久化外部依赖）：字段
-白名单、完整性校验、正文预算、revision CAS 调用与路由错误映射全部走真实
+白名单、完整性校验、UTF-8 校验、revision CAS 调用与路由错误映射全部走真实
 生产代码。
 """
 
@@ -73,7 +73,7 @@ class _PromptStore:
 class _FakePromptStorage:
     """存储缝替身：只模拟单行表读与 revision CAS，不做任何正文校验。
 
-    字段白名单、完整性、正文预算与错误映射全部由真实生产代码承担；本替身
+    字段白名单、完整性、UTF-8 校验与错误映射全部由真实生产代码承担；本替身
     仅在被要求写入时比对 revision 后保存，因此任何越权字段都无法在此被
     悄悄接受。
     """
@@ -315,9 +315,7 @@ async def test_decision_prompt_partial_patch_retains_untouched_fields(
         assert values[field] == f"marker-{field}", field
     assert patched_criteria.json()["revision"] == 3
     assert store.values["retention_purpose_instruction"] == "新的保留用途说明"
-    assert (
-        store.values["reply_eligibility_criteria_optional"] == "新的可选参与判定标准"
-    )
+    assert store.values["reply_eligibility_criteria_optional"] == "新的可选参与判定标准"
 
 
 @pytest.mark.parametrize(
@@ -476,7 +474,10 @@ async def test_decision_prompt_put_patch_and_loader_allow_long_prompts(
     )
     loaded = await loader.get_template_async()
     assert loaded["role_description"] == long_patch
-    assert loaded["summary_request_criteria_true"] == long_put["summary_request_criteria_true"]
+    assert (
+        loaded["summary_request_criteria_true"]
+        == long_put["summary_request_criteria_true"]
+    )
 
 
 @pytest.mark.asyncio

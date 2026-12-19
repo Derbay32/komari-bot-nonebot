@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from uuid import uuid4
 
 import asyncpg
@@ -16,8 +15,6 @@ from tests.db.tsk197_gate_support import (
     run_bootstrap,
     scratch_url,
 )
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 #: ``0001`` creates these three tables; ``0002`` (ADR-0026) drops them again.
 FULFILLMENT_TABLES = (
@@ -40,9 +37,7 @@ FULFILLMENT_COLUMNS = frozenset(
     }
 )
 
-FULFILLMENT_CHECK_CONSTRAINT = (
-    "ck_komari_chat_config_reply_fulfillment_freshness"
-)
+FULFILLMENT_CHECK_CONSTRAINT = "ck_komari_chat_config_reply_fulfillment_freshness"
 
 EXPECTED_ACTIVE_TABLES = frozenset(
     {
@@ -314,7 +309,9 @@ async def test_single_baseline_upgrade_check_downgrade_and_rebuild() -> None:
         await drop_scratch_database(database)
 
 
-async def _fulfillment_schema_present(conn: asyncpg.Connection) -> tuple[bool, bool, bool]:
+async def _fulfillment_schema_present(
+    conn: asyncpg.Connection,
+) -> tuple[bool, bool, bool]:
     """Report whether ``0001``'s retired fulfillment objects exist."""
     tables_present = [
         await conn.fetchval(f"SELECT to_regclass('public.{table}')") is not None
@@ -358,9 +355,11 @@ async def test_0002_drops_every_reply_fulfillment_object_created_by_0001() -> No
 
         conn = await asyncpg.connect(**scratch)
         try:
-            tables_present, columns_present, constraint_present = (
-                await _fulfillment_schema_present(conn)
-            )
+            (
+                tables_present,
+                columns_present,
+                constraint_present,
+            ) = await _fulfillment_schema_present(conn)
         finally:
             await conn.close()
         assert tables_present is True
@@ -372,9 +371,11 @@ async def test_0002_drops_every_reply_fulfillment_object_created_by_0001() -> No
 
         conn = await asyncpg.connect(**scratch)
         try:
-            tables_present, columns_present, constraint_present = (
-                await _fulfillment_schema_present(conn)
-            )
+            (
+                tables_present,
+                columns_present,
+                constraint_present,
+            ) = await _fulfillment_schema_present(conn)
         finally:
             await conn.close()
         assert tables_present is False
@@ -394,9 +395,11 @@ async def test_0002_drops_every_reply_fulfillment_object_created_by_0001() -> No
 
         conn = await asyncpg.connect(**scratch)
         try:
-            tables_present, columns_present, constraint_present = (
-                await _fulfillment_schema_present(conn)
-            )
+            (
+                tables_present,
+                columns_present,
+                constraint_present,
+            ) = await _fulfillment_schema_present(conn)
             indexes = {
                 str(row["indexname"])
                 for row in await conn.fetch(
@@ -423,9 +426,11 @@ async def test_0002_drops_every_reply_fulfillment_object_created_by_0001() -> No
 
         conn = await asyncpg.connect(**scratch)
         try:
-            tables_present, columns_present, constraint_present = (
-                await _fulfillment_schema_present(conn)
-            )
+            (
+                tables_present,
+                columns_present,
+                constraint_present,
+            ) = await _fulfillment_schema_present(conn)
         finally:
             await conn.close()
         assert tables_present is False

@@ -38,7 +38,6 @@ if TYPE_CHECKING:
 
 import nonebot
 import nonebot.adapters
-import nonebot.matcher as _matcher_mod
 import nonebot.message as _msg_mod
 from nonebot.adapters.onebot.v11 import Adapter as OneBotAdapter
 from nonebot.adapters.onebot.v11 import Bot as OneBotBot
@@ -73,9 +72,7 @@ _COMMON_FIELD_POOL: dict[str, object] = {
     "original_message": Message("test"),
     "raw_message": "test",
     "font": 0,
-    "sender": Sender.model_construct(
-        user_id=67890, nickname="tester", card=""
-    ),
+    "sender": Sender.model_construct(user_id=67890, nickname="tester", card=""),
     "to_me": False,
     "reply": None,
     "group_id": 100,
@@ -116,9 +113,7 @@ def make_v11_event(
 
     # 过滤到目标事件类实际声明的字段
     filtered = {
-        key: value
-        for key, value in pool.items()
-        if key in event_cls.model_fields
+        key: value for key, value in pool.items() if key in event_cls.model_fields
     }
 
     # 应用调用方覆盖
@@ -186,9 +181,7 @@ async def read_status(app: FastAPI) -> dict[str, Any]:
     ``READER_TOKEN``，不创建新运行时。
     """
     async with asgi_client(app) as client:
-        response = await client.get(
-            STATUS_PATH, headers=auth_headers(READER_TOKEN)
-        )
+        response = await client.get(STATUS_PATH, headers=auth_headers(READER_TOKEN))
         assert response.status_code == 200, response.text
         return response.json()
 
@@ -205,9 +198,6 @@ class ProbeBot(OneBotBot):
         self.calls.append((api, data))
 
 
-
-
-
 async def dispatch(bot: object, event: object) -> None:
     """调用真实的 ``nonebot.message.handle_event`` 分发事件。
 
@@ -216,17 +206,6 @@ async def dispatch(bot: object, event: object) -> None:
     cast_bot = cast("nonebot.adapters.Bot", bot)  # type: ignore[valid-type]
     cast_event = cast("nonebot.adapters.Event", event)  # type: ignore[valid-type]
     await _msg_mod.handle_event(cast_bot, cast_event)
-
-
-def snapshot_event_registries() -> dict[str, Any]:
-    """返回五组注册表的浅拷贝快照字典。"""
-    return {
-        "matchers": dict(_matcher_mod.matchers.items()),
-        "run_pre": set(_msg_mod._run_preprocessors),
-        "run_post": set(_msg_mod._run_postprocessors),
-        "event_post": set(_msg_mod._event_postprocessors),
-        "event_pre": set(_msg_mod._event_preprocessors),
-    }
 
 
 @asynccontextmanager

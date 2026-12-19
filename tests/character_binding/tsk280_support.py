@@ -1,10 +1,9 @@
 """TSK-280 独立测试辅助：作用域、REST 桩服务与真实 PG 门控。
 
 本模块只依赖既有共享件（管理审计工具、SQLAlchemy、NoneBot ORM、TSK-276
-轮盘公开 seam），**绝不 import 尚未实现的 ``repair`` 业务模块**，避免把
-「缺失业务模块」的 RED 混进夹具。所有 SQL / 领域辅助都对照真实
-``orm_models`` / ``storage_support`` / TSK-276 harness 核对过列名与语义，
-并通过 ``test_tsk280_fixture_probe.py`` 独立验证。
+轮盘公开 seam），**绝不 import ``repair`` 业务模块**。所有 SQL / 领域辅助
+都对照真实 ``orm_models`` / ``storage_support`` / TSK-276 harness 核对过
+列名与语义。
 """
 
 from __future__ import annotations
@@ -45,7 +44,6 @@ POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
 SQLALCHEMY_URL = os.getenv("SQLALCHEMY_DATABASE_URL", "")
 
 REPAIR_TOKEN_TTL = timedelta(minutes=10)
-REPAIR_API_PREFIX = "/api/v2/character-bindings/repair"
 
 PG_REQUIRED = pytest.mark.skipif(
     not POSTGRES_URL,
@@ -68,9 +66,7 @@ def require_postgres() -> None:
     if not POSTGRES_URL:
         pytest.skip("未配置真实 PostgreSQL 测试连接")
     if not _same_database(POSTGRES_URL, SQLALCHEMY_URL):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 SQLALCHEMY_DATABASE_URL 不一致"
-        )
+        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 SQLALCHEMY_DATABASE_URL 不一致")
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,9 +101,7 @@ class Scope:
                 f"other-{self.group_openid}" if other_group else self.group_openid
             ),
             member_openid=self.member_openid,
-            group_id=(
-                f"other-{self.group_id}" if other_group else self.group_id
-            ),
+            group_id=(f"other-{self.group_id}" if other_group else self.group_id),
             member_qq=self.member_qq,
         )
 
@@ -182,6 +176,7 @@ def make_game_state_reader() -> Callable[..., Awaitable[object | None]]:
 
 # ─── 提交失败开关：真实 SQLAlchemy Session 事件包装 ─────────────────────
 
+
 class CommitFailureSwitch:
     """可武装/解除的确定性提交失败开关。
 
@@ -241,6 +236,7 @@ async def health_check_commit_failure_switch(
 ) -> None:
     """健康验证失败注入：未武装可提交、武装后必失败且不落库、可恢复。"""
     with install_commit_failure_switch(switch):
+
         def _table() -> str:
             # TEMP TABLE 按连接会话存活（非 ON COMMIT DROP），池化连接复用会
             # 保留上一段探针的表；每段探针必须用独立表名，避免同连接 duplicate。
@@ -254,21 +250,15 @@ async def health_check_commit_failure_switch(
                     text(f"INSERT INTO {table} (id) VALUES ({value})")
                 )
                 await session.commit()
-                return int(
-                    await session.scalar(text(f"SELECT count(*) FROM {table}"))
-                )
+                return int(await session.scalar(text(f"SELECT count(*) FROM {table}")))
 
         # 1) 未武装：提交成功并可见。
         assert await _probe_insert(1) == 1
         # 2) 武装：提交在真正 COMMIT 前失败，数据未落库。
         armed_table = _table()
         async with session_factory() as session:
-            await session.execute(
-                text(f"CREATE TEMP TABLE {armed_table} (id integer)")
-            )
-            await session.execute(
-                text(f"INSERT INTO {armed_table} (id) VALUES (2)")
-            )
+            await session.execute(text(f"CREATE TEMP TABLE {armed_table} (id integer)"))
+            await session.execute(text(f"INSERT INTO {armed_table} (id) VALUES (2)"))
             switch.arm()
             try:
                 with pytest.raises(OperationalError):
@@ -282,11 +272,14 @@ async def health_check_commit_failure_switch(
             await session.execute(
                 text(f"CREATE TEMP TABLE {post_failure_table} (id integer)")
             )
-            assert int(
-                await session.scalar(
-                    text(f"SELECT count(*) FROM {post_failure_table}")
+            assert (
+                int(
+                    await session.scalar(
+                        text(f"SELECT count(*) FROM {post_failure_table}")
+                    )
                 )
-            ) == 0
+                == 0
+            )
         # 3) 已解除：可继续正常提交。
         assert await _probe_insert(3) == 1
         assert switch.raised == 1
@@ -323,6 +316,7 @@ def track_session_closes() -> Iterator[SessionCloseCounter]:
 
 
 # ─── 绑定/轮盘数据辅助（全部对照真实表结构） ─────────────────────────
+
 
 async def seed_binding(
     manager: Any,
@@ -796,9 +790,7 @@ class StubBindingRepairService:
         member_openid = result.get("member_openid")
         return StubRepairConfirmAuditContext(
             scope=str(result.get("scope", "member")),
-            member_openid=(
-                str(member_openid) if member_openid is not None else None
-            ),
+            member_openid=(str(member_openid) if member_openid is not None else None),
             version=str(result["version"]),
             expected_count=int(str(result["expected_count"])),
         )
@@ -882,7 +874,9 @@ def preview_payload(
         "affected_count": affected_count,
         "cleared_names": list(cleared_names),
         "version": version,
-        "expires_at": (expires_at or datetime(2026, 9, 8, 12, 0, tzinfo=UTC)).isoformat(),
+        "expires_at": (
+            expires_at or datetime(2026, 9, 8, 12, 0, tzinfo=UTC)
+        ).isoformat(),
     }
 
 
@@ -942,7 +936,6 @@ __all__ = [
     "MANAGE_CREDENTIALS",
     "PG_REQUIRED",
     "READ_CREDENTIALS",
-    "REPAIR_API_PREFIX",
     "REPAIR_TOKEN_TTL",
     "REVOKED_MANAGE_CREDENTIALS",
     "WILDCARD_CREDENTIALS",

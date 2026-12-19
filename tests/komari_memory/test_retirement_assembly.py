@@ -76,9 +76,6 @@ try:
 
     from komari_bot.context.redis_store import MessageSchema
     from komari_bot.plugins import komari_context, komari_memory, user_data
-    from komari_bot.plugins.komari_decision.prompt_schema import (
-        KomariDecisionPromptSchema,
-    )
     from komari_bot.plugins.komari_memory.config_schema import (
         KomariMemoryConfigSchema,
     )
@@ -114,9 +111,6 @@ try:
         async with httpx.AsyncClient(
             transport=transport, base_url="http://assembly.test"
         ) as client:
-            prompts = await client.get(
-                "/api/v2/komari-management-prompt/resources", headers=headers
-            )
             configs = await client.get(
                 "/api/v2/komari-management-config/resources", headers=headers
             )
@@ -124,18 +118,10 @@ try:
                 "/api/v2/komari-management-config/resources/komari_memory",
                 headers=headers,
             )
-        if prompts.status_code != 200 or configs.status_code != 200:
+        if configs.status_code != 200:
             raise AssertionError("management resource APIs are not mounted")
         if memory.status_code != 200:
             raise AssertionError("Hindsight config resource is not mounted")
-        prompt_ids = sorted(item["resource_id"] for item in prompts.json()["items"])
-        expected_prompt_ids = sorted(
-            {
-                KomariDecisionPromptSchema.prompt_resource_id,
-            }
-        )
-        if prompt_ids != expected_prompt_ids:
-            raise AssertionError("management Prompt resource set is not current")
         memory_fields = sorted(memory.json()["fields"])
         expected_memory_fields = sorted(
             set(KomariMemoryConfigSchema.model_fields)

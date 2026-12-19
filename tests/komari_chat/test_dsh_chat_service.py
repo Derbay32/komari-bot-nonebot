@@ -113,7 +113,9 @@ class _FakeHost:
         )
 
 
-async def _invoke(callbacks: dict[str, Any], name: str, data: dict[str, object]) -> dict[str, object]:
+async def _invoke(
+    callbacks: dict[str, Any], name: str, data: dict[str, object]
+) -> dict[str, object]:
     request = SimpleNamespace(name=name, data=data)
     result = await callbacks[name](request)
     assert isinstance(result, dict)
@@ -138,6 +140,7 @@ def _service(
         recall_error=recall_error,
     )
     session = fake_recall_session(memory)
+
     async def _default_knowledge(**_kwargs: object) -> list[object]:
         return []
 
@@ -165,7 +168,13 @@ def _as_awaitable(value: object) -> Any:
     return _return()
 
 
-def _generate(service: DshChatService, session: FakeRecallSession, context: ReplyContext | None = None, *, image_urls: list[str] | None = None) -> Any:
+def _generate(
+    service: DshChatService,
+    session: FakeRecallSession,
+    context: ReplyContext | None = None,
+    *,
+    image_urls: list[str] | None = None,
+) -> Any:
     return service.generate(
         message=_message(0, content="当前消息", user_id="u-0"),
         recent_messages=[_message(1), _message(2)],
@@ -179,11 +188,15 @@ def _generate(service: DshChatService, session: FakeRecallSession, context: Repl
     )
 
 
-def test_generates_only_through_host_after_exactly_one_recall_and_verifies_result() -> None:
+def test_generates_only_through_host_after_exactly_one_recall_and_verifies_result() -> (
+    None
+):
     async def sequence(callbacks: dict[str, Any]) -> None:
         admission = await _invoke(callbacks, "admission", {"purpose": "conversation"})
         assert admission == {"allow": True}
-        first = await _invoke(callbacks, "chat.submit_final_response", {"content": "正文"})
+        first = await _invoke(
+            callbacks, "chat.submit_final_response", {"content": "正文"}
+        )
         assert first["accepted"] is True
         assert first["missing"] == ["record_favorability_delta"]
         second = await _invoke(
@@ -339,7 +352,9 @@ def test_raw_knowledge_and_independent_uid_lookup_preserve_separate_queries() ->
         },
         lambda callbacks: _invoke_sequence(callbacks),
     )
-    service, _memory, session = _service(host, knowledge_search=knowledge, uid_search=uid)
+    service, _memory, session = _service(
+        host, knowledge_search=knowledge, uid_search=uid
+    )
 
     asyncio.run(_generate(service, session, quote))
 
@@ -399,16 +414,27 @@ def test_uid_enrichment_remains_independent_when_vector_knowledge_is_disabled() 
 
 
 def test_host_task_error_is_mapped_to_a_safe_fixed_code() -> None:
+    from nonebot import logger as nb_logger
+
     from komari_bot.agent import AgentTaskError
 
+    records: list[tuple[str, str]] = []
+    handler_id = nb_logger.add(
+        lambda msg: records.append((msg.record["level"].name, msg.record["message"])),
+        level="DEBUG",
+    )
     host = _FakeHost(AgentTaskError("incomplete_result", "safe"))
     service, _memory, session = _service(host)
 
-    with pytest.raises(AgentHostError) as exc_info:
-        asyncio.run(_generate(service, session))
+    try:
+        with pytest.raises(AgentHostError) as exc_info:
+            asyncio.run(_generate(service, session))
+    finally:
+        nb_logger.remove(handler_id)
 
     assert exc_info.value.code == "incomplete_result"
     assert "当前消息" not in str(exc_info.value)
+    assert all("当前消息" not in msg for _, msg in records)
 
 
 def test_fabricated_host_result_is_rejected_against_python_candidate() -> None:

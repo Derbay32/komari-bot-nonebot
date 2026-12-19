@@ -1,9 +1,9 @@
 # ruff: noqa: RUF001
-"""TSK-278 RED baseline: QQ roulette command parser seam.
+"""TSK-278: QQ roulette command parser seam.
 
-The single red root for this file is the missing ``parse_command`` symbol in
+Covers the ``parse_command`` symbol in
 ``komari_bot.plugins.komari_roulette.qq.parser``.  All cases below describe
-the observable parsing contract recorded in ``TSK-278-contract.md`` section 3.
+the observable parsing contract.
 """
 
 from __future__ import annotations
