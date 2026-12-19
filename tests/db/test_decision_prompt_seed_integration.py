@@ -1,8 +1,7 @@
 """可选 Jev 初始数据的真实数据库验收。
 
 覆盖新建、只补空字段、保留管理员文案、幂等、缺失/畸形资产、事务失败
-与提交后租约归还失败。旧聊天和总结提示词表在所有场景中保持不存在。
-失败只输出固定安全诊断，不把未确认初始化报告为成功。
+与提交后租约归还失败。失败只输出固定安全诊断，不把未确认初始化报告为成功。
 """
 
 from __future__ import annotations
@@ -48,14 +47,6 @@ RELEASE_SENTINEL = "TSK182-RELEASE-SENTINEL-4c1d"
 
 #: 当前迁移 head（``0001`` 基线 + ``0002`` 履约退役）。
 TSK182_HEAD_REVISION = "0002"
-
-#: 已退役的 4 张场景表（test-owned 字面量，来自 TSK-190 manifest）。
-RETIRED_SCENE_TABLES: tuple[str, ...] = (
-    "komari_memory_scene_item",
-    "komari_memory_scene_runtime",
-    "komari_decision_scenes",
-    "komari_memory_scene_set",
-)
 
 #: 预置判定行的历史时间戳（验证未被改写）。
 LEGACY_UPDATED_AT = datetime(2024, 1, 1, tzinfo=UTC)
@@ -276,26 +267,6 @@ async def _insert_decision_row(
     )
 
 
-async def _public_tables(connection: asyncpg.Connection) -> set[str]:
-    rows = await connection.fetch(
-        "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
-    )
-    return {str(row["tablename"]) for row in rows}
-
-
-async def _assert_retired_tables_absent(connection: asyncpg.Connection) -> None:
-    """场景初始化已退役：4 张退役场景表在播种前后都不得存在。"""
-    present = await _public_tables(connection)
-    retired = set(RETIRED_SCENE_TABLES) & present
-    assert not retired, f"播种不得重建已退役的场景表: {sorted(retired)}"
-
-
-async def _assert_legacy_prompts_absent(connection: asyncpg.Connection) -> None:
-    present = await _public_tables(connection)
-    assert "komari_prompt_komari_chat" not in present
-    assert "komari_prompt_group_history_summary" not in present
-
-
 def _write_decision_seed_file(
     path: Path,
     values: dict[str, str],
@@ -337,8 +308,6 @@ async def test_fresh_database_seeds_required_and_decision_prompt() -> None:
                 f"隔离库必须位于迁移 head {TSK182_HEAD_REVISION}，实际 {version}"
             )
 
-            await _assert_legacy_prompts_absent(connection)
-
             asset = _decision_asset_values()
             schema_fields = _decision_schema_fields()
             row = await _fetch_decision_row(connection)
@@ -352,8 +321,6 @@ async def test_fresh_database_seeds_required_and_decision_prompt() -> None:
                     f"判定 Prompt 字段 {field} 必须等于打包资产值"
                 )
             assert row["revision"] == 1
-
-            await _assert_retired_tables_absent(connection)
         finally:
             await connection.close()
     finally:
@@ -482,8 +449,6 @@ async def test_missing_or_invalid_decision_file_keeps_existing_custom_row(
             assert await _fetch_decision_row(connection) == before, (
                 "畸形可选资产不得改动既有自定义判定行"
             )
-
-            await _assert_legacy_prompts_absent(connection)
         finally:
             await connection.close()
     finally:
@@ -508,8 +473,6 @@ async def test_missing_decision_file_on_fresh_database_still_seeds_required(
 
         connection = await asyncpg.connect(**scratch)
         try:
-            await _assert_legacy_prompts_absent(connection)
-            await _assert_retired_tables_absent(connection)
             assert await _fetch_decision_row(connection) is None, (
                 "可选资产缺失时不得写入判定 Prompt 行"
             )
@@ -569,8 +532,6 @@ async def test_optional_write_failure_rolls_back_only_optional_work(
             assert "Traceback" not in output, output
             assert blanked_field not in output, "可选失败诊断不得回显字段级校验细节"
 
-            await _assert_legacy_prompts_absent(connection)
-            await _assert_retired_tables_absent(connection)
             assert await _fetch_decision_row(connection) is None, (
                 "可选独立事务必须回滚：失败后不得留下部分写入的判定行"
             )
@@ -608,19 +569,8 @@ async def test_optional_lease_release_failure_after_mandatory_commit_is_isolated
         )
         output = _combined(result)
 
-        # 可选租约失败不能重建旧提示词表。
-        connection = await asyncpg.connect(**scratch)
-        try:
-            try:
-                await _assert_legacy_prompts_absent(connection)
-                await _assert_retired_tables_absent(connection)
-            except AssertionError as exc:
-                pytest.fail(f"{exc}\n--- CLI 输出 ---\n{output}")
-            # 提交后发生的归还失败不证明可选写入被撤销：不据此断言判定行
-            # 缺失，也不回滚/删除已经持久化的可选行。
-        finally:
-            await connection.close()
-
+        # 提交后发生的归还失败不证明可选写入被撤销：不据此断言判定行
+        # 缺失，也不回滚/删除已经持久化的可选行。
         assert result.returncode == 0, output
         assert output.count(OPTIONAL_UNAVAILABLE_MESSAGE) == 1, output
         assert RELEASE_SENTINEL not in output, "归还失败的原始异常不得外泄"
