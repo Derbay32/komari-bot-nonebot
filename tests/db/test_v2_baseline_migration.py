@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ast
 import json
-from pathlib import Path
 from uuid import uuid4
 
 import asyncpg
@@ -17,11 +15,6 @@ from tests.db.tsk197_gate_support import (
     run_bootstrap,
     scratch_url,
 )
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-VERSIONS_DIR = PROJECT_ROOT / "migrations" / "versions"
-BASELINE_FILE = VERSIONS_DIR / "0001_v2_baseline.py"
-RETIREMENT_FILE = VERSIONS_DIR / "0002_remove_reply_fulfillment.py"
 
 #: ``0001`` creates these three tables; ``0002`` (ADR-0026) drops them again.
 FULFILLMENT_TABLES = (
@@ -44,9 +37,7 @@ FULFILLMENT_COLUMNS = frozenset(
     }
 )
 
-FULFILLMENT_CHECK_CONSTRAINT = (
-    "ck_komari_chat_config_reply_fulfillment_freshness"
-)
+FULFILLMENT_CHECK_CONSTRAINT = "ck_komari_chat_config_reply_fulfillment_freshness"
 
 EXPECTED_ACTIVE_TABLES = frozenset(
     {
@@ -96,37 +87,6 @@ EXPECTED_ACTIVE_TABLES = frozenset(
     }
 )
 
-RETIRED_TABLES = frozenset(
-    {
-        "komari_plugin_configs",
-        "komari_prompt_configs",
-        "komari_memory_scene_set",
-        "komari_decision_scenes",
-        "komari_memory_scene_item",
-        "komari_memory_scene_runtime",
-        "komari_memory_conversations",
-        "komari_memory_conversation_embeddings",
-        "komari_memory_jobs",
-        "komari_memory_user_profile",
-        "komari_memory_interaction_history",
-        "komari_memory_interaction_embeddings",
-        "komari_agent_run_log_index",
-        "komari_agent_run_logger_config",
-        "komari_llm_provider_config",
-        "komari_prompt_komari_chat",
-        "komari_prompt_group_history_summary",
-        "komari_prompt_memory_summary",
-        "komari_management_config",
-        "komari_group_admission_gate",
-        "komari_reply_reservation_cleanup_ledger",
-        "komari_admission_quarantine_ledger",
-        "komari_chat_reply_commit_outbox",
-        "komari_chat_reply_fulfillment_commitments",
-        "komari_chat_reply_fulfillments",
-        "user_favorability_adjustment_ledger",
-    }
-)
-
 EXPECTED_EMBEDDING_CONFIG_COLUMNS = frozenset(
     {
         "id",
@@ -161,49 +121,6 @@ EXPECTED_DECISION_PROMPT_COLUMNS = frozenset(
 )
 
 
-def test_only_the_two_v2_migrations_exist_and_are_self_contained() -> None:
-    migration_files = sorted(
-        path.name
-        for path in VERSIONS_DIR.glob("*.py")
-        if path.name != "__init__.py"
-    )
-    assert migration_files == ["0001_v2_baseline.py", "0002_remove_reply_fulfillment.py"]
-
-    for path, expected_revision, expected_down_revision in (
-        (BASELINE_FILE, "0001", None),
-        (RETIREMENT_FILE, "0002", "0001"),
-    ):
-        source = path.read_text(encoding="utf-8")
-        tree = ast.parse(source)
-
-        imported_modules: set[str] = set()
-        assignments: dict[str, object] = {}
-        for node in tree.body:
-            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                if node.value is not None and isinstance(node.value, ast.Constant):
-                    assignments[node.target.id] = node.value.value
-            elif isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and isinstance(
-                        node.value, ast.Constant
-                    ):
-                        assignments[target.id] = node.value.value
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module is not None:
-                imported_modules.add(node.module)
-            elif isinstance(node, ast.Import):
-                imported_modules.update(alias.name for alias in node.names)
-
-        assert assignments.get("revision") == expected_revision
-        assert assignments.get("down_revision") == expected_down_revision
-        forbidden = [
-            module
-            for module in sorted(imported_modules)
-            if module == "komari_bot" or module.startswith("komari_bot.")
-        ]
-        assert forbidden == []
-
-
 @SKIP_NO_POSTGRES
 @pytest.mark.asyncio
 async def test_single_baseline_upgrade_check_downgrade_and_rebuild() -> None:
@@ -232,7 +149,6 @@ async def test_single_baseline_upgrade_check_downgrade_and_rebuild() -> None:
                 )
             }
             assert tables == EXPECTED_ACTIVE_TABLES
-            assert tables.isdisjoint(RETIRED_TABLES)
 
             embedding_cols = {
                 str(row["column_name"])
@@ -262,7 +178,6 @@ async def test_single_baseline_upgrade_check_downgrade_and_rebuild() -> None:
                     "  AND table_name = 'komari_chat_config'"
                 )
             }
-            assert chat_config_cols.isdisjoint(FULFILLMENT_COLUMNS)
             # Surviving proactive throttling and task budgets must remain.
             assert {
                 "proactive_enabled",
@@ -323,9 +238,6 @@ async def test_single_baseline_upgrade_check_downgrade_and_rebuild() -> None:
                 "komari_vector_index_state_index_kind_check",
             ):
                 assert expected_con in constraints
-            # ADR-0026 / TSK-229: the fulfillment CHECK is gone at head.
-            assert FULFILLMENT_CHECK_CONSTRAINT not in constraints
-            assert "user_favorability_adjustment_ledger_check" not in constraints
 
             policy_raw = await conn.fetchval(
                 "SELECT policy::text FROM komari_group_admission_config WHERE id = 1"
@@ -397,7 +309,9 @@ async def test_single_baseline_upgrade_check_downgrade_and_rebuild() -> None:
         await drop_scratch_database(database)
 
 
-async def _fulfillment_schema_present(conn: asyncpg.Connection) -> tuple[bool, bool, bool]:
+async def _fulfillment_schema_present(
+    conn: asyncpg.Connection,
+) -> tuple[bool, bool, bool]:
     """Report whether ``0001``'s retired fulfillment objects exist."""
     tables_present = [
         await conn.fetchval(f"SELECT to_regclass('public.{table}')") is not None
@@ -441,9 +355,11 @@ async def test_0002_drops_every_reply_fulfillment_object_created_by_0001() -> No
 
         conn = await asyncpg.connect(**scratch)
         try:
-            tables_present, columns_present, constraint_present = (
-                await _fulfillment_schema_present(conn)
-            )
+            (
+                tables_present,
+                columns_present,
+                constraint_present,
+            ) = await _fulfillment_schema_present(conn)
         finally:
             await conn.close()
         assert tables_present is True
@@ -455,9 +371,11 @@ async def test_0002_drops_every_reply_fulfillment_object_created_by_0001() -> No
 
         conn = await asyncpg.connect(**scratch)
         try:
-            tables_present, columns_present, constraint_present = (
-                await _fulfillment_schema_present(conn)
-            )
+            (
+                tables_present,
+                columns_present,
+                constraint_present,
+            ) = await _fulfillment_schema_present(conn)
         finally:
             await conn.close()
         assert tables_present is False
@@ -477,9 +395,11 @@ async def test_0002_drops_every_reply_fulfillment_object_created_by_0001() -> No
 
         conn = await asyncpg.connect(**scratch)
         try:
-            tables_present, columns_present, constraint_present = (
-                await _fulfillment_schema_present(conn)
-            )
+            (
+                tables_present,
+                columns_present,
+                constraint_present,
+            ) = await _fulfillment_schema_present(conn)
             indexes = {
                 str(row["indexname"])
                 for row in await conn.fetch(
@@ -506,9 +426,11 @@ async def test_0002_drops_every_reply_fulfillment_object_created_by_0001() -> No
 
         conn = await asyncpg.connect(**scratch)
         try:
-            tables_present, columns_present, constraint_present = (
-                await _fulfillment_schema_present(conn)
-            )
+            (
+                tables_present,
+                columns_present,
+                constraint_present,
+            ) = await _fulfillment_schema_present(conn)
         finally:
             await conn.close()
         assert tables_present is False

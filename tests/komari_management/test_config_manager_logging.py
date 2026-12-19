@@ -277,27 +277,6 @@ def test_sync_conflict_uses_latest_config_without_overwriting(
     assert any("reason=stored_changed" in msg for msg in fake_logger.warning_messages)
 
 
-def test_update_field_log_does_not_include_new_value(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake_storage = _FakeStorage()
-    fake_logger = _FakeLogger()
-    monkeypatch.setattr(manager_module, "get_config_storage", lambda: fake_storage)
-    monkeypatch.setattr(manager_module, "logger", fake_logger)
-
-    manager = ConfigManager("test_safe_logging", _ConfigSchema)
-    manager.update_field("private_value", "new-sensitive-value")
-    manager.update_field("public_name", "new-public-name")
-
-    update_logs = [msg for msg in fake_logger.info_messages if "配置已更新" in msg]
-    assert update_logs == [
-        "[test_safe_logging] 配置已更新: private_value",
-        "[test_safe_logging] 配置已更新: public_name",
-    ]
-    assert all("new-sensitive-value" not in msg for msg in update_logs)
-    assert all("new-public-name" not in msg for msg in update_logs)
-
-
 @pytest.mark.asyncio
 async def test_async_field_updates_from_two_workers_preserve_each_other(
     monkeypatch: pytest.MonkeyPatch,

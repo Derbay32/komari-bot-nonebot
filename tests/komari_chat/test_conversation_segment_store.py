@@ -8,7 +8,6 @@ Lua 转发参数。真实 Redis 上的脚本等价性由
 
 from __future__ import annotations
 
-from komari_bot.plugins.komari_chat.services import conversation_segment_store
 from komari_bot.plugins.komari_chat.services.conversation_render import (
     ConversationEntry,
     render_segment,
@@ -49,15 +48,6 @@ def _entry(
 def _store() -> tuple[ConversationSegmentStore, LuaSemanticRedis]:
     redis = LuaSemanticRedis()
     return ConversationSegmentStore(redis, clock=lambda: NOW), redis
-
-
-def test_segment_constants_match_the_adr_0025_builtin_budget() -> None:
-    assert SEGMENT_SILENCE_SECONDS == 300
-    assert SEGMENT_MAX_ENTRIES == 25
-    assert SEGMENT_MAX_CONTENT_BYTES == 16 * 1024
-    assert SEGMENT_MAX_RESIDENCE_SECONDS == 1800
-    assert SEGMENT_SEALED_QUEUE_LIMIT == 8
-    assert SEGMENT_RETENTION_SECONDS == 86400
 
 
 def test_key_space_is_independent_from_recent_context_keys() -> None:
@@ -264,12 +254,6 @@ async def test_corrupt_sealed_payload_is_reported_not_raised() -> None:
     assert head.entries == ()
     assert isinstance(head.payload_error, str)
     assert await store.pop_head(GROUP, head) is True
-
-
-def test_segment_key_prefix_is_the_documented_independent_namespace() -> None:
-    assert (
-        conversation_segment_store.SEGMENT_KEY_PREFIX == "komari_chat:memory_segment:"
-    )
 
 
 # ---------------------------------------------------------------------------

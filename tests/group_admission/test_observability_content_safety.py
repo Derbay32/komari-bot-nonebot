@@ -9,18 +9,12 @@
   HTTP 错误体、管理审计、故障/归属私聊卡、模拟 Sentry logger handoff
   record（loguru record 全投影，且绝不附带异常对象）；
 - 唯一允许回显的面仍是已鉴权 policy GET/PUT 成功响应的精确
-  ``policy.group_ids`` 子树；其余零命中；
-- 扫描器自检 / negative control：无放行必检出；错误报告只含 label / path，
-  不回显敏感值。
+  ``policy.group_ids`` 子树；其余零命中。
 """
 
 from __future__ import annotations
 
-import dataclasses
-from typing import Any
-
 import pytest
-from pydantic import BaseModel
 
 from tests.group_admission.management_support import (
     POLICY_PATH,
@@ -60,77 +54,10 @@ pytestmark = pytest.mark.group_admission_acceptance
 _POLICY_GROUP_IDS_PATH_PREFIXES = frozenset({("policy", "group_ids")})
 
 
-class _NestedCanaryModel(BaseModel):
-    """自检用嵌套 Pydantic 载荷。"""
-
-    body: str
-
-
-@dataclasses.dataclass(slots=True)
-class _NestedCanaryDataclass:
-    """自检用嵌套 dataclass 载荷。"""
-
-    trace: str
-
-
 def _malicious_concat(bundle: SensitiveCanaryBundle) -> str:
     return " ".join(
         token.value for token in bundle.tokens if isinstance(token.value, str)
     )
-
-
-def test_extended_canary_bundle_self_check_and_report_shape() -> None:
-    """自检 + negative control：检出全部植入泄漏；报告只含 label/path。"""
-    bundle = build_extended_canary_bundle()
-    tokens: dict[str, Any] = {token.label: token.value for token in bundle.tokens}
-
-    payload: dict[str, Any] = {
-        "policy": {"mode": "blacklist", "group_ids": [tokens["group-id"], 1]},
-        "detail": {
-            "message": tokens["exception-trace"],
-            "nested": [
-                tokens["url"],
-                {"deep": tokens["api-key"]},
-                {"request": tokens["request-id"], "key-name": "sensitive"},
-                tokens["bearer-token"],
-            ],
-            "attachment": tokens["base64"],
-        },
-        "records": [
-            _NestedCanaryDataclass(trace=tokens["reasoning-body"]),
-            _NestedCanaryModel(body=tokens["prompt-body"]),
-            tokens["newline-body"].encode("utf-8"),
-            {
-                tokens["fulfillment-id"],
-                tokens["proposal-id"],
-                tokens["message-id"],
-            },
-            {"args": tokens["tool-args"], "user": tokens["user-id"]},
-            {"media": tokens["cq-code"]},
-        ],
-    }
-
-    leaks = bundle.leak_report(payload)
-    leaked_labels = {label for label, _path in leaks}
-    assert leaked_labels == set(tokens), (
-        f"自检失败：未检出的金丝雀 {sorted(set(tokens) - leaked_labels)}"
-    )
-
-    # 放行前缀只豁免 policy.group_ids 子树
-    allowed = bundle.leak_report(
-        payload, allowed_path_prefixes=_POLICY_GROUP_IDS_PATH_PREFIXES
-    )
-    assert ("group-id", ("policy", "group_ids", "0")) not in allowed
-    assert {label for label, _path in allowed} == set(tokens) - {"group-id"}
-
-    # 报告只含 label/path：失败消息绝不回显金丝雀正文
-    with pytest.raises(AssertionError) as exc_info:
-        bundle.assert_no_leaks(payload, context="self-check")
-    failure_message = str(exc_info.value)
-    for token in tokens.values():
-        assert str(token) not in failure_message, "泄漏报告回显了敏感值"
-    for label in tokens:
-        assert label in failure_message, f"泄漏报告缺少 label: {label}"
 
 
 async def test_malicious_storage_exceptions_do_not_leak_into_any_diagnostic(

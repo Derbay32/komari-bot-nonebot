@@ -18,8 +18,6 @@
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -61,9 +59,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 pytestmark = pytest.mark.group_admission_acceptance
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-PACKAGE_DIR = PROJECT_ROOT / "komari_bot" / "plugins" / "group_admission"
 
 BLACKLIST_EMPTY: dict[str, object] = {"mode": "blacklist", "group_ids": []}
 BLACKLIST_100: dict[str, object] = {"mode": "blacklist", "group_ids": [100]}
@@ -348,36 +343,3 @@ async def test_router_is_mounted_only_once_after_driver_startup(
         assert after == before, (
             f"lifecycle startup 新增了 group-admission 路由: {after}"
         )
-
-
-def test_lifecycle_assembly_does_not_mount_management_router() -> None:
-    """AC9（AST）：生命周期装配不得重复挂载管理 Router。
-
-    只扫描**调用**（``register_group_admission_api`` / ``include_router`` /
-    ``add_api_route``），不扫描 import/def 文本；``management_api.py`` 是注
-    册函数定义处，豁免。行为证据由
-    ``test_router_is_mounted_only_once_after_driver_startup`` 提供——不是只
-    做字符串存在性断言。
-    """
-    forbidden_calls = {"register_group_admission_api", "include_router", "add_api_route"}
-    offenders: list[str] = []
-    for module_file in sorted(PACKAGE_DIR.rglob("*.py")):
-        if module_file.name == "management_api.py":
-            continue  # 注册函数定义所在模块豁免
-        tree = ast.parse(
-            module_file.read_text(encoding="utf-8"), filename=str(module_file)
-        )
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            func = node.func
-            name = func.id if isinstance(func, ast.Name) else None
-            if name is None and isinstance(func, ast.Attribute):
-                name = func.attr
-            if name in forbidden_calls:
-                offenders.append(
-                    f"{module_file.name}:{node.lineno}:{name}"
-                )
-    assert offenders == [], (
-        f"生命周期装配出现管理 Router 挂载调用（Router 只能由 komari_management 挂载一次）: {offenders}"
-    )

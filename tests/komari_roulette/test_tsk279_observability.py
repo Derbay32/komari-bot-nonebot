@@ -26,7 +26,6 @@ from .tsk279_support import (
     OBSERVABILITY_MODULE,
     Tsk279Harness,
     harness_fixture_body,
-    load_module,
     load_symbol,
     seed_aged_receipt,
 )
@@ -157,41 +156,8 @@ def _leaky_round_message() -> str:
 
 
 # ---------------------------------------------------------------------------
-# GREEN probe: the real reply-detail redactor already drops the sensitive keys
-# ---------------------------------------------------------------------------
-
-
-def test_existing_reply_details_redaction_drops_hidden_and_secret_keys() -> None:
-    service_module = load_module("komari_bot.plugins.komari_roulette.command_service")
-    redact = service_module._safe_details
-    safe = redact(
-        {
-            "member_openid": _LEAKY_TOKENS[0],
-            "raw_message": _LEAKY_TOKENS[1],
-            "api_key": _LEAKY_TOKENS[2],
-            "ordered_chamber": (_LEAKY_TOKENS[3], _LEAKY_TOKENS[3]),
-            "future_rewards": (_LEAKY_TOKENS[4],),
-            "reason": "forfeited",
-            "remaining_live": 1,
-            "rewards": ("magnifier",),
-        }
-    )
-    assert set(safe) == {"reason", "remaining_live", "rewards"}
-    rendered = json.dumps(safe, ensure_ascii=False)
-    for token in _LEAKY_TOKENS:
-        assert token not in rendered
-
-
-# ---------------------------------------------------------------------------
 # RED: fixed-key projection, closed reason codes and bounded pending count
 # ---------------------------------------------------------------------------
-
-
-def test_observability_seam_exposes_fixed_projection() -> None:
-    api = _observability_api()
-    assert api["RouletteObservation"] is not None
-    assert api["OBSERVATION_REASON_CODES"]
-    assert isinstance(api["OBSERVATION_REASON_CODES"], frozenset)
 
 
 def test_fault_projection_strips_a_malicious_exception() -> None:

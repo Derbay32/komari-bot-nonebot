@@ -19,8 +19,6 @@ host = plugin.get_agent_host()
 assert host is plugin.get_agent_host()
 assert host.process_id is None
 assert host.readiness.model_configured is False
-assert "AgentHost" in plugin.__all__
-assert "get_agent_host" in plugin.__all__
 print("plugin-lifecycle-ok")
 """
 

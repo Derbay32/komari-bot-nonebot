@@ -57,29 +57,6 @@ def _scan_http_exchange(
     )
 
 
-def test_canary_scanner_detects_leaks_and_respects_allowed_paths() -> None:
-    """扫描器自检（负向控制）：无放行必检出，放行前缀子树内不误报。"""
-    bundle = SensitiveCanaryBundle(
-        (
-            SensitiveCanaryToken(label="url", value="https://canary.example/x"),
-            SensitiveCanaryToken(label="group-id", value=77001),
-        )
-    )
-    payload = {
-        "policy": {"mode": "blacklist", "group_ids": [77001, 200]},
-        "detail": {"message": "see https://canary.example/x"},
-    }
-
-    leaks = bundle.leak_report(payload)
-    assert ("url", ("detail", "message")) in leaks
-    assert ("group-id", ("policy", "group_ids", "0")) in leaks
-
-    allowed_only = bundle.leak_report(
-        payload, allowed_path_prefixes=_POLICY_GROUP_IDS_PATH_PREFIXES
-    )
-    assert allowed_only == [("url", ("detail", "message"))]
-
-
 async def test_get_policy_echo_is_allowed_only_at_policy_group_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

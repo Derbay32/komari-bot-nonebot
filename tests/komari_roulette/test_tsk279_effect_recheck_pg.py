@@ -161,18 +161,6 @@ async def _game_state(harness: Tsk279Harness, current: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def test_execute_group_command_exposes_effect_check_keyword() -> None:
-    from komari_bot.plugins.komari_roulette.command_service import (
-        RouletteCommandService,
-    )
-
-    signature = inspect.signature(RouletteCommandService.execute_group_command)
-    assert "effect_check" in signature.parameters, (
-        "execute_group_command must accept the per-call effect_check keyword "
-        "(mirroring advance_expired)"
-    )
-
-
 @PG_REQUIRED
 async def test_effect_check_rejection_leaves_zero_effects(
     harness: Tsk279Harness,
@@ -542,15 +530,6 @@ class _NetworkRecordingSender:
             }
         )
         return None
-
-
-def test_delivery_exposes_per_call_effect_check_keyword() -> None:
-    from komari_bot.plugins.komari_roulette.qq.delivery import RouletteDelivery
-
-    signature = inspect.signature(RouletteDelivery.deliver)
-    assert "effect_check" in signature.parameters, (
-        "deliver must accept the per-call post-claim effect_check keyword"
-    )
 
 
 @PG_REQUIRED

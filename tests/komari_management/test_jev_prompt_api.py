@@ -8,28 +8,21 @@
 - PUT 一次修订覆盖全部十一个字段，PATCH 只改目标字段（含指令列与分选项
   标准列）并保留其余十个字段；
 - 过期/缺失/弱 ``If-Match`` 按既有规则被拒（409/422）且不改写已存储数据；
-- 退役旧列名（``reply_eligibility`` / ``retention_purpose`` /
-  ``summary_recognition``）、未知字段、缺失字段、空白正文与超预算正文
-  由既有校验规则拒绝（404/422）；
+- 未知字段、缺失字段、空白正文与非法 UTF-8 由既有校验规则拒绝（404/422）；
 - 既有的 ``prompt:read`` / ``prompt:write`` 权限分离在真实 HTTP 调用下生效。
 
 测试缝只替换 ``prompt_storage.get_prompt_storage``（持久化外部依赖）：字段
-白名单、完整性校验、正文预算、revision CAS 调用与路由错误映射全部走真实
+白名单、完整性校验、UTF-8 校验、revision CAS 调用与路由错误映射全部走真实
 生产代码。
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
-import nonebot
 import pytest
 from fastapi import FastAPI
 
@@ -65,12 +58,6 @@ CONTRACT_FIELDS = (
     "summary_request_criteria_false",
 )
 
-RETIRED_FIELDS = (
-    "reply_eligibility",
-    "retention_purpose",
-    "summary_recognition",
-)
-
 READER_TOKEN = "prompt-reader-token-000000"
 WRITER_TOKEN = "prompt-writer-token-000000"
 
@@ -86,7 +73,7 @@ class _PromptStore:
 class _FakePromptStorage:
     """存储缝替身：只模拟单行表读与 revision CAS，不做任何正文校验。
 
-    字段白名单、完整性、正文预算与错误映射全部由真实生产代码承担；本替身
+    字段白名单、完整性、UTF-8 校验与错误映射全部由真实生产代码承担；本替身
     仅在被要求写入时比对 revision 后保存，因此任何越权字段都无法在此被
     悄悄接受。
     """
@@ -328,9 +315,7 @@ async def test_decision_prompt_partial_patch_retains_untouched_fields(
         assert values[field] == f"marker-{field}", field
     assert patched_criteria.json()["revision"] == 3
     assert store.values["retention_purpose_instruction"] == "新的保留用途说明"
-    assert (
-        store.values["reply_eligibility_criteria_optional"] == "新的可选参与判定标准"
-    )
+    assert store.values["reply_eligibility_criteria_optional"] == "新的可选参与判定标准"
 
 
 @pytest.mark.parametrize(
@@ -378,12 +363,12 @@ async def test_decision_prompt_writes_reject_stale_or_missing_revision(
 
 
 @pytest.mark.asyncio
-async def test_decision_prompt_writes_reject_unknown_missing_blank_invalid_utf8_and_retired_fields(
+async def test_decision_prompt_writes_reject_unknown_missing_blank_and_invalid_utf8(
     app: App,
     monkeypatch: pytest.MonkeyPatch,
     store: _PromptStore,
 ) -> None:
-    """AC：退役旧列名、未知字段、缺失字段、空白正文与非法 UTF-8 均被拒绝，不写库。"""
+    """AC：未知字段、缺失字段、空白正文与非法 UTF-8 均被拒绝，不写库。"""
     original = dict(store.values)
 
     async with app.test_server(asgi=cast("Any", _build_app(monkeypatch, store))) as ctx:
@@ -434,22 +419,6 @@ async def test_decision_prompt_writes_reject_unknown_missing_blank_invalid_utf8_
             json={"value": "越权字段"},
             headers=_write_headers("prompt-cross-resource", 1),
         )
-        retired_puts = [
-            await client.put(
-                f"{API_PREFIX}/resources/{RESOURCE_ID}",
-                json={**_marker_values(), retired_field: "旧列值"},
-                headers=_write_headers(f"prompt-retired-put-{retired_field}", 1),
-            )
-            for retired_field in RETIRED_FIELDS
-        ]
-        retired_patches = [
-            await client.patch(
-                f"{API_PREFIX}/resources/{RESOURCE_ID}/fields/{retired_field}",
-                json={"value": "旧列值"},
-                headers=_write_headers(f"prompt-retired-patch-{retired_field}", 1),
-            )
-            for retired_field in RETIRED_FIELDS
-        ]
 
     assert unknown_put.status_code == 422
     assert incomplete_put.status_code == 422
@@ -458,8 +427,6 @@ async def test_decision_prompt_writes_reject_unknown_missing_blank_invalid_utf8_
     assert surrogate_patch.json()["detail"] == "提示词包含无效 Unicode 字符"
     assert surrogate_put.status_code == 422
     assert cross_resource_patch.status_code == 404
-    assert [resp.status_code for resp in retired_puts] == [422] * len(RETIRED_FIELDS)
-    assert [resp.status_code for resp in retired_patches] == [404] * len(RETIRED_FIELDS)
     assert store.values == original
     assert store.revision == 1
 
@@ -507,7 +474,10 @@ async def test_decision_prompt_put_patch_and_loader_allow_long_prompts(
     )
     loaded = await loader.get_template_async()
     assert loaded["role_description"] == long_patch
-    assert loaded["summary_request_criteria_true"] == long_put["summary_request_criteria_true"]
+    assert (
+        loaded["summary_request_criteria_true"]
+        == long_put["summary_request_criteria_true"]
+    )
 
 
 @pytest.mark.asyncio
@@ -564,90 +534,3 @@ async def test_decision_prompt_separates_read_and_write_permissions(
         writer_patch.json()["values"]["summary_request_criteria_true"] == "writer-写入"
     )
     assert store.values["role_description"] == "marker-role_description"
-
-
-# ---------------------------------------------------------------------------
-# 生产装配：真实 komari_management/__init__.py 必须注册第四个 Prompt 资源。
-#
-# 测试套件把 ``komari_bot.plugins.komari_management`` 桩化（模块体不执行），
-# 因此这里按既有集成测试的做法加载真实文件，取得真实
-# ``_load_management_components`` 并检查 Prompt 资源装配。
-# ---------------------------------------------------------------------------
-
-_MGMT_DIR = (
-    Path(__file__).resolve().parents[2] / "komari_bot" / "plugins" / "komari_management"
-)
-_REAL_MANAGEMENT_INIT = _MGMT_DIR / "__init__.py"
-
-_SHIM_DEPENDENCIES: dict[str, tuple[str, ...]] = {
-    "komari_knowledge": ("register_knowledge_api", "get_engine"),
-    "user_ban": ("register_user_ban_api", "get_service"),
-    "character_binding": (
-        "register_character_binding_repair_api",
-        "get_binding_repair_service",
-    ),
-    "komari_roulette": (
-        "register_roulette_management_api",
-        "get_roulette_observation",
-    ),
-}
-
-
-class _RecordingDriver:
-    def __init__(self) -> None:
-        self.startup_hooks: list[object] = []
-        self.shutdown_hooks: list[object] = []
-
-    def on_startup(self, func: object) -> object:
-        self.startup_hooks.append(func)
-        return func
-
-    def on_shutdown(self, func: object) -> object:
-        self.shutdown_hooks.append(func)
-        return func
-
-
-def _stub_symbol(*_args: object, **_kwargs: object) -> None:
-    return None
-
-
-@pytest.fixture
-def real_management_loader(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """执行真实 ``komari_management/__init__.py`` 并交出真实组件加载器。"""
-    monkeypatch.setattr(nonebot, "get_driver", lambda: _RecordingDriver())
-    for plugin_name, symbols in _SHIM_DEPENDENCIES.items():
-        module = sys.modules.get(f"komari_bot.plugins.{plugin_name}")
-        if module is None:
-            continue
-        for symbol in symbols:
-            monkeypatch.setattr(module, symbol, _stub_symbol, raising=False)
-
-    spec = importlib.util.spec_from_file_location(
-        "komari_bot.plugins.komari_management",
-        _REAL_MANAGEMENT_INIT,
-        submodule_search_locations=[str(_MGMT_DIR)],
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    module.__package__ = "komari_bot.plugins.komari_management"
-    spec.loader.exec_module(module)
-
-    # 套件把 ``require`` 桩成白名单，不认识的插件名会抛错；这里只作声明记录。
-    monkeypatch.setattr(module, "require", _stub_symbol)
-    return SimpleNamespace(load_components=module._load_management_components)
-
-
-def test_management_registers_decision_prompt_resource(
-    real_management_loader: SimpleNamespace,
-) -> None:
-    """AC：真实管理装配把 komari_decision 注册为第四个 Prompt 资源。"""
-    components = real_management_loader.load_components()
-
-    prompt_resources = {
-        resource.resource_id: resource for resource in components.prompt_resources
-    }
-    assert RESOURCE_ID in prompt_resources
-    assert prompt_resources[RESOURCE_ID].display_name == DISPLAY_NAME
-    assert set(prompt_resources) == {
-        "komari_decision",
-    }

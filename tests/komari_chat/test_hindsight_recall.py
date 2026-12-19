@@ -155,7 +155,6 @@ async def test_generation_uses_the_supplied_agent_session_and_returns_host_resul
     result = await _run_core(handler)
 
     assert result.content == "回复"
-    assert not hasattr(result, "hindsight_target_fingerprint")
     assert service.calls == generate_calls
     assert len(generate_calls) == 1
     assert generate_calls[0]["recall_session"] is memory.sessions[0]

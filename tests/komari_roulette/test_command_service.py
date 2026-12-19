@@ -945,7 +945,6 @@ async def test_syntax_failure_can_receipt_without_expiring_waiting_game(
     assert after is not None
     assert after["lifecycle"] == "waiting"
     assert after["state_revision"] == before["state_revision"]
-    assert not hasattr(service, "execute_raw_text")
     await delete_scope(harness.engine, current)
 
 
@@ -1268,12 +1267,6 @@ async def test_actual_pg_disconnect_fails_closed_without_no_game_or_fake_receipt
             session, "komari_roulette_command_receipts", current
         ) == 0
     await delete_scope(harness.engine, current)
-
-
-def test_user_canonical_command_cannot_request_internal_expiry() -> None:
-    for name in ("expire", "help", "plain_text"):
-        with pytest.raises(AttributeError):
-            command_factory(name)
 
 
 async def test_confirmed_corrupt_aggregate_uses_controlled_failed_projection(

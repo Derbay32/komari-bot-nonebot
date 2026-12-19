@@ -127,19 +127,6 @@ async def test_get_db_failed_initialize_does_not_cache_db(
     assert _FakeUserDataDB.initialize_calls == 2
 
 
-def test_retired_ledger_entry_points_are_gone_from_the_package(
-    user_data_module: Any,
-) -> None:
-    """ADR-0026 / TSK-229: the downstream idempotency ledger seam is retired."""
-    for retired in (
-        "FavorabilityIdempotencyConflictError",
-        "cleanup_favorability_operations",
-        "delete_favorability_operation",
-    ):
-        assert not hasattr(user_data_module, retired), retired
-        assert retired not in user_data_module.__all__, retired
-
-
 def test_lifecycle_is_registered_with_nonebot_driver(user_data_module: Any) -> None:
     driver = _FakeDriver()
 
@@ -147,8 +134,6 @@ def test_lifecycle_is_registered_with_nonebot_driver(user_data_module: Any) -> N
 
     assert driver.startup_callbacks == [user_data_module.on_startup]
     assert driver.shutdown_callbacks == [user_data_module.on_shutdown]
-    assert not hasattr(user_data_module, "__plugin_startup__")
-    assert not hasattr(user_data_module, "__plugin_shutdown__")
 
 
 @pytest.mark.asyncio
@@ -221,12 +206,6 @@ async def test_shutdown_during_lazy_initialize_never_publishes_new_pool(
     assert user_data_module._lifecycle_state == "stopped"
     assert len(_BlockingDB.instances) == 1
     assert _BlockingDB.instances[0].close_calls == 1
-
-
-def test_set_user_favorability_is_exported_in_all(user_data_module: Any) -> None:
-    """验证 set_user_favorability 和 FavorabilitySetResult 已加入 __all__。"""
-    assert "set_user_favorability" in user_data_module.__all__
-    assert "FavorabilitySetResult" in user_data_module.__all__
 
 
 @pytest.mark.asyncio

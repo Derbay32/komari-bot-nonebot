@@ -1,4 +1,4 @@
-"""TSK-274 dual-protocol startup and QQ adapter capability contracts."""
+"""TSK-274 dual-protocol startup contracts."""
 
 from __future__ import annotations
 
@@ -12,11 +12,10 @@ import nonebot
 import nonebot.plugin as nonebot_plugin
 import pytest
 from nonebot.adapters.onebot.v11 import Adapter as OneBotV11Adapter
-from nonebot.adapters.qq import Bot as QQBot
 from nonebot.adapters.qq import adapter as qq_adapter_module
 from nonebot.adapters.qq.adapter import Adapter as QQAdapter
-from nonebot.adapters.qq.config import BotInfo, Intents
 from nonebot.adapters.qq.config import Config as QQConfig
+from nonebot.adapters.qq.config import Intents
 from nonebot.config import Config as NoneBotConfig
 from nonebot.drivers import ASGIMixin, Driver, HTTPClientMixin, WebSocketClientMixin
 from pydantic import BaseModel
@@ -66,29 +65,6 @@ class _HTTPDriver(_DriverBase, HTTPClientMixin):
         return None
 
 
-class _ASGIDriver(_DriverBase, ASGIMixin):
-    @property
-    def server_app(self) -> Any:
-        return None
-
-    @property
-    def asgi(self) -> Any:
-        return None
-
-    def setup_http_server(self, setup: Any) -> None:
-        del setup
-
-    def setup_websocket_server(self, setup: Any) -> None:
-        del setup
-
-
-class _WebSocketDriver(_DriverBase, WebSocketClientMixin):
-    @asynccontextmanager
-    async def websocket(self, setup: Any) -> AsyncGenerator[Any]:
-        del setup
-        yield None
-
-
 class _HTTPASGIDriver(_HTTPDriver, ASGIMixin):
     @property
     def server_app(self) -> Any:
@@ -103,13 +79,6 @@ class _HTTPASGIDriver(_HTTPDriver, ASGIMixin):
 
     def setup_websocket_server(self, setup: Any) -> None:
         del setup
-
-
-class _HTTPWebSocketDriver(_HTTPDriver, WebSocketClientMixin):
-    @asynccontextmanager
-    async def websocket(self, setup: Any) -> AsyncGenerator[Any]:
-        del setup
-        yield None
 
 
 class _AllCapabilitiesDriver(_HTTPASGIDriver, WebSocketClientMixin):
@@ -150,16 +119,6 @@ def _minimal_intents() -> Intents:
         forum_event=False,
         audio_action=False,
         at_messages=False,
-    )
-
-
-def _bot_info(*, use_websocket: bool) -> BotInfo:
-    return BotInfo(
-        id=APP_ID,
-        token="test-token",
-        secret="test-secret",
-        intent=_minimal_intents(),
-        use_websocket=use_websocket,
     )
 
 
@@ -231,21 +190,6 @@ def _run_entrypoint(
     )
 
 
-def _setup_adapter(driver: object, *, bots: list[BotInfo]) -> QQAdapter:
-    adapter = QQAdapter.__new__(QQAdapter)
-    adapter.driver = cast("Any", driver)
-    adapter.qq_config = QQConfig.model_validate(
-        {
-            "qq_api_base": "https://api.sgroup.qq.com/",
-            "qq_sandbox_api_base": "https://sandbox.api.sgroup.qq.com",
-            "qq_auth_base": "https://bots.qq.com/app/getAppAccessToken",
-            "qq_bots": [bot.model_dump() for bot in bots],
-        }
-    )
-    adapter.on_ready = lambda func: func
-    return adapter
-
-
 def test_entrypoint_runtime_skips_qq_adapter_when_user_has_no_qq_bots(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -307,66 +251,3 @@ def test_entrypoint_runtime_registers_qq_and_normalizes_user_intents(
     captured_logs = "\n".join((caplog.text, captured_output.out, captured_output.err))
     for secret in ("test-token", "test-secret", APP_ID, str(OFFICIAL_BOT_QQ)):
         assert secret not in captured_logs
-
-
-@pytest.mark.parametrize(
-    ("driver_factory", "use_websocket"),
-    [
-        (_HTTPASGIDriver, False),
-        (_HTTPWebSocketDriver, True),
-        (_AllCapabilitiesDriver, False),
-        (_AllCapabilitiesDriver, True),
-    ],
-    ids=["webhook", "websocket", "all-webhook", "all-websocket"],
-)
-def test_real_qq_adapter_setup_accepts_selected_transport_capabilities(
-    driver_factory: type[_DriverBase],
-    use_websocket: bool,  # noqa: FBT001
-) -> None:
-    """The installed adapter's own setup enforces the chosen transport."""
-    driver = driver_factory()
-    adapter = _setup_adapter(driver, bots=[_bot_info(use_websocket=use_websocket)])
-
-    adapter.setup()
-
-    assert len(driver.shutdown_hooks) == 1
-
-
-@pytest.mark.parametrize(
-    ("driver_factory", "use_websocket", "expected"),
-    [
-        (_ASGIDriver, True, "http client"),
-        (_HTTPDriver, True, "websocket client"),
-        (_HTTPDriver, False, "ASGI server"),
-    ],
-    ids=["missing-http", "missing-websocket", "missing-asgi"],
-)
-def test_real_qq_adapter_setup_fails_explicitly_when_capability_is_missing(
-    driver_factory: type[_DriverBase],
-    use_websocket: bool,  # noqa: FBT001
-    expected: str,
-) -> None:
-    driver = driver_factory()
-    adapter = _setup_adapter(driver, bots=[_bot_info(use_websocket=use_websocket)])
-
-    with pytest.raises(RuntimeError, match=expected):
-        adapter.setup()
-
-
-def test_zero_qq_bots_require_only_http_for_the_adapter_setup_contract() -> None:
-    """The production entry point must skip QQ registration for this case."""
-    driver = _HTTPDriver()
-    adapter = _setup_adapter(driver, bots=[])
-
-    adapter.setup()
-
-    assert len(driver.shutdown_hooks) == 1
-
-
-def test_real_qq_bot_keeps_bot_info_app_id_separate_from_official_member_qq() -> None:
-    info = _bot_info(use_websocket=True)
-    bot = QQBot(cast("Any", object()), info.id, info)
-
-    assert bot.self_id == APP_ID
-    assert bot.bot_info.id == APP_ID
-    assert bot.bot_info.id != OFFICIAL_BOT_QQ

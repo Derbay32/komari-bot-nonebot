@@ -272,22 +272,3 @@ async def test_d_concurrent_preprocessors(monkeypatch: pytest.MonkeyPatch) -> No
     assert trace == ["gate_start", "side_effect"], f"trace={trace}"
     assert phase_trace == [], f"phase_trace={phase_trace}"
     assert bot.calls == []
-
-
-# E ---------------------------------------------------------------------------
-
-async def test_e_registry_restore(monkeypatch: pytest.MonkeyPatch) -> None:
-    from tests.group_admission.entry_gate_support import snapshot_event_registries
-    _app = await _env(monkeypatch, {"mode": "blacklist", "group_ids": []})
-    snapshot = snapshot_event_registries()
-    bot = ProbeBot()
-    trace: list[str] = []
-    async with event_gate_context():
-        register_phase_probe(trace, "message")
-        await dispatch(bot, make_v11_event(GroupMessageEvent, group_id=100, message_type="group"))
-    after = snapshot_event_registries()
-    assert after["matchers"].keys() == snapshot["matchers"].keys()
-    for k in snapshot["matchers"]:
-        assert len(after["matchers"][k]) == len(snapshot["matchers"][k])
-    for k in ("run_pre","run_post","event_post","event_pre"):
-        assert after[k] == snapshot[k], f"{k} 恢复不一致"

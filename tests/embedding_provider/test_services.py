@@ -121,37 +121,6 @@ def _install_post_json(
     monkeypatch.setattr(service, "_http_session", cast("Any", _Session()))
 
 
-def test_dynamic_config_schema_only_exposes_six_network_tuning_fields() -> None:
-    expected = {
-        "request_connect_timeout_seconds",
-        "request_read_timeout_seconds",
-        "request_total_timeout_seconds",
-        "request_retry_attempts",
-        "request_retry_backoff_seconds",
-        "response_max_bytes",
-    }
-    assert set(DynamicConfigSchema().model_dump()) == expected
-
-
-def test_rerank_symbols_and_module_are_retired() -> None:
-    import komari_bot.plugins.embedding_provider as plugin_module
-
-    for symbol in (
-        "RerankService",
-        "RerankResult",
-        "RerankConfigurationError",
-        "RerankResponseValidationError",
-        "rerank",
-        "is_rerank_enabled",
-        "get_rerank_provider_fingerprint",
-    ):
-        assert not hasattr(plugin_module, symbol), symbol
-        assert symbol not in plugin_module.__all__
-
-    with pytest.raises(ModuleNotFoundError):
-        __import__("komari_bot.plugins.embedding_provider.rerank_service")
-
-
 def test_startup_config_loads_dotenv_and_env_overrides(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

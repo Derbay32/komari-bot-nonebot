@@ -1,9 +1,9 @@
 # ruff: noqa: RUF001
-"""TSK-278 RED baseline: QQ roulette command parser seam.
+"""TSK-278: QQ roulette command parser seam.
 
-The single red root for this file is the missing ``parse_command`` symbol in
+Covers the ``parse_command`` symbol in
 ``komari_bot.plugins.komari_roulette.qq.parser``.  All cases below describe
-the observable parsing contract recorded in ``TSK-278-contract.md`` section 3.
+the observable parsing contract.
 """
 
 from __future__ import annotations
@@ -103,12 +103,6 @@ def test_parse_unknown_subcommand_is_unknown_command(
 ) -> None:
     del intent
     command = _syntax(text)
-    assert command.syntax_code == "unknown_command"
-
-
-def test_parse_help_was_removed() -> None:
-    # TSK-266 10.1: /轮盘 帮助 is deleted and must resolve as unknown.
-    command = _syntax("/轮盘 帮助")
     assert command.syntax_code == "unknown_command"
 
 

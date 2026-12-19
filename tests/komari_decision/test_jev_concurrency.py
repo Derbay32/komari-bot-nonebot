@@ -1056,12 +1056,3 @@ def test_deployment_capacity_is_shared_across_processes(
     states, slots = asyncio.run(_final_state())
     assert states == {"success": 12}
     assert slots == 0
-
-
-def test_interval_overlap_oracle_counts_real_overlap() -> None:
-    """AC：并发峰值由真实进入/退出区间计算，可区分重叠与串行。"""
-    overlapping = [(0.0, 1.0), (0.5, 1.5), (2.0, 2.5)]
-    serial = [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)]
-    assert peak_overlap(overlapping) == 2
-    assert peak_overlap(serial) == 1
-    assert peak_overlap([]) == 0

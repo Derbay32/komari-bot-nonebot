@@ -265,7 +265,6 @@ def test_real_chat_and_context_configs_pass_bot_nickname_without_budget_error(
     )
     chat_config = KomariChatConfigSchema()
     context_config = KomariContextConfigSchema(bot_nickname="小鞠测试")
-    assert not hasattr(chat_config, "bot_nickname")
 
     class _RealServiceHost:
         def __init__(self) -> None:

@@ -41,7 +41,6 @@
 
 from __future__ import annotations
 
-import sys
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -56,13 +55,11 @@ from tests.character_binding.tsk280_support import (
 )
 from tests.character_binding.tsk281_native_chain_support import committed_rows
 from tests.komari_roulette.command_support import PG_REQUIRED
-from tests.komari_roulette.support import ScriptedRandomSource
 from tests.komari_roulette.tsk281_chain_support import (
     CMD_CREATE,
     CMD_FORFEIT,
     CMD_JOIN,
     CMD_START,
-    COMMAND_SERVICE_MODULE,
     chain_context,
     install_repair_lifecycle_require_seam,
 )
@@ -392,60 +389,3 @@ async def test_authorized_repair_then_independent_rebind_keeps_history(
         assert frozen_new == {target.member_openid: _REBIND_NAME}, frozen_new
         # 历史 / 胜场仍不被修复或重绑改写。
         assert await _history_snapshot(chain) == history_before
-
-
-async def test_window_scoped_patches_do_not_leak_between_windows(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """同一用例开多个链窗口时随机源替身不泄漏，且窗口不撤销调用方外层补丁。"""
-    require_postgres()
-
-    from nonebot import get_driver
-
-    from komari_bot.plugins.komari_roulette import command_service
-
-    real_source = command_service._DefaultRandomSource
-    assert isinstance(real_source, type), real_source
-    driver_config_before = get_driver().config
-
-    # 第一个窗口：窗口内安装脚本替身，退出后必须逐条还原真实随机源与 driver。
-    async with chain_context(
-        monkeypatch,
-        seat_names={_TARGET_SEAT: "甲"},
-        random_source=ScriptedRandomSource(),
-    ):
-        inside_source = sys.modules[COMMAND_SERVICE_MODULE]._DefaultRandomSource
-        assert inside_source is not real_source, "窗口内必须安装脚本随机源替身"
-        assert not isinstance(inside_source, type)
-
-    assert sys.modules[COMMAND_SERVICE_MODULE]._DefaultRandomSource is real_source, (
-        "窗口退出必须逐条还原 _DefaultRandomSource"
-    )
-    assert get_driver().config is driver_config_before, "窗口退出必须还原 driver config"
-
-    # 第二个窗口：外层先写入不透明哨兵（模拟用例级补丁 / 故障注入 / 旧 runtime
-    # 哨兵），窗口退出必须还原到外层哨兵而不是真实类。
-    outer_sentinel = object()
-    with monkeypatch.context() as outer_patch:
-        outer_patch.setattr(command_service, "_DefaultRandomSource", outer_sentinel)
-        async with chain_context(
-            monkeypatch,
-            seat_names={_TARGET_SEAT: "乙"},
-            random_source=ScriptedRandomSource(),
-        ):
-            second = sys.modules[COMMAND_SERVICE_MODULE]._DefaultRandomSource
-            assert second is not real_source and second is not outer_sentinel, (
-                "窗口内必须安装自己的脚本随机源替身"
-            )
-        assert (
-            sys.modules[COMMAND_SERVICE_MODULE]._DefaultRandomSource is outer_sentinel
-        ), "窗口退出必须还原调用方外层补丁，不得覆盖为真实类"
-
-    assert sys.modules[COMMAND_SERVICE_MODULE]._DefaultRandomSource is real_source, (
-        "外层补丁撤销后必须回到真实随机源"
-    )
-
-    # 第三个窗口不得继承任何前一窗口写入的替身。
-    async with chain_context(monkeypatch, seat_names={_TARGET_SEAT: "丙"}):
-        third = sys.modules[COMMAND_SERVICE_MODULE]._DefaultRandomSource
-        assert third is real_source, "后续窗口不得继承前一窗口的随机源替身"

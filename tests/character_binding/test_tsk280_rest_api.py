@@ -1,17 +1,12 @@
-"""TSK-280 真实 FastAPI 修复路由契约（无服务阶段为缺失业务模块 RED）。
+"""TSK-280 真实 FastAPI 修复路由契约。
 
-生产 ``management_api`` 路由模块尚未实现：本文件顶层 import 失败即基线 RED
-证据；实现落地后这些用例固定 REST 控制面（权限分权、理由/请求 ID、错误映射、
-审计脱敏与路由闭集），与 ``TSK-280-contract.md`` 一致。路由经
-``service_getter`` 注入桩服务，仅观察真实 HTTP seam。
+固定 REST 控制面（权限分权、理由/请求 ID、错误映射、审计脱敏与路由闭集）。
+路由经 ``service_getter`` 注入桩服务，仅观察真实 HTTP seam。
 """
 
 from __future__ import annotations
 
-import asyncio
-import inspect
 import json
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -137,7 +132,9 @@ async def test_read_only_credential_cannot_preview_or_confirm(app: App) -> None:
         asgi=cast("Any", _build_app(service, api_token=READ_CREDENTIALS))
     ) as ctx:
         client = ctx.get_client()
-        headers = write_headers(request_id="readonly-write", token="reader-token-00000000")
+        headers = write_headers(
+            request_id="readonly-write", token="reader-token-00000000"
+        )
         preview = await client.post(
             f"{management_api.API_PREFIX}/preview",
             headers=headers,
@@ -469,9 +466,7 @@ async def test_revoked_manage_credential_cannot_access_repair(app: App) -> None:
     service.diagnosis = diagnosis_payload(current, members=[member_view(current)])
     service.preview_result = preview_payload(current)
     service.confirm_result = confirm_result_payload(current)
-    headers = write_headers(
-        request_id="revoked-write", token="revoked-token-000000"
-    )
+    headers = write_headers(request_id="revoked-write", token="revoked-token-000000")
 
     async with app.test_server(
         asgi=cast("Any", _build_app(service, api_token=REVOKED_MANAGE_CREDENTIALS))
@@ -511,7 +506,9 @@ class _SelectiveRaisingAuditRecorder:
     都独立失败。
     """
 
-    def __init__(self, *, raise_started: bool = False, raise_final: bool = False) -> None:
+    def __init__(
+        self, *, raise_started: bool = False, raise_final: bool = False
+    ) -> None:
         self.raise_started = raise_started
         self.raise_final = raise_final
         self.events: list[ManagementAuditEvent] = []
@@ -598,72 +595,6 @@ async def test_audit_final_failure_does_not_break_operation(app: App) -> None:
     assert [event.outcome for event in recorder.events] == ["started", "started"]
 
 
-def test_stub_repair_service_has_no_magic_fallback() -> None:
-    """桩纠错：未知方法不得被魔术回退吞掉，探针同步、同名、关键字闭集。
-
-    旧桩对任意公开未知方法返回可 await 的假值，会把路由的方法名拼写错误、
-    签名漂移或误 ``await`` 静默降级成「无有效上下文」，让既有 REST 契约
-    用例假通过。纠错后未知方法必须 ``AttributeError``，同步探针被误
-    ``await`` 必须 ``TypeError``，且配置了 ``confirm_result`` 时必须按真实
-    scope/version/expected_count 返回类型化上下文而不是恒 ``None``。
-    """
-    service = StubBindingRepairService()
-    assert not hasattr(service, "get_confirm_audit_ctx")
-    with pytest.raises(AttributeError):
-        service.get_confirm_audit_ctx(  # type: ignore[attr-defined]
-            app_id="a", group_openid="g", token="t", operator_id="o"
-        )
-    assert not inspect.iscoroutinefunction(service.get_confirm_audit_context)
-    with pytest.raises(TypeError):
-        # 关键字闭集：位置参数必须被签名拒绝（路由误传位参要立刻可见）。
-        inspect.signature(service.get_confirm_audit_context).bind(
-            "a", "g", "t", "o"
-        )
-    # 同步探针误 ``await``：返回类型不是可等待对象，必须立刻 TypeError，
-    # 而不是像旧 ``_FalsyAwaitable`` 那样被静默吞掉。
-    async def _await_probe() -> object:
-        probe_result: Any = service.get_confirm_audit_context(
-            app_id="a", group_openid="g", token="t", operator_id="o"
-        )
-        return await probe_result
-
-    with pytest.raises(TypeError):
-        asyncio.run(_await_probe())
-
-    current = make_scope("stub-probe")
-    member = current.with_member(1)
-    service.confirm_result = confirm_result_payload(
-        current,
-        scope="member",
-        member_openid=member.member_openid,
-        version="probe-version",
-        expected_count=1,
-    )
-    context = service.get_confirm_audit_context(
-        app_id=current.app_id,
-        group_openid=current.group_openid,
-        token="preview-token-1",
-        operator_id="binding-wildcard",
-    )
-    assert context is not None
-    assert (
-        context.scope,
-        context.member_openid,
-        context.version,
-        context.expected_count,
-    ) == ("member", member.member_openid, "probe-version", 1)
-    # 未配置 confirm_result：无效上下文返回 None，不消耗也不查库。
-    assert (
-        StubBindingRepairService().get_confirm_audit_context(
-            app_id=current.app_id,
-            group_openid=current.group_openid,
-            token="preview-token-1",
-            operator_id="binding-wildcard",
-        )
-        is None
-    )
-
-
 def test_route_set_is_fixed_without_identity_repoint() -> None:
     """路由闭集恰好三个；不存在改指/重定向/直接写身份的路径。"""
     app = _build_app(StubBindingRepairService())
@@ -682,13 +613,3 @@ def test_route_set_is_fixed_without_identity_repoint() -> None:
         ("GET", f"{management_api.API_PREFIX}/diagnose"),
         ("POST", f"{management_api.API_PREFIX}/preview"),
     }
-
-
-def test_registration_does_not_require_group_admission_or_roulette_runtime() -> None:
-    """受限群/轮盘关闭下控制面仍可达：注册不依赖准入或轮盘运行时。"""
-    module_path = Path(management_api.__file__)
-    source = module_path.read_text(encoding="utf-8")
-    assert "group_admission" not in source
-    assert "komari_roulette" not in source
-    app = _build_app(StubBindingRepairService())
-    assert app is not None

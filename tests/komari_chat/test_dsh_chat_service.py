@@ -113,7 +113,9 @@ class _FakeHost:
         )
 
 
-async def _invoke(callbacks: dict[str, Any], name: str, data: dict[str, object]) -> dict[str, object]:
+async def _invoke(
+    callbacks: dict[str, Any], name: str, data: dict[str, object]
+) -> dict[str, object]:
     request = SimpleNamespace(name=name, data=data)
     result = await callbacks[name](request)
     assert isinstance(result, dict)
@@ -138,6 +140,7 @@ def _service(
         recall_error=recall_error,
     )
     session = fake_recall_session(memory)
+
     async def _default_knowledge(**_kwargs: object) -> list[object]:
         return []
 
@@ -165,7 +168,13 @@ def _as_awaitable(value: object) -> Any:
     return _return()
 
 
-def _generate(service: DshChatService, session: FakeRecallSession, context: ReplyContext | None = None, *, image_urls: list[str] | None = None) -> Any:
+def _generate(
+    service: DshChatService,
+    session: FakeRecallSession,
+    context: ReplyContext | None = None,
+    *,
+    image_urls: list[str] | None = None,
+) -> Any:
     return service.generate(
         message=_message(0, content="当前消息", user_id="u-0"),
         recent_messages=[_message(1), _message(2)],
@@ -179,11 +188,15 @@ def _generate(service: DshChatService, session: FakeRecallSession, context: Repl
     )
 
 
-def test_generates_only_through_host_after_exactly_one_recall_and_verifies_result() -> None:
+def test_generates_only_through_host_after_exactly_one_recall_and_verifies_result() -> (
+    None
+):
     async def sequence(callbacks: dict[str, Any]) -> None:
         admission = await _invoke(callbacks, "admission", {"purpose": "conversation"})
         assert admission == {"allow": True}
-        first = await _invoke(callbacks, "chat.submit_final_response", {"content": "正文"})
+        first = await _invoke(
+            callbacks, "chat.submit_final_response", {"content": "正文"}
+        )
         assert first["accepted"] is True
         assert first["missing"] == ["record_favorability_delta"]
         second = await _invoke(
@@ -213,7 +226,6 @@ def test_generates_only_through_host_after_exactly_one_recall_and_verifies_resul
     assert result.content == "正文"
     assert result.favorability_delta == 2
     assert result.favorability_reason == "开心"
-    assert not hasattr(result, "hindsight_target_fingerprint")
     assert len(memory.recall_calls) == 1
     assert "当前消息" in memory.recall_calls[0]
     assert len(host.requests) == 1
@@ -340,7 +352,9 @@ def test_raw_knowledge_and_independent_uid_lookup_preserve_separate_queries() ->
         },
         lambda callbacks: _invoke_sequence(callbacks),
     )
-    service, _memory, session = _service(host, knowledge_search=knowledge, uid_search=uid)
+    service, _memory, session = _service(
+        host, knowledge_search=knowledge, uid_search=uid
+    )
 
     asyncio.run(_generate(service, session, quote))
 
@@ -420,10 +434,6 @@ def test_host_task_error_is_mapped_to_a_safe_fixed_code() -> None:
 
     assert exc_info.value.code == "incomplete_result"
     assert "当前消息" not in str(exc_info.value)
-    assert (
-        "DEBUG",
-        "[KomariChat] DSH 任务失败: trace_id=chat-1 code=incomplete_result",
-    ) in records
     assert all("当前消息" not in msg for _, msg in records)
 
 

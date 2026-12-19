@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import ast
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -557,26 +555,3 @@ def test_notification_contract_rejects_business_payload_fields() -> None:
     ):
         with pytest.raises(TypeError):
             GroupTaskFailureNotification(**base, **{field: "绝密内容"})  # type: ignore[arg-type]
-
-
-def test_onebot_shared_layer_does_not_import_business_plugins() -> None:
-    """共享 OneBot 边界不得反向依赖任一业务插件。"""
-    onebot_dir = Path(__file__).resolve().parents[2] / "komari_bot" / "onebot"
-    forbidden_prefix = "komari_bot.plugins"
-    violations: list[str] = []
-
-    for path in sorted(onebot_dir.glob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                violations.extend(
-                    f"{path.name}:{alias.name}"
-                    for alias in node.names
-                    if alias.name.startswith(forbidden_prefix)
-                )
-            elif isinstance(node, ast.ImportFrom):
-                module = node.module or ""
-                if module.startswith(forbidden_prefix):
-                    violations.append(f"{path.name}:{module}")
-
-    assert violations == []

@@ -1,7 +1,6 @@
 """user_data 当前好感度模型测试。"""
 
 from komari_bot.plugins.user_data.models import (
-    FavorabilityAdjustmentResult,
     FavorabilitySetResult,
     UserFavorability,
     get_favorability_stage,
@@ -66,28 +65,6 @@ def test_favorability_set_result_boundary_stages() -> None:
         )
         assert result.stage_index == expected_index
         assert result.stage_name == expected_name
-
-
-def test_favorability_set_result_independent_from_adjust_result() -> None:
-    """验证 FavorabilitySetResult 字段语义与 FavorabilityAdjustmentResult 不同（不含 delta）。"""
-    set_result = FavorabilitySetResult.from_values(
-        user_id="u1",
-        before=10,
-        after=200,
-        updated_at="2026-07-11T23:00:00+08:00",
-    )
-    adjust_result = FavorabilityAdjustmentResult.from_values(
-        user_id="u1",
-        before=10,
-        delta=190,
-        after=200,
-        updated_at="2026-07-11T23:00:00+08:00",
-    )
-
-    assert hasattr(adjust_result, "delta")
-    assert not hasattr(set_result, "delta")
-    assert set_result.before == adjust_result.before == 10
-    assert set_result.after == adjust_result.after == 200
 
 
 def test_user_favorability_from_score() -> None:

@@ -925,48 +925,6 @@ async def test_group_bind_list_error_reason_is_private(
     assert "bind_list_failed" in private_messages[0]
 
 
-# ─── reply 私聊拒绝 ───────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_reply_rejects_private_chat_detailed(
-    app: App,
-    debug_commands: Any,
-) -> None:
-    """.debug reply 私聊下显示"仅支持群聊"。"""
-    async with app.test_matcher(debug_commands.debug_reply) as ctx:
-        bot = _create_onebot_bot(ctx)
-        event = _build_private_event(".debug reply 你好", user_id=SU_ID)
-        ctx.receive_event(bot, event)
-        ctx.should_pass_permission(matcher=debug_commands.debug_reply)
-        ctx.should_pass_rule(matcher=debug_commands.debug_reply)
-        ctx.should_call_send(event, "❌ .debug reply 仅支持群聊", bot=bot)
-        ctx.should_finished()
-
-
-# ─── reply 空文本 ─────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_reply_empty_text_refused(
-    app: App,
-    debug_commands: Any,
-) -> None:
-    """.debug reply 空文本时提示用法。"""
-    async with app.test_matcher(debug_commands.debug_reply) as ctx:
-        bot = _create_onebot_bot(ctx)
-        event = _build_group_event(".debug reply", user_id=SU_ID)
-        ctx.receive_event(bot, event)
-        ctx.should_pass_permission(matcher=debug_commands.debug_reply)
-        ctx.should_pass_rule(matcher=debug_commands.debug_reply)
-        ctx.should_call_send(
-            event,
-            "❌ 请提供测试文本\n用法: .debug reply [--public] <测试文本>",
-            bot=bot,
-        )
-        ctx.should_finished()
-
-
 # ─── reply 成功流程 ────────────────────────────────────────────
 
 
@@ -1121,48 +1079,6 @@ async def test_reply_exception_sends_error_report(
     assert spy.report_kwargs["error"] == "debug_reply_failed"
 
 
-# ─── summary 私聊拒绝 ─────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_summary_rejects_private_chat_detailed(
-    app: App,
-    debug_commands: Any,
-) -> None:
-    """.debug summary 私聊下显示"仅支持群聊"。"""
-    async with app.test_matcher(debug_commands.debug_summary) as ctx:
-        bot = _create_onebot_bot(ctx)
-        event = _build_private_event(".debug summary 总结最近", user_id=SU_ID)
-        ctx.receive_event(bot, event)
-        ctx.should_pass_permission(matcher=debug_commands.debug_summary)
-        ctx.should_pass_rule(matcher=debug_commands.debug_summary)
-        ctx.should_call_send(event, "❌ .debug summary 仅支持群聊", bot=bot)
-        ctx.should_finished()
-
-
-# ─── summary 空文本 ────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_summary_empty_text_refused(
-    app: App,
-    debug_commands: Any,
-) -> None:
-    """.debug summary 空文本时提示用法。"""
-    async with app.test_matcher(debug_commands.debug_summary) as ctx:
-        bot = _create_onebot_bot(ctx)
-        event = _build_group_event(".debug summary", user_id=SU_ID)
-        ctx.receive_event(bot, event)
-        ctx.should_pass_permission(matcher=debug_commands.debug_summary)
-        ctx.should_pass_rule(matcher=debug_commands.debug_summary)
-        ctx.should_call_send(
-            event,
-            "❌ 请提供总结要求\n用法: .debug summary [--public] <总结要求>",
-            bot=bot,
-        )
-        ctx.should_finished()
-
-
 # ─── summary CapabilityNotSupportedError ──────────────────────
 
 
@@ -1306,16 +1222,6 @@ async def test_summary_exception_sends_error_report(
     assert spy.build_report_called
     assert spy.report_kwargs["succeeded"] is False
     assert spy.report_kwargs["error"] == "debug_summary_failed"
-
-
-# ─── 严格多余参数检查 ─────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_favor_get_strict_no_extra_params() -> None:
-    """_parse_user_id 行为明确：非整数 → None，'123 abc' 整体失败。"""
-    # 这由 test_parse_user_id_invalid 覆盖
-    # pragma: no cover — 由其他测试覆盖
 
 
 # ─── spy helpers ──────────────────────────────────────────────

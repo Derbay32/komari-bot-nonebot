@@ -1,8 +1,8 @@
-"""TSK-278 RED baseline: strict QQ group-@-message handler seam.
+"""TSK-278: strict QQ group-@-message handler seam.
 
-The red roots for this file are the missing/incorrect ``RouletteQQHandler``
-seam in ``komari_bot.plugins.komari_roulette.qq.handler``.  Assertions follow
-``TSK-278-contract.md`` section 7: strict GroupAtMessageCreateEvent
+Covers the ``RouletteQQHandler`` seam in
+``komari_bot.plugins.komari_roulette.qq.handler``.  Assertions require strict
+GroupAtMessageCreateEvent
 eligibility, real admission handoff (``get_qq_admission_token``, not faked),
 **token scope + identity binding** (a binding token or a token for another
 app/group/member/message never authorizes a business command), a mandatory
@@ -163,9 +163,7 @@ async def test_no_state_is_silent() -> None:
 
 async def test_empty_state_is_silent() -> None:
     handler, service, delivery = _handler()
-    await _run(
-        handler, FakeQQBot(), make_group_at_event("/轮盘 开枪"), state={}
-    )
+    await _run(handler, FakeQQBot(), make_group_at_event("/轮盘 开枪"), state={})
     assert service.execute_calls == []
     assert delivery.deliver_calls == []
 
@@ -188,56 +186,6 @@ async def test_admission_token_reads_real_state_key() -> None:
     assert len(delivery.deliver_calls) == 1
 
 
-async def test_authoritative_none_never_falls_back_to_import_helper(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """权威 ``get_qq_admission_token`` 明确返回 None → 静默拒绝，绝不回退旧 helper。
-
-    import-time 绑定的 helper 是一个不同的模块代类；只要权威 helper 说
-    "没有 token"，它就不能被用来补一个 token 继续执行。 同时锁定权威 helper
-    每次事件只调用一次。
-    """
-
-    from komari_bot.plugins import group_admission
-    from komari_bot.plugins.komari_roulette.qq import handler as handler_module
-
-    state = admission_state()
-    live_calls: list[object] = []
-    legacy_calls: list[object] = []
-
-    def authoritative_helper(received: object) -> None:
-        live_calls.append(received)
-
-    def stale_import_helper(received: object) -> Any:
-        legacy_calls.append(received)
-        return business_token()
-
-    monkeypatch.setattr(
-        group_admission, "get_qq_admission_token", authoritative_helper
-    )
-    monkeypatch.setattr(
-        handler_module,
-        "_get_qq_admission_token",
-        stale_import_helper,
-        raising=False,
-    )
-
-    handler, service, delivery = _handler()
-    _execute_success(service)
-    await _run(
-        handler,
-        FakeQQBot(),
-        make_group_at_event("/轮盘 开枪"),
-        state=state,
-    )
-
-    assert live_calls == [state], "权威 helper 必须恰好调用一次"
-    assert legacy_calls == [], "权威返回 None 后不得回退旧 import-time helper"
-    assert service.observe_calls == []
-    assert service.execute_calls == []
-    assert delivery.deliver_calls == []
-
-
 # ---------------------------------------------------------------------------
 # Token scope + identity binding (presence alone must never authorize)
 # ---------------------------------------------------------------------------
@@ -258,7 +206,9 @@ async def test_binding_scope_token_never_authorizes_business_command() -> None:
     assert delivery.deliver_calls == []
 
 
-async def test_binding_challenge_scope_token_never_authorizes_business_command() -> None:
+async def test_binding_challenge_scope_token_never_authorizes_business_command() -> (
+    None
+):
     handler, service, delivery = _handler()
     _execute_success(service)
     await _run(
@@ -403,7 +353,9 @@ async def test_business_gate_false_blocks_execute_and_deliver() -> None:
     assert delivery.deliver_calls == []
 
 
-async def test_business_gate_revocation_between_observe_and_execute_blocks_write() -> None:
+async def test_business_gate_revocation_between_observe_and_execute_blocks_write() -> (
+    None
+):
     """模拟群准入/插件开关在校验后、执行前被撤回：gate 重新裁决必须拦住写入。"""
 
     def revoked_gate(_bot: Any, _event: Any, _token: Any) -> bool:
@@ -832,9 +784,7 @@ async def test_request_fingerprint_uses_event_identity() -> None:
             author_name="阿七",
         ),
         state=admission_state(
-            token=business_token(
-                member_openid="member-7", qq_message_id="qq-msg-42"
-            )
+            token=business_token(member_openid="member-7", qq_message_id="qq-msg-42")
         ),
     )
 

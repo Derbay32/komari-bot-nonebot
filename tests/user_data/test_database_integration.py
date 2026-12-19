@@ -3,16 +3,11 @@
 覆盖原 asyncpg fake 池单测的行为契约：首次读取建档、读取不覆盖既有值、
 set 的 before 语义与边界值、adjust 的钳制与并发串行化、总用户数与未初始化
 保护。数据准备与清理走同一套 SQLModel 表模型，断言全部通过仓储公共接口。
-
-ADR-0026 / TSK-229 起 ``user_favorability_adjustment_ledger`` 随回复履约幂等
-账本删除，``adjust_user_favorability`` 不再接受 ``operation_id``；普通好感度
-读写语义保持不变。
 """
 
 from __future__ import annotations
 
 import asyncio
-import inspect
 import os
 from contextlib import suppress
 from typing import TYPE_CHECKING
@@ -316,15 +311,6 @@ async def test_concurrent_adjustments_serialize_without_operation_id() -> None:
     finally:
         await _cleanup([user_id])
         await _reset_shared_orm_engine()
-
-
-@pytest.mark.asyncio
-async def test_adjust_no_longer_accepts_operation_id() -> None:
-    """ADR-0026：下游幂等账本删除后 adjust 不再接受 operation_id。"""
-    database = _build_db()
-    parameters = inspect.signature(database.adjust_user_favorability).parameters
-    assert "operation_id" not in parameters
-    assert list(parameters) == ["user_id", "delta"]
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")

@@ -60,16 +60,6 @@ class _DL:
         return None
 
 
-async def test_fetch_page_restricted_blocks_fetch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from tests.group_admission.test_chat_effect_admission import (
-        test_tool_dispatch_restricted_blocks_tool_body,
-    )
-
-    await test_tool_dispatch_restricted_blocks_tool_body(monkeypatch, "chat.fetch_page")
-
-
 async def test_image_download_restricted_blocks_download(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

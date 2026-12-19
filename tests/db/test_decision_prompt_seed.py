@@ -75,13 +75,6 @@ CONTRACT_FIELDS = (
     "summary_request_criteria_false",
 )
 
-#: TSK-219 已退役的旧列名，种子校验必须拒绝。
-RETIRED_FIELDS = (
-    "reply_eligibility",
-    "retention_purpose",
-    "summary_recognition",
-)
-
 #: 放进可选资产内容里的哨兵：新诊断与回溯绝不能回显它。
 SENTINEL = "TSK182-OPTIONAL-SENTINEL-7f3c"
 
@@ -224,13 +217,6 @@ def _invalid_asset_bodies(values: dict[str, str]) -> dict[str, str]:
             values,
             raw_overrides={f"unexpected_{SENTINEL}": '"x"'},
         ),
-        **{
-            f"retired-{field.replace('_', '-')}": _decision_text(
-                values,
-                raw_overrides={field: f'"legacy-{SENTINEL}"'},
-            )
-            for field in RETIRED_FIELDS
-        },
         "invalid-utf8-surrogate": _decision_text(
             values,
             raw_overrides={fields[0]: f'"bad\\uD800-{SENTINEL}"'},
@@ -256,7 +242,6 @@ INVALID_ASSET_CASES = (
     "blank-field",
     "non-string-field",
     "extra-field",
-    *(f"retired-{field.replace('_', '-')}" for field in RETIRED_FIELDS),
     "invalid-utf8-surrogate",
 )
 

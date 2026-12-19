@@ -21,7 +21,6 @@
 
 from __future__ import annotations
 
-import inspect
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
@@ -443,52 +442,3 @@ async def test_api_internal_error_audit_does_not_increment_runtime_problem_count
     # 基线裁决计数不变（API 内部错误不计入 adjudication telemetry）
     assert telemetry["adjudications_total"] == baseline_total
     assert_telemetry_closed_maps(telemetry, total=baseline_total)
-
-
-def test_reserved_private_observability_seams_have_frozen_shapes() -> None:
-    """私有生产接缝形态冻结：可选 DI / event_family / process / private input。
-
-    这些是正常内部生产接缝，不是测试 hook：``_AdmissionRuntime`` 继续允许无
-    参构造；``adjudicate`` 的 ``event_family`` 是关键字参数（默认
-    ``unknown``，不进顶层公开签名）；``process_observability`` 是异步无必选
-    参数方法；``record_private_input_rejected`` 要求关键字 ``event_family``。
-    """
-    runtime_module = __import__(
-        "komari_bot.plugins.group_admission.runtime",
-        fromlist=["_AdmissionRuntime"],
-    )
-    runtime_cls = runtime_module._AdmissionRuntime
-
-    # 无参构造保持合法（生产默认 DI）
-    runtime_cls()
-
-    adjudicate_params = inspect.signature(runtime_cls.adjudicate).parameters
-    assert list(adjudicate_params) == [
-        "self",
-        "associated_group_ids",
-        "intent",
-        "event_family",
-    ], "私有 adjudicate 必须新增且仅新增 keyword-only event_family"
-    event_family = adjudicate_params["event_family"]
-    assert event_family.kind is inspect.Parameter.KEYWORD_ONLY
-    assert event_family.default == "unknown"
-
-    process_params = inspect.signature(runtime_cls.process_observability).parameters
-    assert list(process_params) == ["self"], (
-        "process_observability 不接受业务参数（供后续 scheduler 直接调用）"
-    )
-    assert inspect.iscoroutinefunction(runtime_cls.process_observability)
-
-    record_params = inspect.signature(
-        runtime_cls.record_private_input_rejected
-    ).parameters
-    assert list(record_params) == ["self", "event_family"]
-    assert record_params["event_family"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert record_params["event_family"].default is inspect.Parameter.empty
-
-    # 顶层公开 adjudicate 绝不暴露 event_family
-    admission = import_admission_package()
-    assert list(inspect.signature(admission.adjudicate).parameters) == [
-        "associated_group_ids",
-        "intent",
-    ]

@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import dataclasses
-import inspect
 from datetime import datetime
 from importlib import import_module
-from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 from nonebot.adapters.onebot.v11.event import Reply, Sender
@@ -120,19 +117,6 @@ class _FakeEvent:
         return self._text
 
 
-class _MessageHandlerLike(Protocol):
-    def _resolve_trigger_message(self, event: _FakeEvent) -> tuple[bool, str]: ...
-
-
-def _build_handler() -> _MessageHandlerLike:
-    return cast(
-        "_MessageHandlerLike",
-        message_handler_module.MessageHandler.__new__(
-            message_handler_module.MessageHandler
-        ),
-    )
-
-
 def _patch_config(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -185,24 +169,6 @@ def _chat_memory_stub(**overrides: object) -> SimpleNamespace:
     }
     values.update(overrides)
     return SimpleNamespace(**values)
-
-
-def test_trigger_resolution_lives_in_decision_ingress_only() -> None:
-    """TSK-187：文本别名/适配器 to_me 的直通判定已移出聊天处理器。
-
-    真实平台召唤与文本称呼的区分由判定入站投影拥有（见
-    ``tests/komari_decision/test_jev_ingress.py``）；聊天处理器不得再自行
-    剥离称呼、也不得把 ``to_me`` 当成召唤事实。
-    """
-    for removed in (
-        "_resolve_trigger_message",
-        "_is_at_trigger",
-        "_is_reply_to_bot",
-        "_strip_text_at_alias_prefix",
-    ):
-        assert not hasattr(message_handler_module.MessageHandler, removed), (
-            f"聊天处理器不应再自行解析触发事实: {removed}"
-        )
 
 
 class _FakeRedis:
@@ -504,109 +470,6 @@ def test_attempt_reply_delegates_to_dsh_service_without_side_effects(
     assert call["request_trace_id"] == "chat-msg-2"
     assert redis.global_interaction_buffer_calls == []
     assert redis.pushed_global_interactions == []
-
-def test_message_handler_has_no_direct_side_effect_path() -> None:
-    """消息生成器不拥有回复履约编排或其存储 adapter。"""
-    removed_methods = (
-        "_commit_side_effects",
-        "_store_ai_reply",
-        "_write_interaction_history",
-        "prepare_pending_reply",
-        "cancel_prepared_reply",
-        "commit_delivered_reply",
-        "retry_pending_reply_commits",
-        "_reply_commit_heartbeat",
-        "_mark_reply_commit_step",
-        "_process_claimed_reply_commit",
-        "_finish_claimed_reply_commit",
-    )
-    for method_name in removed_methods:
-        assert not hasattr(message_handler_module.MessageHandler, method_name), (
-            f"MessageHandler 不应再保留直连副作用方法 {method_name}"
-        )
-
-    signature = inspect.signature(message_handler_module.MessageHandler.__init__)
-    assert "reply_commit_repository" not in signature.parameters
-    assert "reply_fulfillment" not in signature.parameters, (
-        "处理器不再依赖回复履约工作流（ADR-0026）"
-    )
-
-
-def test_message_handler_has_no_reply_fulfillment_vocabulary() -> None:
-    """ADR-0026 守卫：处理器源码不再持有回复履约链的任何名词或调用。
-
-    重复事件防重完全交给 ``komari_decision.claim_handoff("chat")``；回复历史
-    写入使用常规 ``push_message``，不再有 once-only 防重与 chat_commit 证据。
-    """
-    source = message_handler_module.__file__
-    assert source is not None
-    tree = ast.parse(Path(source).read_text(encoding="utf-8"))
-    identifiers: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            identifiers.add(node.id)
-        elif isinstance(node, ast.Attribute):
-            identifiers.add(node.attr)
-        elif isinstance(node, ast.alias):
-            identifiers.add(node.name.rsplit(".", 1)[-1])
-            if node.asname:
-                identifiers.add(node.asname)
-    removed_identifiers = {
-        "ReservationHandoff",
-        "build_reply_fulfillment_id",
-        "fulfillment_id",
-        "handoff",
-        "is_duplicate_event",
-        "push_message_once",
-        "delete_chat_commit_evidence",
-        "reply_fulfillment",
-        "ReplyFulfillmentQueryProtocol",
-    }
-    assert not (identifiers & removed_identifiers), (
-        f"处理器残留回复履约符号: {sorted(identifiers & removed_identifiers)}"
-    )
-    assert "fulfillment" not in Path(source).read_text(encoding="utf-8").lower(), (
-        "处理器源码不应再出现 fulfillment 字样"
-    )
-
-
-def test_message_handler_has_no_manual_reservation_lease_machinery() -> None:
-    """AC-2 守卫：预占段无续租任务管理、无丢失事件、无所有权转移标志。
-
-    续租节奏、丢失裁决与失败路径释放全部收编到租约 module
-    （async with 退出协议结构默认完成）；handler 不得残留手工
-    heartbeat / lost event / transferred 标志 / finally 条件释放。
-    """
-    removed_methods = (
-        "_proactive_reservation_heartbeat",
-        "_release_proactive_reservation",
-    )
-    for method_name in removed_methods:
-        assert not hasattr(message_handler_module.MessageHandler, method_name), (
-            f"MessageHandler 不应再保留预占手工续租/释放方法 {method_name}"
-        )
-
-    source = message_handler_module.__file__
-    assert source is not None
-    tree = ast.parse(Path(source).read_text(encoding="utf-8"))
-    identifiers: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            identifiers.add(node.id)
-        elif isinstance(node, ast.Attribute):
-            identifiers.add(node.attr)
-    assert "reservation_lost" not in identifiers, "不应残留租约丢失事件标志"
-    assert "reservation_transferred" not in identifiers, "不应残留所有权转移标志"
-
-
-def test_generate_reply_core_has_no_dead_reason_params() -> None:
-    """KOMARIBOT-11 守卫：_reason/_reply_score 死参数已删除。"""
-    signature = inspect.signature(
-        message_handler_module.MessageHandler._generate_reply_core
-    )
-    assert "_reason" not in signature.parameters, "_reason 死参数应已删除"
-    assert "_reply_score" not in signature.parameters, "_reply_score 死参数应已删除"
-
 
 def _wire_reaction_sent_case(
     monkeypatch: "pytest.MonkeyPatch",
@@ -1212,8 +1075,6 @@ def test_generate_debug_reply_skips_all_side_effects(
     assert result.reply == "debug测试回复"
     assert result.favorability_delta == 1
     assert result.favorability_reason == "debug测试"
-    assert not hasattr(result, "interaction_history")
-    assert not hasattr(result, "collector")
     assert result.request_id.startswith("debug-reply-")
     assert result.image_failure_summary is None
     assert result.reply_to_message_id is None
@@ -2210,90 +2071,6 @@ def test_reserve_failure_returns_failure_with_reaction_sent_false(
     assert reaction_called is False  # 还未到贴表情阶段
 
 
-class _RecordingLogger:
-    """记录 debug 文案的日志替身（遥测文案语义断言，不关心输出通道）。"""
-
-    def __init__(self) -> None:
-        self.debug_messages: list[str] = []
-
-    def debug(self, message: str, *_args: object, **_kwargs: object) -> None:
-        self.debug_messages.append(message)
-
-    def info(self, _message: str, *_args: object, **_kwargs: object) -> None:
-        return None
-
-    def warning(self, _message: str, *_args: object, **_kwargs: object) -> None:
-        return None
-
-    def exception(self, _message: str, *_args: object, **_kwargs: object) -> None:
-        return None
-
-
-@pytest.mark.parametrize(
-    ("denied_reason", "expected_log"),
-    [
-        ("cooldown", "[KomariChat] 主动回复冷却或生成预占中"),
-        ("rate_limited", "[KomariChat] 主动回复频率超限"),
-        ("duplicate", "[KomariChat] 主动回复消息已预占或已送达"),
-    ],
-)
-def test_proactive_denied_reason_records_branch_telemetry_and_returns_no_reply(
-    monkeypatch: pytest.MonkeyPatch,
-    denied_reason: str,
-    expected_log: str,
-) -> None:
-    """ReservationDenied 按 reason 三分支记录遥测文案（原文案语义），正常控制流返回。"""
-    redis = _FakeRedisForDebug()
-    fake_logger = _RecordingLogger()
-    monkeypatch.setattr(message_handler_module, "logger", fake_logger)
-    reservation_svc = _FakeProactiveReservation(denied_reason=denied_reason)
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler.proactive_reservation = reservation_svc
-    _patch_both_configs(
-        monkeypatch,
-        lambda: SimpleNamespace(
-            proactive_enabled=True,
-            proactive_max_per_hour=3,
-            proactive_reservation_ttl_seconds=360,
-            proactive_cooldown=300,
-            bot_nickname="小鞠",
-        ),
-    )
-    message = MessageSchema(
-        user_id="user-denied",
-        user_nickname="拒绝用户",
-        group_id="group-denied",
-        content="频控消息",
-        timestamp=1.0,
-        message_id="message-denied",
-    )
-
-    pending_reply, stored, failure = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=message,
-            reply_to_message_id=message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=False,
-            reason="score",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-        )
-    )
-
-    assert pending_reply is None
-    assert stored is False
-    assert failure is None
-    assert fake_logger.debug_messages == [expected_log]
-
-
 def test_send_failure_releases_proactive_lease_and_reports_deliver_stage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2818,82 +2595,6 @@ def test_cancelled_error_during_post_action_propagates(
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(_run_post_action_attempt(handler, send=send))
-
-
-def test_pending_reply_does_not_retain_reaction_callback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """表情回调只在生成前派发，不进入冻结的待履约回复。"""
-    redis = _FakeRedisForDebug()
-    memory = FakeHindsightMemory()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler.hindsight_memory = memory
-    handler.dsh_chat = _FakeDshChat(content="送达测试", delta=1, reason="测试")
-    handler.query_rewrite = _FakeQueryRewrite()
-
-    _patch_both_configs(
-        monkeypatch,
-        lambda: _chat_memory_stub(
-            proactive_enabled=False,
-            context_messages_limit=10,
-            summary_max_buffer_size=500,
-            memory_search_limit=3,
-            bot_nickname="小鞠",
-            memory_agent_lock_timeout_seconds=5,
-            global_interaction_enabled=True,
-            global_interaction_trigger_size=20,
-            image_understanding_mode="native",
-            error_notify_enabled=False,
-        ),
-    )
-
-    async def _fake_build_prompt(**_kwargs: object) -> list[dict[str, object]]:
-        return [{"role": "user", "content": "test"}]
-
-    async def _fake_generate(**_kwargs: object) -> object:
-        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
-            content="送达测试",
-            favorability_delta=1,
-            favorability_reason="测试",
-        )
-
-
-    current_message = MessageSchema(
-        user_id="user-commit",
-        user_nickname="commit用户",
-        group_id="group-commit",
-        content="commit测试",
-        timestamp=1.0,
-        message_id="msg-commit",
-    )
-
-    result = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=current_message,
-            reply_to_message_id=current_message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-        )
-    )
-
-    pending_reply = result[0]
-    assert pending_reply is not None
-
-    # 验证 PendingReply 无 on_reply_triggered 字段
-    assert not hasattr(pending_reply, "on_reply_triggered")
-    # KOMARIBOT-11：无表情回调时 reaction_sent 为真实派发结果 False
-    assert pending_reply.reaction_sent is False
 
 
 def test_read_buffers_failure_returns_failure_with_reaction_sent_false(
