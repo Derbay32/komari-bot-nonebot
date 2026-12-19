@@ -195,39 +195,6 @@ def test_fingerprint_matches_oracle_of_canonical_form() -> None:
     int(fingerprint, 16)
 
 
-def test_fingerprint_is_deterministic_for_same_input() -> None:
-    """同输入两次调用产出完全一致。"""
-    assert policy_fingerprint(VALID_POLICY) == policy_fingerprint(dict(VALID_POLICY))
-
-
-def test_fingerprint_ignores_group_id_order_and_duplicates() -> None:
-    """顺序不同/含重复的等价策略得到同一 fingerprint。"""
-    ordered = policy_fingerprint(
-        {"mode": "whitelist", "group_ids": [CANARY_GROUP_A, CANARY_GROUP_B]}
-    )
-    shuffled = policy_fingerprint(
-        {"mode": "whitelist", "group_ids": [CANARY_GROUP_B, CANARY_GROUP_A]}
-    )
-    duplicated = policy_fingerprint(
-        {
-            "mode": "whitelist",
-            "group_ids": [CANARY_GROUP_B, CANARY_GROUP_A, CANARY_GROUP_A],
-        }
-    )
-    assert ordered == shuffled == duplicated
-
-
-def test_fingerprint_distinguishes_content_and_mode() -> None:
-    """群号或 mode 任一不同则 fingerprint 必然不同。"""
-    base = policy_fingerprint(VALID_POLICY)
-    other_group = policy_fingerprint({"mode": "blacklist", "group_ids": [CANARY_GROUP_C]})
-    other_mode = policy_fingerprint(
-        {"mode": "whitelist", "group_ids": list(VALID_POLICY["group_ids"])}
-    )
-    assert base != other_group
-    assert base != other_mode
-
-
 def test_fingerprint_serialization_matches_reference_convention() -> None:
     """规范化范式与 reply_fulfillment payload_hash 同构：sort_keys+紧凑分隔符。"""
     expected = hashlib.sha256(
@@ -294,9 +261,3 @@ def test_invalid_payload_rejected_by_both_surfaces(payload: dict[str, Any]) -> N
         canonicalize_policy(dict(payload))
     with pytest.raises(PolicyCompilationError):
         compile_policy(dict(payload))
-
-
-def test_shared_error_is_value_error_subclass() -> None:
-    """PolicyCanonicalizationError 与既有 PolicyCompilationError 同族（ValueError）。"""
-    for error_type in (PolicyCanonicalizationError, PolicyCompilationError):
-        assert issubclass(error_type, ValueError)

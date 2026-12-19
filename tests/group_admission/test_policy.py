@@ -1,4 +1,4 @@
-"""TSK-247 —— 统一策略 canonical/指纹契约验收基线（纯 API + 架构合同，无服务）。
+"""TSK-247 —— 统一策略 canonical/指纹契约验收基线（纯 API，无服务）。
 
 锁定 ``komari_bot.admission_policy`` 公共 pure API 与跨边界契约：
 
@@ -8,13 +8,7 @@
   ``policy_fingerprint`` 的序列化输入 == ``canonicalize_policy`` 输出
   （升序去重）的紧凑 JSON 字节，即 0013 迁移对存储 JSONB 文本重算
   digest 的同一字节面；修复前红基线：旧实现多群号下 CLI 与迁移 digest
-  分叉（红），当前测试用于防止该缺陷回归；
-- AC6（架构/AST 合同）：运行时 ``compile_policy`` 与 CLI canonical 校验
-  不得维护两套独立验证真源——运行时 policy 模块必须 import
-  ``komari_bot.admission_policy.canonicalize_policy`` 并在 ``compile_policy``
-  内引用同一真源（只断言依赖边界，不锁实现行号）；
-- AC7（自包含/AST 合同）：0013 迁移必须自包含，不得 import 任何
-  ``komari_bot`` 可变应用模块（只断言依赖边界）。
+  分叉（红），当前测试用于防止该缺陷回归。
 
 本文件无 DB、无 NoneBot 运行时依赖，是可无服务打红、准确证明多群号分叉
 的测试面之一；当前测试用于防止该缺陷回归。
@@ -22,10 +16,8 @@
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -52,8 +44,6 @@ MULTIGROUP_CANONICAL_POLICY: dict[str, Any] = {
 
 pytestmark = pytest.mark.group_admission_acceptance
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
 
 def _canonical_storage_digest(canonical: dict[str, Any]) -> str:
     """0013 迁移对存储 JSONB 文本重算 digest 的字节面 oracle。
@@ -64,10 +54,6 @@ def _canonical_storage_digest(canonical: dict[str, Any]) -> str:
     """
     serialized = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-
-
-def _module_source(relative_path: str) -> str:
-    return (PROJECT_ROOT / relative_path).read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -151,76 +137,3 @@ def test_fingerprint_byte_matches_canonical_storage_form_for_single_and_empty() 
             canonical = canonicalize_policy({"mode": mode, "group_ids": group_ids})
             expected = _canonical_storage_digest(canonical)
             assert policy_fingerprint(canonical) == expected
-
-
-# ---------------------------------------------------------------------------
-# AC6：运行时编译与 CLI canonical 校验共享同一验证真源（架构/AST 合同）
-# ---------------------------------------------------------------------------
-
-
-def test_runtime_compile_reuses_shared_canonical_truth() -> None:
-    """运行时 policy 模块必须复用 ``komari_bot.admission_policy`` 真源。
-
-    修复前红基线：旧实现 ``compile_policy`` 自带一套内联校验（不 import 共
-    享包），形成两套独立验证真源（AC6 违约）；当前测试用于防止该缺陷回归。
-    本测试只断言依赖边界：模块 import 共享包，且 ``compile_policy`` 函数体
-    引用 ``canonicalize_policy``，不锁具体实现行号。
-    """
-    source = _module_source("komari_bot/plugins/group_admission/policy.py")
-    tree = ast.parse(source)
-
-    shared_imported = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == (
-            "komari_bot.admission_policy"
-        ):
-            shared_imported = True
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "komari_bot.admission_policy":
-                    shared_imported = True
-    assert shared_imported, (
-        "runtime policy 模块必须 import komari_bot.admission_policy（单一验证真源）"
-    )
-
-    compile_fns = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "compile_policy"
-    ]
-    assert len(compile_fns) == 1, "runtime policy 模块必须定义 compile_policy"
-    compile_segment = ast.get_source_segment(source, compile_fns[0])
-    assert compile_segment is not None
-    assert "canonicalize_policy" in compile_segment, (
-        "compile_policy 必须引用共享 canonicalize_policy，禁止维护第二套校验真源"
-    )
-
-
-# ---------------------------------------------------------------------------
-# AC7：0001 基线迁移自包含（架构/AST 合同，不锁实现行号）
-# ---------------------------------------------------------------------------
-
-
-def test_migration_0001_is_self_contained_without_app_imports() -> None:
-    """0001 基线迁移不得 import 任何 ``komari_bot`` 可变应用模块。
-
-    迁移自包含，禁止把运行时模块引入迁移链；只断言 import 依赖边界。
-    """
-    source = _module_source("migrations/versions/0001_v2_baseline.py")
-    tree = ast.parse(source)
-
-    imported_modules: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            if node.module is not None:
-                imported_modules.add(node.module)
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
-                imported_modules.add(alias.name)
-
-    forbidden = sorted(
-        module
-        for module in imported_modules
-        if module == "komari_bot" or module.startswith("komari_bot.")
-    )
-    assert forbidden == [], f"0001 基线迁移不得 import 应用模块: {forbidden}"

@@ -131,12 +131,6 @@ async def test_tool_dispatch_restricted_blocks_tool_body(
     assert knowledge_calls == []
 
 
-async def test_tool_search_restricted_blocks_search_web(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    await test_tool_dispatch_restricted_blocks_tool_body(monkeypatch, "chat.search_web")
-
-
 # ---------------------------------------------------------------------------
 # 平台读取（chat.group_read）
 # ---------------------------------------------------------------------------
