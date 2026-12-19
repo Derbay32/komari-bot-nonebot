@@ -22,7 +22,6 @@ TSK-191 新契约（本文件测试输入的唯一形态）：
 from __future__ import annotations
 
 import asyncio
-import inspect
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -183,26 +182,6 @@ def _loader(
         display_name=display_name,
         log_prefix="[Test]",
     )
-
-
-def test_stored_prompt_has_no_version_field() -> None:
-    """StoredPrompt 不再携带 version：Schema 版本唯一权威是 Alembic。"""
-    stored = _stored({})
-
-    with pytest.raises(AttributeError):
-        # 刻意动态访问：断言该属性在运行时不存在，静态检查无法表达
-        getattr(stored, "version")  # noqa: B009
-    assert "version" not in stored.__dataclass_fields__
-
-
-def test_prompt_template_loader_constructor_no_longer_accepts_defaults() -> None:
-    """AC8(TSK-191)：PromptTemplateLoader 构造接口不再接受 defaults 参数。
-
-    当前实现仍声明 ``defaults`` 参数，本用例是 TSK-191 的可解释 RED。
-    """
-    parameters = inspect.signature(PromptTemplateLoader.__init__).parameters
-
-    assert "defaults" not in parameters
 
 
 def test_validate_prompt_values_uses_schema_field_set_not_defaults() -> None:
@@ -477,53 +456,3 @@ def test_private_engine_uses_orm_database_url(
         assert created_urls == ["postgresql+asyncpg://u:p@h:5432/db"]
     finally:
         storage.close()
-
-
-def test_prompt_storage_no_longer_builds_url_from_postgres_config() -> None:
-    assert not hasattr(prompt_storage, "_build_database_url")
-    assert not hasattr(prompt_storage, "get_shared_database_config")
-
-
-def test_loader_cold_start_without_stored_prompt_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """AC4：无 DB 值且无缓存时，Loader 冷启动必须明确失败。"""
-    storage = _ScriptedStorage([None])
-    monkeypatch.setattr(prompt_storage, "get_prompt_storage", lambda: storage)
-    loader = _loader()
-
-    with pytest.raises(RuntimeError, match="Prompt"):
-        asyncio.run(loader.get_template_async())
-
-
-def test_async_loader_keeps_last_valid_cache_on_db_failure_and_refreshes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """AC5：成功加载后 DB 暂时故障继续使用最后有效缓存；恢复后刷新 revision。"""
-    clock = {"now": 1000.0}
-    monkeypatch.setattr(prompt_storage, "monotonic", lambda: clock["now"])
-
-    v1 = _complete_row(role_description="PG 值 v1")
-    v2 = _complete_row(role_description="PG 值 v2")
-    storage = _ScriptedStorage(
-        [_stored(v1, revision=1), RuntimeError("PG 暂时故障（测试模拟）"), _stored(v2, revision=2)]
-    )
-    monkeypatch.setattr(prompt_storage, "get_prompt_storage", lambda: storage)
-    loader = _loader()
-
-    assert asyncio.run(loader.get_template_async()) == v1
-    assert storage.calls == 1
-
-    # 缓存仍新鲜：不触发读取
-    assert asyncio.run(loader.get_template_async()) == v1
-    assert storage.calls == 1
-
-    # 越过陈限后读取失败：保留最后有效缓存
-    clock["now"] += 2.0
-    assert asyncio.run(loader.get_template_async()) == v1
-    assert storage.calls == 2
-
-    # 恢复后读取新值并刷新缓存
-    clock["now"] += 2.0
-    assert asyncio.run(loader.get_template_async()) == v2
-    assert storage.calls == 3

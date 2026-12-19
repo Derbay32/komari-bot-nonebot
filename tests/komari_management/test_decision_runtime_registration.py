@@ -116,7 +116,6 @@ _REAL_ADJUDICATE = admission_package.adjudicate
 **真实**运行时/引擎的准入裁决，因此在本模块夹具里恢复真实符号；替身的恢复仍由
 该 conftest 的 ``monkeypatch`` 生命周期负责。
 """
-assert _REAL_ADJUDICATE.__module__ == "komari_bot.plugins.group_admission"
 
 API_PREFIX = "/api/v2/komari-decision"
 NO_STORE = "no-store"

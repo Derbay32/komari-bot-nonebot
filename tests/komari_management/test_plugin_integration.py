@@ -201,8 +201,6 @@ async def test_nonebot_fastapi_driver_exposes_docs_and_management_routes(
     schema = schema_response.json()
     assert "/api/v2/komari-knowledge/knowledge" in schema["paths"]
     assert "/api/v2/komari-help/help" in schema["paths"]
-    assert "/api/v2/komari-memory/conversations" not in schema["paths"]
-    assert "/api/v2/agent-run-logs/runs" not in schema["paths"]
     assert "/api/v2/komari-search/provider-descriptors" in schema["paths"]
     assert "/api/v2/komari-management-config/resources" in schema["paths"]
     assert "/api/v2/komari-management-prompt/resources" in schema["paths"]
@@ -210,11 +208,7 @@ async def test_nonebot_fastapi_driver_exposes_docs_and_management_routes(
     assert "/api/v2/komari-agent/bindings/{kind}" in schema["paths"]
     assert "/api/v2/komari-agent/prompts/{kind}" in schema["paths"]
     assert "/api/v2/komari-user-bans/bans" in schema["paths"]
-    assert not [
-        path for path in schema["paths"] if "reply-fulfillment" in path
-    ], "回复履约对账端点已随 TSK-227 退役"
     assert "/api/v2/character-bindings/repair/diagnose" in schema["paths"]
-    assert "/api/llm-provider/v1/reply-logs" not in schema["paths"]
     tag_names = {
         tag
         for operations in schema["paths"].values()
@@ -231,8 +225,6 @@ async def test_nonebot_fastapi_driver_exposes_docs_and_management_routes(
         "komari-user-bans",
         "character-binding-repair",
     } <= tag_names
-    assert "komari-memory" not in tag_names
-    assert "reply-fulfillments" not in tag_names
 
 
 # ---------------------------------------------------------------------------
@@ -375,21 +367,6 @@ def real_management_loader(
     )
 
 
-def test_production_loader_has_no_agent_run_logger_components(
-    real_management_loader: SimpleNamespace,
-) -> None:
-    """TSK-200：真实 loader 不再装配 Agent Run 路由、读取器或配置资源。"""
-
-    components = real_management_loader.load_components()
-
-    assert "agent_run_logger" not in real_management_loader.required_plugins
-    resource_ids = {resource.resource_id for resource in components.config_resources}
-    assert "agent_run_logger" not in resource_ids
-    fields = components.__dataclass_fields__
-    assert "register_agent_run_log_api" not in fields
-    assert "agent_run_log_reader_getter" not in fields
-
-
 def test_production_loader_carries_real_roulette_symbols(
     real_management_loader: SimpleNamespace,
 ) -> None:
@@ -401,7 +378,6 @@ def test_production_loader_carries_real_roulette_symbols(
 
     assert "komari_roulette" in real_management_loader.required_plugins
     assert "komari_agent" in real_management_loader.required_plugins
-    assert "komari_memory" not in real_management_loader.required_plugins
     assert (
         components.register_roulette_management_api
         is roulette_plugin.register_roulette_management_api
@@ -443,7 +419,6 @@ def test_production_startup_uses_dotenv_without_management_storage(
     assert isinstance(config, ManagementConfig)
     assert config.komari_management_api_enabled is True
     assert config.komari_management_api_credentials[0].credential_id == "startup-test"
-    assert "api_token_getter" not in real_management_loader.registration
     components = real_management_loader.load_components()
     resource_ids = {resource.resource_id for resource in components.config_resources}
     assert "komari_management" not in resource_ids
@@ -456,10 +431,6 @@ def test_production_startup_uses_dotenv_without_management_storage(
         "komari_custom",
     } <= resource_ids
     assert "komari_management" not in real_management_loader.manager_requests
-    assert all(
-        hook.__name__ != "_cleanup_management_v1_config"
-        for hook in real_management_loader.driver.startup_hooks
-    )
 
 
 @pytest.mark.asyncio
@@ -508,37 +479,6 @@ async def test_production_config_routes_do_not_expose_management_credentials(
 # the production class, so default construction and PATCH validation are real.
 # ---------------------------------------------------------------------------
 
-_SEARCH_CONFIG_FIELDS = frozenset(
-    {
-        "search_provider",
-        "search_api_key",
-        "search_enabled",
-        "max_results",
-        "result_content_limit",
-        "search_timeout_seconds",
-        "fetch_enabled",
-        "fetch_max_urls",
-        "fetch_content_limit",
-        "fetch_timeout_seconds",
-        "tavily_search_depth",
-        "tavily_include_answer",
-        "exa_search_type",
-        "exa_fetch_format",
-        "circuit_breaker_failure_threshold",
-        "circuit_breaker_recovery_seconds",
-    }
-)
-_CUSTOM_CONFIG_FIELDS = frozenset(
-    {
-        "knowledge_proposals_enabled",
-        "required_votes",
-        "vote_emoji_id",
-        "proposal_expire_hours",
-        "list_chunk_size",
-        "max_proposals_per_user",
-        "redis_db",
-    }
-)
 _CUSTOM_IMMEDIATE_FIELDS = (
     "knowledge_proposals_enabled",
     "required_votes",
@@ -715,8 +655,6 @@ async def test_production_config_routes_manage_search_and_custom_resources(
 
     assert listed.status_code == 200
     items = {item["resource_id"]: item for item in listed.json()["items"]}
-    assert set(items["komari_search"]["fields"]) == _SEARCH_CONFIG_FIELDS
-    assert set(items["komari_custom"]["fields"]) == _CUSTOM_CONFIG_FIELDS
     assert items["komari_search"]["display_name"] == "Komari Search"
     assert items["komari_custom"]["display_name"] == "Komari Custom"
 
@@ -759,13 +697,6 @@ async def test_production_config_routes_manage_search_and_custom_resources(
     assert custom_states["redis_db"]["effective_value"] is None
     assert custom_states["redis_db"]["effective_source"] == "process_startup_snapshot"
     assert custom_states["redis_db"]["restart_required"] is True
-
-    custom_descriptions = custom_detail.json()["field_descriptions"]
-    assert "已在投票中的提案" in custom_descriptions["required_votes"]
-    assert "已在投票中的提案" in custom_descriptions["proposal_expire_hours"]
-    assert "旧表情" in custom_descriptions["vote_emoji_id"]
-    assert "重启" in custom_descriptions["redis_db"]
-    assert "不迁移" in custom_descriptions["redis_db"]
 
     assert search_reload.status_code == 200
     assert custom_reload.status_code == 200

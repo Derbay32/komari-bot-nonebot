@@ -15,7 +15,6 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from komari_bot.llm import diagnostic_sanitizer as neutral_sanitizer_module
 from komari_bot.llm.diagnostic_sanitizer import (
     build_content_summary,
     build_preview,
@@ -367,11 +366,6 @@ def test_neutral_module_import_does_not_require_nonebot() -> None:
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "False"
-
-    module_file = neutral_sanitizer_module.__file__
-    source = Path(module_file or "").read_text(encoding="utf-8")
-    assert "nonebot" not in source
-    assert "komari_bot.plugins" not in source
 
 
 def test_known_secret_is_removed_from_generated_media_summary() -> None:

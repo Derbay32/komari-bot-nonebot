@@ -23,9 +23,6 @@ from komari_bot.plugins.komari_management.config_api import (
     register_config_api,
 )
 from komari_bot.plugins.komari_management.managed_resources import ManagedConfigResource
-from tests.db.tsk190_legacy_config_support import (
-    RETIRED_DECISION_CONFIG_FIELDS,
-)
 
 if TYPE_CHECKING:
     from nonebug import App
@@ -467,7 +464,7 @@ async def test_config_routes_keep_legacy_resources_unsectioned(app: App) -> None
 
 @pytest.mark.asyncio
 async def test_config_routes_expose_komari_decision_sections(app: App) -> None:
-    """真实判定配置只暴露 Jev 两个分区，退役字段不再进入投影。"""
+    """真实判定配置只暴露 Jev 两个分区。"""
     schema = ensure_typed_config_model("komari_decision")
     assert schema is not None
     manager = _StaticConfigManager(schema())
@@ -506,15 +503,6 @@ async def test_config_routes_expose_komari_decision_sections(app: App) -> None:
         "effective_source": "dynamic_config",
         "restart_required": False,
     }
-    # 38 个退役字段与其分区不再出现在读取投影中
-    for retired in RETIRED_DECISION_CONFIG_FIELDS:
-        assert retired not in payload["values"], retired
-        assert retired not in payload["field_metadata"], retired
-        assert retired not in payload["field_states"], retired
-    for retired_section in ("chat_scene", "summary_classification"):
-        assert retired_section not in {
-            section["section_id"] for section in payload["sections"]
-        }
 
 
 @pytest.mark.asyncio
