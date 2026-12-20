@@ -62,9 +62,7 @@ from komari_bot.plugins.komari_decision.repositories.jev_repository import (
     STATE_FAILED,
     STATE_FILTERED,
     STATE_SUCCESS,
-    Ingress,
     JevDecisionRepository,
-    RecentSettlementFact,
     Reservation,
     ReservationKind,
     ReservePlan,
@@ -85,6 +83,7 @@ from komari_bot.plugins.komari_decision.services.jev_input import (
 from komari_bot.plugins.komari_decision.services.jev_recent import (
     DecisionRecentStore,
     ResolveAction,
+    settle_recent_scope,
 )
 from komari_bot.plugins.komari_decision.services.jev_request import (
     JevRequestConfigurationError,
@@ -138,12 +137,6 @@ _SILENT_REASONS: Final[frozenset[DecisionReason]] = frozenset(
     {"duplicate_event", "disabled", "admission_revoked", "interrupted", "filtered"}
 )
 """绝不取得失败通知资格的原因码。
-
-``disabled`` 只服务历史判定行的读取与定案：本版本不再产生新的停用终态。
-"""
-
-_REMOVE_REASONS: Final[frozenset[str]] = frozenset({"disabled", "admission_revoked"})
-"""这些原因码的终结行必须把条目从输入窗口移除（即便曾有成功布尔值）。
 
 ``disabled`` 只服务历史判定行的读取与定案：本版本不再产生新的停用终态。
 """
@@ -903,7 +896,13 @@ class JevDecisionEngine:
         try:
             async with self._repository.ingress() as ingress:
                 await ingress.reconcile()
-                await self._settle_recent_scope(ingress, request.event)
+                await settle_recent_scope(
+                    recent=self._recent,
+                    ingress=ingress,
+                    identity=request.event,
+                    admission=self._admission,
+                    on_revoked=self._mark_scope_revoked,
+                )
                 if not self._admission(request.event):
                     # 锁内、任何 Redis 正文操作之前的复检：只提交最小身份。
                     return (
@@ -992,82 +991,13 @@ class JevDecisionEngine:
         """按当前持久事实定案；迟到的本地结果不能覆盖撤销记录。"""
         with suppress(Exception):
             async with self._repository.ingress() as ingress:
-                await self._settle_recent_scope(ingress, identity)
-
-    async def _settle_recent_scope(
-        self, ingress: Ingress, identity: EventIdentity
-    ) -> None:
-        """用同一调度事务里的持久事实定案该作用域的 provisional 条目。"""
-        protocol = identity.protocol
-        account_id = identity.account_id
-        group_id = identity.group_id
-        try:
-            pending = await self._recent.provisional_ids(
-                protocol=protocol, account_id=account_id, group_id=group_id
-            )
-        except Exception as exc:
-            logger.warning(
-                "[KomariDecision] 输入窗口未定案条目读取失败: error={}",
-                type(exc).__name__,
-            )
-            return
-        if not pending:
-            return
-        try:
-            facts = await ingress.settlement_facts(
-                protocol=protocol,
-                account_id=account_id,
-                group_id=group_id,
-                message_ids=pending,
-            )
-        except Exception as exc:
-            logger.warning(
-                "[KomariDecision] 输入窗口定案事实读取失败: error={}",
-                type(exc).__name__,
-            )
-            return
-        decisions: dict[str, ResolveAction] = {}
-        for message_id in pending:
-            action = self._settlement_action(facts.get(message_id))
-            if action is not None:
-                decisions[message_id] = action
-        if not decisions:
-            return
-        if not self._admission(identity):
-            self._mark_scope_revoked(identity, pending)
-            await ingress.revoke_unhanded_messages(
-                identity=identity, message_ids=pending
-            )
-            decisions = dict.fromkeys(pending, "remove")
-        with suppress(Exception):
-            await self._recent.settle(
-                protocol=protocol,
-                account_id=account_id,
-                group_id=group_id,
-                decisions=decisions,
-            )
-
-    @staticmethod
-    def _settlement_action(
-        fact: RecentSettlementFact | None,
-    ) -> ResolveAction | None:
-        """把持久事实映射为窗口定案动作（不猜分类，不按时间判断）。"""
-        if fact is None:
-            # 只存在于 Redis 的 provisional：没有可运行所有者（例如入口提交失败）。
-            return "confirm"
-        if not fact.settled:
-            # 仍在排队/执行且所有者活着：无论多旧都保持 provisional。
-            return None
-        if fact.state == STATE_SUCCESS and fact.recent_retained is None:
-            # 成功行必须带缓存处置事实；缺失时失败关闭并报告一致性缺口。
-            logger.warning("[KomariDecision] 成功判定缺少输入缓存处置事实；保持未定案")
-            return None
-        if fact.state == STATE_FILTERED or fact.reason_code in _REMOVE_REASONS:
-            return "remove"
-        if fact.recent_retained is None:
-            # 其它终结（技术失败/中断）：保留合格原文，不发明分类。
-            return "confirm"
-        return "confirm" if fact.recent_retained else "remove"
+                await settle_recent_scope(
+                    recent=self._recent,
+                    ingress=ingress,
+                    identity=identity,
+                    admission=self._admission,
+                    on_revoked=self._mark_scope_revoked,
+                )
 
     def _reservation_outcome(
         self,

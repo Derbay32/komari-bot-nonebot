@@ -18,19 +18,33 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol, cast
 
-from komari_bot.decision.jev import DecisionMessage
+from nonebot import logger
+
+from komari_bot.decision.jev import DecisionMessage, EventIdentity
+from komari_bot.plugins.komari_decision.repositories.jev_repository import (
+    STATE_FILTERED,
+    STATE_SUCCESS,
+    RecentSettlementFact,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from redis.asyncio import Redis
 
 RECENT_WINDOW_SIZE: Final = 10
 """目标之前最多取用的合格近期消息数量。"""
+
+_REMOVE_REASONS: Final[frozenset[str]] = frozenset({"disabled", "admission_revoked"})
+"""这些原因码的终结行必须把条目从输入窗口移除（即便曾有成功布尔值）。
+
+``disabled`` 只服务历史判定行的读取与定案：本版本不再产生新的停用终态。
+"""
 
 _PROVISIONAL: Final = "p"
 _CONFIRMED: Final = "c"
@@ -218,6 +232,30 @@ return out
 ResolveAction = Literal["confirm", "remove"]
 
 
+class SettlementIngress(Protocol):
+    """调度事务锁内的持久定案事实与未交接撤权访问边界。"""
+
+    async def settlement_facts(
+        self,
+        *,
+        protocol: str,
+        account_id: str,
+        group_id: str,
+        message_ids: Sequence[str],
+    ) -> Mapping[str, RecentSettlementFact]:
+        """在同一调度事务内读取 provisional 定案所需的持久元数据。"""
+        ...
+
+    async def revoke_unhanded_messages(
+        self,
+        *,
+        identity: EventIdentity,
+        message_ids: Sequence[str],
+    ) -> None:
+        """在锁内持久化观察到的作用域撤权，不提前释放活跃名额。"""
+        ...
+
+
 def _text(value: object) -> str:
     """把 Redis 返回值统一成 ``str``（客户端不要求 decode_responses）。"""
     if isinstance(value, bytes):
@@ -232,9 +270,7 @@ async def _eval(
     args: Sequence[str],
 ) -> object:
     """执行 Lua 脚本（redis-py 的异步 ``eval`` 返回可等待对象）。"""
-    return await cast(
-        "Awaitable[object]", redis.eval(script, len(keys), *keys, *args)
-    )
+    return await cast("Awaitable[object]", redis.eval(script, len(keys), *keys, *args))
 
 
 def _scope_digest(protocol: str, account_id: str, group_id: str) -> str:
@@ -494,11 +530,84 @@ class DecisionRecentStore:
         )
 
 
-def resolve_action_for_retention(*, retain_recent: bool | None) -> ResolveAction:
-    """把保留结论映射为窗口定案动作（未分类时保留既有处理）。"""
-    if retain_recent is None:
+def settlement_action_for_fact(
+    fact: RecentSettlementFact | None,
+) -> ResolveAction | None:
+    """把持久事实映射为窗口定案动作（不猜分类，不按时间判断）。"""
+    if fact is None:
+        # 只存在于 Redis 的 provisional：没有可运行所有者（例如入口提交失败）。
         return "confirm"
-    return "confirm" if retain_recent else "remove"
+    if not fact.settled:
+        # 仍在排队/执行且所有者活着：无论多旧都保持 provisional。
+        return None
+    if fact.state == STATE_SUCCESS and fact.recent_retained is None:
+        # 成功行必须带缓存处置事实；缺失时失败关闭并报告一致性缺口。
+        logger.warning("[KomariDecision] 成功判定缺少输入缓存处置事实；保持未定案")
+        return None
+    if fact.state == STATE_FILTERED or fact.reason_code in _REMOVE_REASONS:
+        return "remove"
+    if fact.recent_retained is None:
+        # 其它终结（技术失败/中断）：保留合格原文，不发明分类。
+        return "confirm"
+    return "confirm" if fact.recent_retained else "remove"
+
+
+async def settle_recent_scope(
+    *,
+    recent: DecisionRecentStore,
+    ingress: SettlementIngress,
+    identity: EventIdentity,
+    admission: Callable[[EventIdentity], bool],
+    on_revoked: Callable[[EventIdentity, Sequence[str]], None] | None = None,
+) -> None:
+    """用同一调度事务里的持久事实定案该作用域的 provisional 条目。"""
+    protocol = identity.protocol
+    account_id = identity.account_id
+    group_id = identity.group_id
+    try:
+        pending = await recent.provisional_ids(
+            protocol=protocol, account_id=account_id, group_id=group_id
+        )
+    except Exception as exc:
+        logger.warning(
+            "[KomariDecision] 输入窗口未定案条目读取失败: error={}",
+            type(exc).__name__,
+        )
+        return
+    if not pending:
+        return
+    try:
+        facts = await ingress.settlement_facts(
+            protocol=protocol,
+            account_id=account_id,
+            group_id=group_id,
+            message_ids=pending,
+        )
+    except Exception as exc:
+        logger.warning(
+            "[KomariDecision] 输入窗口定案事实读取失败: error={}",
+            type(exc).__name__,
+        )
+        return
+    decisions: dict[str, ResolveAction] = {}
+    for message_id in pending:
+        action = settlement_action_for_fact(facts.get(message_id))
+        if action is not None:
+            decisions[message_id] = action
+    if not decisions:
+        return
+    if not admission(identity):
+        if on_revoked is not None:
+            on_revoked(identity, pending)
+        await ingress.revoke_unhanded_messages(identity=identity, message_ids=pending)
+        decisions = dict.fromkeys(pending, "remove")
+    with suppress(Exception):
+        await recent.settle(
+            protocol=protocol,
+            account_id=account_id,
+            group_id=group_id,
+            decisions=decisions,
+        )
 
 
 __all__ = [
@@ -507,6 +616,8 @@ __all__ = [
     "RecentRecord",
     "ResolveAction",
     "ScopeKeys",
-    "resolve_action_for_retention",
+    "SettlementIngress",
     "scope_keys",
+    "settle_recent_scope",
+    "settlement_action_for_fact",
 ]
