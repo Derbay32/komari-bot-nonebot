@@ -468,7 +468,7 @@ async def _world(
             proactive_reservation=cast("Any", world.reservation),
             decision_engine=harness.decision,
             dsh_chat=cast("Any", _RecordingDshChat()),
-            conversation_flush=cast("Any", world.conversation_buffer),
+            conversation_flush_getter=lambda: cast("Any", world.conversation_buffer),
         )
 
         memory_config = SimpleNamespace(
@@ -500,9 +500,7 @@ async def _world(
 
         monkeypatch.setattr(handler_module, "SUPERUSER", _not_superuser)
         monkeypatch.setattr(entry, "_get_or_build_handler", lambda: handler)
-        monkeypatch.setattr(
-            entry, "_build_send_reply", _recording_send_factory(world)
-        )
+        monkeypatch.setattr(entry, "_build_send_reply", _recording_send_factory(world))
         monkeypatch.setattr(entry, "user_ban_plugin", _BanPlugin(ban))
         monkeypatch.setattr(entry, "adjudicate", _admit_all)
         monkeypatch.setattr(entry, "get_config", lambda: chat_config)
@@ -1038,7 +1036,6 @@ async def test_group_revocation_prevents_late_handoff(
         # 群撤权发生在交接之前：持久裁决阻止迟到效果。
         admitted["value"] = False
         assert await first.claim_handoff("chat") is False
-
 
 
 async def test_dispatch_carrier_is_unavailable_without_framework_state(

@@ -79,9 +79,7 @@ class _RecentContext:
         del group_id
         self.messages.append(message)
 
-    async def get_buffer(
-        self, group_id: str, limit: int = 10
-    ) -> list[MessageSchema]:
+    async def get_buffer(self, group_id: str, limit: int = 10) -> list[MessageSchema]:
         del group_id, limit
         return list(self.messages)
 
@@ -291,7 +289,7 @@ def _handler(orchestrator: Any) -> Any:
         redis=_RecentContext(),
         hindsight_memory=FakeHindsightMemory(),
         proactive_reservation=_Reservation(),
-        conversation_flush=orchestrator,
+        conversation_flush_getter=lambda: orchestrator,
     )
 
 
@@ -328,9 +326,7 @@ def _delivered_reply(
     """构造一条已送达回复载荷，返回驱动后置动作的协程工厂。"""
     recorder = _FavorabilityRecorder()
     monkeypatch.setattr(mh, "user_data_plugin", recorder)
-    chat_result = import_module(
-        "komari_bot.plugins.komari_chat.services.chat_result"
-    )
+    chat_result = import_module("komari_bot.plugins.komari_chat.services.chat_result")
     from komari_bot.context.redis_store import MessageSchema as ContextMessage
 
     pending_reply = SimpleNamespace(

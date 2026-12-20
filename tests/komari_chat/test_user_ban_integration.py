@@ -137,7 +137,7 @@ async def test_chat_ban_stores_message_without_attempting_reply(
         proactive_reservation=NoopProactiveReservation(),
         decision_engine=NoopDecisionEngine(),
         dsh_chat=_NeverDshChat(),
-        conversation_flush=_Orchestrator(),
+        conversation_flush_getter=lambda: _Orchestrator(),
     )
     decisions: list[dict[str, object]] = []
 
@@ -149,9 +149,7 @@ async def test_chat_ban_stores_message_without_attempting_reply(
         "get_context_config",
         lambda: SimpleNamespace(bot_nickname="小鞠", bot_aliases=[]),
     )
-    monkeypatch.setattr(
-        message_handler_module, "get_config", lambda: SimpleNamespace()
-    )
+    monkeypatch.setattr(message_handler_module, "get_config", lambda: SimpleNamespace())
     monkeypatch.setattr(handler, "_log_decision", decisions.append)
 
     dispatch = _Dispatch()

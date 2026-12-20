@@ -143,6 +143,61 @@ async def test_get_orchestrator_caches_and_rebuilds_on_store_change() -> None:
     assert factory.created[1][0] is store_b.redis
 
 
+async def test_stop_closes_gate_before_awaiting_worker_cancellation() -> None:
+    cancel_started = asyncio.Event()
+    release_cancel = asyncio.Event()
+    started = asyncio.Event()
+
+    class _BlockingOrchestrator(_FakeOrchestrator):
+        async def run_forever(self) -> None:
+            self.started += 1
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancel_started.set()
+                await release_cancel.wait()
+                raise
+
+    created: list[tuple[object, _BlockingOrchestrator]] = []
+
+    def _factory(redis_client: object) -> ConversationFlushOrchestrator:
+        fake = _BlockingOrchestrator()
+        created.append((redis_client, fake))
+        return _as_orchestrator(fake)
+
+    current: list[Any] = [SimpleNamespace(redis=object())]
+    spawner = _TaskSpawner()
+    runtime = ConversationFlushRuntime(
+        context_store_getter=lambda: current[0],
+        orchestrator_factory=_factory,
+        create_task=spawner,
+    )
+
+    await runtime.start()
+    await started.wait()
+    assert len(created) == 1
+    first_fake = created[0][1]
+
+    stop_task = asyncio.create_task(runtime.stop())
+    await cancel_started.wait()
+
+    current[0] = SimpleNamespace(redis=object())
+    assert runtime.get_orchestrator() is None, (
+        "stop() 等待 worker 取消期间接缝必须已关闭，不得返回或重建编排器"
+    )
+    await asyncio.sleep(0)
+    assert runtime.get_orchestrator() is None
+    assert len(created) == 1, "关闭闸门必须先于等待取消生效，禁止重建"
+
+    release_cancel.set()
+    await stop_task
+
+    assert spawner.tasks[0].cancelled()
+    assert first_fake.flush_timeouts == [5.0]
+    assert len(created) == 1
+
+
 async def test_stop_closes_gate_before_flushing_and_reopen_rebuilds() -> None:
     observed_during_flush: list[object] = []
     runtime_box: list[ConversationFlushRuntime] = []

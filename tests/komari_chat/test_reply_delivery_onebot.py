@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import asyncio
 from importlib import import_module, util
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from nonebot.adapters.onebot.v11 import ActionFailed
 from nonebot.exception import NetworkError
+
+from komari_bot.plugins.komari_chat.services.reply_delivery_onebot import (
+    ReplyDeliveryRequest,
+)
 
 
 class _Bot:
@@ -37,8 +40,8 @@ def _onebot_module() -> Any:
     return import_module(module_name)
 
 
-def _request(*, reply_to_message_id: str | None = "message-1") -> SimpleNamespace:
-    return SimpleNamespace(
+def _request(*, reply_to_message_id: str | None = "message-1") -> ReplyDeliveryRequest:
+    return ReplyDeliveryRequest(
         group_id="114514",
         reply="回复正文",
         reply_to_message_id=reply_to_message_id,
@@ -157,9 +160,7 @@ async def test_success_without_platform_message_id_is_still_delivered() -> None:
     module = _onebot_module()
     bot = _Bot([{}])
 
-    result = await module.OneBotReplySender(bot)(
-        _request(reply_to_message_id=None)
-    )
+    result = await module.OneBotReplySender(bot)(_request(reply_to_message_id=None))
 
     assert result == module.ReplyDeliveryResult.delivered()
 
