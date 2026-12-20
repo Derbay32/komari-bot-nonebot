@@ -33,8 +33,8 @@ const MAX_TOOL_RESULT_CHARS = 64 * 1024
 const MAX_HISTORY_PAGES = 32
 const MAX_SOURCE_ID_CHARS = 256
 
-type Requirement = (typeof REQUIRED)[number]
-type SubmissionCode = 'history_required' | 'invalid_content' | 'already_completed'
+export type SummaryRequirement = (typeof REQUIRED)[number]
+export type SummarySubmissionCode = 'history_required' | 'invalid_content' | 'already_completed'
 
 export interface SummaryRequestData {
   readonly source_type: 'group_history'
@@ -348,25 +348,18 @@ function validateTopicArguments(args: Record<string, unknown>): Record<string, u
   return payload
 }
 
-interface SummarySubmissionResult {
+export interface SummarySubmissionResult {
   readonly [key: string]: JsonValue
   readonly summary_text: string
 }
 
-function parseSummaryResult(value: JsonValue): SummarySubmissionResult {
+export function parseSummaryResult(value: JsonValue): SummarySubmissionResult {
   if (!isPlainObject(value)) invalid()
   exactKeys(value, ['summary_text'])
   return { summary_text: stringValue(value.summary_text) }
 }
 
-const completion = new PresetCompletionContract<Requirement, SubmissionCode, SummarySubmissionResult>({
-  scopeLabel: 'komari-summary-preset-state',
-  required: REQUIRED,
-  rejectionCodes: ['history_required', 'invalid_content', 'already_completed'],
-  parseResult: parseSummaryResult,
-  allowPartialAccept: false,
-  requireAcceptedToComplete: true,
-})
+type SummaryCompletionContract = PresetCompletionContract<SummaryRequirement, SummarySubmissionCode, SummarySubmissionResult, Agent>
 
 function invalidArguments(): JsonValue {
   return { error: 'invalid_arguments' }
@@ -374,6 +367,7 @@ function invalidArguments(): JsonValue {
 
 async function invokeHistoryTool(
   ctx: Context,
+  completion: SummaryCompletionContract,
   agent: Agent,
   name: string,
   args: Record<string, unknown>,
@@ -383,7 +377,7 @@ async function invokeHistoryTool(
   try {
     descriptor = decodeDescriptor(raw)
   } catch (error) {
-    completion.failCallback(ctx.komariAgent, agent)
+    completion.failCallback(agent)
     throw error
   }
   if (descriptor === null) return invalidArguments()
@@ -397,7 +391,7 @@ async function invokeHistoryTool(
   while (true) {
     pageCount += 1
     if (pageCount > MAX_HISTORY_PAGES) {
-      completion.failCallback(ctx.komariAgent, agent)
+      completion.failCallback(agent)
       throw new Error('summary_history_page_limit')
     }
     const rawPage = await ctx.komariAgent.invokeBusinessCallback(
@@ -409,11 +403,11 @@ async function invokeHistoryTool(
     try {
       page = decodePage(rawPage)
     } catch (error) {
-      completion.failCallback(ctx.komariAgent, agent)
+      completion.failCallback(agent)
       throw error
     }
     if (page.generation !== descriptor.generation || page.offset !== offset) {
-      completion.failCallback(ctx.komariAgent, agent)
+      completion.failCallback(agent)
       throw new Error('summary_history_page_mismatch')
     }
     total = page.total
@@ -428,7 +422,7 @@ async function invokeHistoryTool(
     }
     if (exhausted || page.next_offset === null) break
     if (page.next_offset <= offset || page.next_offset > total) {
-      completion.failCallback(ctx.komariAgent, agent)
+      completion.failCallback(agent)
       throw new Error('summary_history_page_range')
     }
     offset = page.next_offset
@@ -470,7 +464,7 @@ async function invokeHistoryTool(
     if (Array.from(wrapped).length <= MAX_TOOL_RESULT_CHARS) return wrapped
     const removed = payloadRows.pop()
     if (removed === undefined) {
-      completion.failCallback(ctx.komariAgent, agent)
+      completion.failCallback(agent)
       throw new Error('summary_tool_result_too_large')
     }
     visibleChars -= Array.from(removed.rendered_line).length
@@ -479,6 +473,7 @@ async function invokeHistoryTool(
 
 function historyTool<const S extends ParameterSchemaSpec>(
   ctx: Context,
+  completion: SummaryCompletionContract,
   toolName: string,
   callbackName: string,
   description: string,
@@ -498,15 +493,24 @@ function historyTool<const S extends ParameterSchemaSpec>(
     },
     async execute(args, exec) {
       if (exec.agent === undefined) throw new Error('summary tool requires an agent')
-      completion.registerMissingRequirements(ctx.komariAgent, exec.agent)
+      completion.registerMissingRequirements(exec.agent)
       const sanitized = schema(args as unknown as Record<string, unknown>)
       if (sanitized === null) return invalidArguments()
-      return invokeHistoryTool(ctx, exec.agent, callbackName, sanitized)
+      return invokeHistoryTool(ctx, completion, exec.agent, callbackName, sanitized)
     },
   })
 }
 
 export function apply(ctx: Context): void {
+  const completion: SummaryCompletionContract = new PresetCompletionContract(ctx.komariAgent, {
+    scopeLabel: 'komari-summary-preset-state',
+    required: REQUIRED,
+    rejectionCodes: ['history_required', 'invalid_content', 'already_completed'],
+    parseResult: parseSummaryResult,
+    allowPartialAccept: false,
+    requireAcceptedToComplete: true,
+  })
+
   ctx.systemPrompt.section({
     name: 'komari-summary-security-boundary',
     order: 10,
@@ -516,7 +520,7 @@ export function apply(ctx: Context): void {
 
   ctx.on('agent/pre-step', async (payload, next) => {
     try {
-      completion.registerMissingRequirements(ctx.komariAgent, payload.agent)
+      completion.registerMissingRequirements(payload.agent)
     } catch {
       return { kind: 'reject' }
     }
@@ -525,6 +529,7 @@ export function apply(ctx: Context): void {
 
   ctx.tools.register(historyTool(
     ctx,
+    completion,
     FETCH_RECENT,
     'summary.fetch_recent',
     'Fetch the group messages nearest to the summary request. The business layer clamps count and scan limits and owns all metadata.',
@@ -537,6 +542,7 @@ export function apply(ctx: Context): void {
 
   ctx.tools.register(historyTool(
     ctx,
+    completion,
     FETCH_USER,
     'summary.fetch_user',
     'Fetch recent group messages matching a user id or display name. The business layer clamps count and scan limits.',
@@ -551,6 +557,7 @@ export function apply(ctx: Context): void {
 
   ctx.tools.register(historyTool(
     ctx,
+    completion,
     FETCH_TOPIC,
     'summary.fetch_topic',
     'Fetch recent group messages containing the topic keywords. The business layer clamps count and scan limits.',
@@ -574,7 +581,7 @@ export function apply(ctx: Context): void {
     },
     async execute(args, exec) {
       if (exec.agent === undefined) throw new Error('summary tool requires an agent')
-      completion.registerMissingRequirements(ctx.komariAgent, exec.agent)
+      completion.registerMissingRequirements(exec.agent)
       const rawArgs = args as unknown as Record<string, unknown>
       if (Buffer.byteLength(JSON.stringify({ ...rawArgs }), 'utf8') > MAX_FINAL_SUMMARY_CALLBACK_BYTES) {
         return {
@@ -592,10 +599,10 @@ export function apply(ctx: Context): void {
           { ...args } as unknown as { readonly [key: string]: JsonValue },
         )
       } catch (error) {
-        completion.failCallback(ctx.komariAgent, exec.agent)
+        completion.failCallback(exec.agent)
         throw error
       }
-      const receipt = completion.applyReceipt(ctx.komariAgent, exec.agent, raw)
+      const receipt = completion.applyReceipt(exec.agent, raw)
       if (receipt.accepted) exec.concludeTurn()
       return receipt as unknown as JsonValue
     },

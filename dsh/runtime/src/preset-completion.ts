@@ -4,8 +4,9 @@
  * Owns the closed four-key submission receipt envelope parser, per-agent
  * missing-requirement state with automatic scope disposal, missing-requirement
  * check registration, terminal callback failure reporting, and once-only task
- * completion gating. Presets supply only their declared requirements, allowed
- * rejection codes, result payload validator, and completion rules.
+ * completion gating. Presets supply only their host binding, declared
+ * requirements, allowed rejection codes, result payload validator, and
+ * completion rules.
  */
 import { isPlainObject, type JsonValue } from './protocol.js'
 import type { TaskPolicyFailure } from './task-policy.js'
@@ -61,6 +62,7 @@ export class PresetCompletionContract<
   Requirement extends string,
   Code extends string,
   Result extends { readonly [key: string]: JsonValue },
+  AgentHandle extends PresetAgentHandle = PresetAgentHandle,
 > {
   private readonly states = new Map<string, AgentCompletionState<Requirement>>()
   private readonly requiredList: readonly Requirement[]
@@ -71,7 +73,10 @@ export class PresetCompletionContract<
   private readonly requireAcceptedToComplete: boolean
   private readonly scopeLabel: string
 
-  constructor(options: PresetCompletionOptions<Requirement, Code, Result>) {
+  constructor(
+    private readonly host: PresetCompletionHost<AgentHandle>,
+    options: PresetCompletionOptions<Requirement, Code, Result>,
+  ) {
     this.scopeLabel = options.scopeLabel
     this.requiredList = [...options.required]
     this.requiredSet = new Set<string>(this.requiredList)
@@ -81,17 +86,35 @@ export class PresetCompletionContract<
     this.requireAcceptedToComplete = options.requireAcceptedToComplete
   }
 
-  applyReceipt<A extends PresetAgentHandle>(
-    host: PresetCompletionHost<A>,
-    agent: A,
+  getMissing(agent: AgentHandle): readonly Requirement[] {
+    return [...this.ensureState(agent).missing]
+  }
+
+  setMissing(agent: AgentHandle, missing: readonly Requirement[]): void {
+    this.ensureState(agent).missing = [...missing]
+  }
+
+  registerMissingRequirements(agent: AgentHandle): void {
+    try {
+      const state = this.ensureState(agent)
+      this.host.registerCompletionCheck(agent, () => state.missing)
+    } catch (error) {
+      this.failCallback(agent)
+      throw error
+    }
+  }
+
+  applyReceipt(
+    agent: AgentHandle,
     rawReceipt: JsonValue,
   ): SubmissionReceipt<Requirement, Code, Result> {
-    const state = this.ensureState(agent)
+    let state: AgentCompletionState<Requirement>
     let receipt: SubmissionReceipt<Requirement, Code, Result>
     try {
+      state = this.ensureState(agent)
       receipt = this.parseReceipt(rawReceipt)
     } catch (error) {
-      this.failCallback(host, agent)
+      this.failCallback(agent)
       throw error
     }
     state.missing = [...receipt.missing]
@@ -100,62 +123,18 @@ export class PresetCompletionContract<
       && (!this.requireAcceptedToComplete || receipt.accepted)
       && !state.completed
     ) {
-      host.complete(agent, receipt.result)
+      this.host.complete(agent, receipt.result)
       state.completed = true
     }
     return receipt
   }
 
-  getMissing(agent: PresetAgentHandle): readonly Requirement[] {
-    return [...this.ensureState(agent).missing]
-  }
-
-  setMissing(agent: PresetAgentHandle, missing: readonly Requirement[]): void {
-    this.ensureState(agent).missing = [...missing]
-  }
-
-  registerMissingRequirements<A extends PresetAgentHandle>(
-    host: PresetCompletionHost<A>,
-    agent: A,
-  ): void {
-    const state = this.ensureState(agent)
+  failCallback(agent: AgentHandle): void {
     try {
-      host.registerCompletionCheck(agent, () => state.missing)
-    } catch (error) {
-      this.failCallback(host, agent)
-      throw error
-    }
-  }
-
-  failCallback<A extends PresetAgentHandle>(
-    host: PresetCompletionHost<A>,
-    agent: A,
-  ): void {
-    try {
-      host.failTask(agent, 'callback_failed')
+      this.host.failTask(agent, 'callback_failed')
     } catch {
       // The original failure still propagates to the caller.
     }
-  }
-
-  private ensureState(agent: PresetAgentHandle): AgentCompletionState<Requirement> {
-    const id = String(agent.id)
-    let state = this.states.get(id)
-    if (state === undefined) {
-      state = {
-        missing: [...this.requiredList],
-        completed: false,
-        cleanupRegistered: false,
-      }
-      this.states.set(id, state)
-    }
-    if (!state.cleanupRegistered) {
-      state.cleanupRegistered = true
-      agent.ctx.effect(() => () => {
-        this.states.delete(id)
-      }, this.scopeLabel)
-    }
-    return state
   }
 
   parseReceipt(value: JsonValue): SubmissionReceipt<Requirement, Code, Result> {
@@ -208,5 +187,25 @@ export class PresetCompletionContract<
       missing,
       result,
     }
+  }
+
+  private ensureState(agent: AgentHandle): AgentCompletionState<Requirement> {
+    const id = String(agent.id)
+    let state = this.states.get(id)
+    if (state === undefined) {
+      state = {
+        missing: [...this.requiredList],
+        completed: false,
+        cleanupRegistered: false,
+      }
+      this.states.set(id, state)
+    }
+    if (!state.cleanupRegistered) {
+      state.cleanupRegistered = true
+      agent.ctx.effect(() => () => {
+        this.states.delete(id)
+      }, this.scopeLabel)
+    }
+    return state
   }
 }

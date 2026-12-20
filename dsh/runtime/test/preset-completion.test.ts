@@ -1,81 +1,120 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  parseChatResult,
+  REQUIRED as CHAT_REQUIRED,
+  type ChatRequirement,
+  type ChatSubmissionCode,
+  type ChatSubmissionResult,
+} from '../dist/chat-preset.js'
+import {
   PresetCompletionContract,
   type PresetAgentHandle,
   type PresetCompletionHost,
 } from '../dist/preset-completion.js'
-import { isPlainObject, type JsonValue } from '../dist/protocol.js'
+import type { JsonValue } from '../dist/protocol.js'
+import {
+  parseSummaryResult,
+  REQUIRED as SUMMARY_REQUIRED,
+  type SummaryRequirement,
+  type SummarySubmissionCode,
+  type SummarySubmissionResult,
+} from '../dist/summary.js'
 import type { TaskPolicyFailure } from '../dist/task-policy.js'
 
-type ChatRequirement = 'final_response' | 'record_favorability_delta'
-type ChatCode = 'invalid_content' | 'invalid_favorability' | 'already_completed'
-type ChatResult = {
-  readonly content: string
-  readonly favorability_delta: number
-  readonly favorability_reason: string
+interface FakeAgent extends PresetAgentHandle {
+  readonly id: string
+  readonly effectLabels: string[]
+  effectError?: Error
+  dispose(): void
 }
 
-type SummaryRequirement = 'history_read' | 'final_summary'
-type SummaryCode = 'history_required' | 'invalid_content' | 'already_completed'
-type SummaryResult = { readonly summary_text: string }
+function createFakeAgent(id: string): FakeAgent {
+  const cleanups: Array<() => void> = []
+  const effectLabels: string[] = []
+  const agent: FakeAgent = {
+    id,
+    effectLabels,
+    ctx: {
+      effect(execute: () => () => void, label?: string) {
+        if (agent.effectError !== undefined) throw agent.effectError
+        effectLabels.push(label ?? '')
+        cleanups.push(execute())
+      },
+    },
+    dispose() {
+      while (cleanups.length > 0) {
+        cleanups.pop()?.()
+      }
+    },
+  }
+  return agent
+}
 
-function parseChatResult(value: JsonValue): ChatResult {
-  if (!isPlainObject(value)) throw new Error('bad chat result')
-  const keys = Object.keys(value).sort()
-  if (
-    keys.length !== 3
-    || keys[0] !== 'content'
-    || keys[1] !== 'favorability_delta'
-    || keys[2] !== 'favorability_reason'
-  ) throw new Error('bad chat result')
-  if (
-    typeof value.content !== 'string'
-    || typeof value.favorability_delta !== 'number'
-    || !Number.isSafeInteger(value.favorability_delta)
-    || typeof value.favorability_reason !== 'string'
-  ) throw new Error('bad chat result')
+interface FakeHost extends PresetCompletionHost<FakeAgent> {
+  checkers: Map<string, () => readonly string[]>
+  completed: Array<{ readonly agentId: string; readonly result: { readonly [key: string]: JsonValue } }>
+  failures: Array<{ readonly agentId: string; readonly code: TaskPolicyFailure }>
+  registerError?: Error
+  completeError?: Error
+  failError?: Error
+}
+
+function createFakeHost(): FakeHost {
+  const checkers = new Map<string, () => readonly string[]>()
+  const completed: Array<{ readonly agentId: string; readonly result: { readonly [key: string]: JsonValue } }> = []
+  const failures: Array<{ readonly agentId: string; readonly code: TaskPolicyFailure }> = []
+  const host: FakeHost = {
+    checkers,
+    completed,
+    failures,
+    registerCompletionCheck(agent, checker) {
+      if (host.registerError !== undefined) throw host.registerError
+      checkers.set(agent.id, checker)
+    },
+    complete(agent, result) {
+      if (host.completeError !== undefined) throw host.completeError
+      completed.push({ agentId: agent.id, result })
+    },
+    failTask(agent, code) {
+      failures.push({ agentId: agent.id, code })
+      if (host.failError !== undefined) throw host.failError
+    },
+  }
+  return host
+}
+
+function createChatContract(host: FakeHost = createFakeHost()) {
   return {
-    content: value.content,
-    favorability_delta: value.favorability_delta,
-    favorability_reason: value.favorability_reason,
+    host,
+    contract: new PresetCompletionContract<ChatRequirement, ChatSubmissionCode, ChatSubmissionResult, FakeAgent>(host, {
+      scopeLabel: 'test-chat-state',
+      required: CHAT_REQUIRED,
+      rejectionCodes: ['invalid_content', 'invalid_favorability', 'already_completed'],
+      parseResult: parseChatResult,
+      allowPartialAccept: true,
+      requireAcceptedToComplete: false,
+    }),
   }
 }
 
-function parseSummaryResult(value: JsonValue): SummaryResult {
-  if (!isPlainObject(value)) throw new Error('bad summary result')
-  const keys = Object.keys(value)
-  if (keys.length !== 1 || keys[0] !== 'summary_text' || typeof value.summary_text !== 'string') {
-    throw new Error('bad summary result')
+function createSummaryContract(host: FakeHost = createFakeHost()) {
+  return {
+    host,
+    contract: new PresetCompletionContract<SummaryRequirement, SummarySubmissionCode, SummarySubmissionResult, FakeAgent>(host, {
+      scopeLabel: 'test-summary-state',
+      required: SUMMARY_REQUIRED,
+      rejectionCodes: ['history_required', 'invalid_content', 'already_completed'],
+      parseResult: parseSummaryResult,
+      allowPartialAccept: false,
+      requireAcceptedToComplete: true,
+    }),
   }
-  return { summary_text: value.summary_text }
-}
-
-function createChatContract() {
-  return new PresetCompletionContract<ChatRequirement, ChatCode, ChatResult>({
-    scopeLabel: 'test-chat-state',
-    required: ['final_response', 'record_favorability_delta'],
-    rejectionCodes: ['invalid_content', 'invalid_favorability', 'already_completed'],
-    parseResult: parseChatResult,
-    allowPartialAccept: true,
-    requireAcceptedToComplete: false,
-  })
-}
-
-function createSummaryContract() {
-  return new PresetCompletionContract<SummaryRequirement, SummaryCode, SummaryResult>({
-    scopeLabel: 'test-summary-state',
-    required: ['history_read', 'final_summary'],
-    rejectionCodes: ['history_required', 'invalid_content', 'already_completed'],
-    parseResult: parseSummaryResult,
-    allowPartialAccept: false,
-    requireAcceptedToComplete: true,
-  })
 }
 
 test('parseReceipt validates the closed four-key envelope, duplicate missing items, and acceptance invariants', () => {
-  const chat = createChatContract()
-  const summary = createSummaryContract()
+  const { contract: chat } = createChatContract()
+  const { contract: summary } = createSummaryContract()
 
   assert.deepEqual(
     chat.parseReceipt({
@@ -175,72 +214,12 @@ test('parseReceipt validates the closed four-key envelope, duplicate missing ite
   )
 })
 
-interface FakeAgent extends PresetAgentHandle {
-  readonly id: string
-  readonly effectLabels: string[]
-  dispose(): void
-}
-
-function createFakeAgent(id: string): FakeAgent {
-  const cleanups: Array<() => void> = []
-  const effectLabels: string[] = []
-  return {
-    id,
-    effectLabels,
-    ctx: {
-      effect(execute: () => () => void, label?: string) {
-        effectLabels.push(label ?? '')
-        cleanups.push(execute())
-      },
-    },
-    dispose() {
-      while (cleanups.length > 0) {
-        cleanups.pop()?.()
-      }
-    },
-  }
-}
-
-interface FakeHost extends PresetCompletionHost<FakeAgent> {
-  checkers: Map<string, () => readonly string[]>
-  completed: Array<{ readonly agentId: string; readonly result: { readonly [key: string]: JsonValue } }>
-  failures: Array<{ readonly agentId: string; readonly code: TaskPolicyFailure }>
-  registerError?: Error
-  completeError?: Error
-  failError?: Error
-}
-
-function createFakeHost(): FakeHost {
-  const checkers = new Map<string, () => readonly string[]>()
-  const completed: Array<{ readonly agentId: string; readonly result: { readonly [key: string]: JsonValue } }> = []
-  const failures: Array<{ readonly agentId: string; readonly code: TaskPolicyFailure }> = []
-  const host: FakeHost = {
-    checkers,
-    completed,
-    failures,
-    registerCompletionCheck(agent, checker) {
-      if (host.registerError !== undefined) throw host.registerError
-      checkers.set(agent.id, checker)
-    },
-    complete(agent, result) {
-      if (host.completeError !== undefined) throw host.completeError
-      completed.push({ agentId: agent.id, result })
-    },
-    failTask(agent, code) {
-      failures.push({ agentId: agent.id, code })
-      if (host.failError !== undefined) throw host.failError
-    },
-  }
-  return host
-}
-
 test('contract tracks per-agent missing requirements, registers cleanup once, and disposes with agent scope', () => {
-  const summary = createSummaryContract()
-  const host = createFakeHost()
+  const { contract: summary, host } = createSummaryContract()
   const agent = createFakeAgent('agent-1')
 
-  summary.registerMissingRequirements(host, agent)
-  summary.registerMissingRequirements(host, agent)
+  summary.registerMissingRequirements(agent)
+  summary.registerMissingRequirements(agent)
 
   assert.deepEqual(agent.effectLabels, ['test-summary-state'])
   assert.deepEqual(host.checkers.get('agent-1')?.(), ['history_read', 'final_summary'])
@@ -258,27 +237,34 @@ test('contract tracks per-agent missing requirements, registers cleanup once, an
 })
 
 test('registerMissingRequirements and failCallback mark terminal callback_failed without masking original errors', () => {
-  const chat = createChatContract()
-  const host = createFakeHost()
+  const { contract: chat, host } = createChatContract()
   const agent = createFakeAgent('agent-err')
   host.registerError = new Error('task_policy_missing')
   host.failError = new Error('unknown_task')
 
-  assert.throws(() => chat.registerMissingRequirements(host, agent), /task_policy_missing/)
+  assert.throws(() => chat.registerMissingRequirements(agent), /task_policy_missing/)
   assert.deepEqual(host.failures, [{ agentId: 'agent-err', code: 'callback_failed' }])
 
+  // Scope effect setup failure also marks callback_failed.
+  host.registerError = undefined
+  host.failError = undefined
+  const brokenScopeAgent = createFakeAgent('agent-broken-scope')
+  brokenScopeAgent.effectError = new Error('scope_disposed')
+  assert.throws(() => chat.registerMissingRequirements(brokenScopeAgent), /scope_disposed/)
+  assert.deepEqual(host.failures.at(-1), { agentId: 'agent-broken-scope', code: 'callback_failed' })
+
   // Direct failCallback swallows secondary host failure errors.
-  assert.doesNotThrow(() => chat.failCallback(host, agent))
-  assert.equal(host.failures.length, 2)
+  host.failError = new Error('unknown_task')
+  assert.doesNotThrow(() => chat.failCallback(agent))
+  assert.equal(host.failures.length, 3)
 })
 
 test('applyReceipt stages partial chat submissions and enforces once-only completion', () => {
-  const chat = createChatContract()
-  const host = createFakeHost()
+  const { contract: chat, host } = createChatContract()
   const agent = createFakeAgent('chat-agent')
-  chat.registerMissingRequirements(host, agent)
+  chat.registerMissingRequirements(agent)
 
-  const partial = chat.applyReceipt(host, agent, {
+  const partial = chat.applyReceipt(agent, {
     accepted: true,
     code: null,
     missing: ['record_favorability_delta'],
@@ -289,7 +275,7 @@ test('applyReceipt stages partial chat submissions and enforces once-only comple
   assert.deepEqual(host.checkers.get('chat-agent')?.(), ['record_favorability_delta'])
   assert.equal(host.completed.length, 0)
 
-  const completed = chat.applyReceipt(host, agent, {
+  const completed = chat.applyReceipt(agent, {
     accepted: true,
     code: null,
     missing: [],
@@ -307,7 +293,7 @@ test('applyReceipt stages partial chat submissions and enforces once-only comple
   }])
 
   // Duplicate submission after completion must never complete a second time.
-  const duplicate = chat.applyReceipt(host, agent, {
+  const duplicate = chat.applyReceipt(agent, {
     accepted: false,
     code: 'already_completed',
     missing: [],
@@ -320,15 +306,14 @@ test('applyReceipt stages partial chat submissions and enforces once-only comple
 })
 
 test('applyReceipt enforces accepted-plus-result completion for summary and isolates concurrent agents', () => {
-  const summary = createSummaryContract()
-  const host = createFakeHost()
+  const { contract: summary, host } = createSummaryContract()
   const agentA = createFakeAgent('summary-a')
   const agentB = createFakeAgent('summary-b')
-  summary.registerMissingRequirements(host, agentA)
-  summary.registerMissingRequirements(host, agentB)
+  summary.registerMissingRequirements(agentA)
+  summary.registerMissingRequirements(agentB)
 
   // Rejected receipt with non-null result must not complete when requireAcceptedToComplete is true.
-  summary.applyReceipt(host, agentA, {
+  summary.applyReceipt(agentA, {
     accepted: false,
     code: 'already_completed',
     missing: ['final_summary'],
@@ -339,13 +324,13 @@ test('applyReceipt enforces accepted-plus-result completion for summary and isol
   assert.deepEqual(summary.getMissing(agentB), ['history_read', 'final_summary'])
 
   // Accepted receipt with non-null result completes agentA once without affecting agentB.
-  summary.applyReceipt(host, agentA, {
+  summary.applyReceipt(agentA, {
     accepted: true,
     code: null,
     missing: [],
     result: { summary_text: 'final summary A' },
   })
-  summary.applyReceipt(host, agentA, {
+  summary.applyReceipt(agentA, {
     accepted: true,
     code: null,
     missing: [],
@@ -359,14 +344,13 @@ test('applyReceipt enforces accepted-plus-result completion for summary and isol
 })
 
 test('applyReceipt marks terminal callback_failed and preserves state on malformed receipts', () => {
-  const summary = createSummaryContract()
-  const host = createFakeHost()
+  const { contract: summary, host } = createSummaryContract()
   const agent = createFakeAgent('summary-bad')
-  summary.registerMissingRequirements(host, agent)
+  summary.registerMissingRequirements(agent)
   summary.setMissing(agent, ['final_summary'])
 
   assert.throws(
-    () => summary.applyReceipt(host, agent, {
+    () => summary.applyReceipt(agent, {
       accepted: true,
       code: null,
       missing: [],
@@ -380,13 +364,12 @@ test('applyReceipt marks terminal callback_failed and preserves state on malform
 })
 
 test('applyReceipt does not latch completed if host.complete throws', () => {
-  const chat = createChatContract()
-  const host = createFakeHost()
+  const { contract: chat, host } = createChatContract()
   const agent = createFakeAgent('chat-throw')
   host.completeError = new Error('result_too_large')
 
   assert.throws(
-    () => chat.applyReceipt(host, agent, {
+    () => chat.applyReceipt(agent, {
       accepted: true,
       code: null,
       missing: [],
@@ -396,7 +379,7 @@ test('applyReceipt does not latch completed if host.complete throws', () => {
   )
 
   host.completeError = undefined
-  chat.applyReceipt(host, agent, {
+  chat.applyReceipt(agent, {
     accepted: true,
     code: null,
     missing: [],
@@ -406,17 +389,16 @@ test('applyReceipt does not latch completed if host.complete throws', () => {
 })
 
 test('applyReceipt honors requireAcceptedToComplete when a non-null result arrives on a rejected receipt', () => {
-  const chat = createChatContract()
-  const host = createFakeHost()
+  const { contract: chat, host } = createChatContract()
   const agent = createFakeAgent('chat-non-accepted-result')
 
-  chat.applyReceipt(host, agent, {
+  chat.applyReceipt(agent, {
     accepted: false,
     code: 'already_completed',
     missing: [],
     result: { content: 'recovered', favorability_delta: 0, favorability_reason: 'ok' },
   })
-  chat.applyReceipt(host, agent, {
+  chat.applyReceipt(agent, {
     accepted: false,
     code: 'already_completed',
     missing: [],

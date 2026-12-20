@@ -4,8 +4,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AddressInfo } from 'node:net'
 import type { PatchOptions } from '@deepseek-ai/cordis-plugin-include'
+import type {
+  ChatRequirement,
+  ChatSubmissionCode,
+  ChatSubmissionResult,
+} from '../dist/chat-preset.js'
 import type { SubmissionReceipt } from '../dist/preset-completion.js'
 import type { JsonValue } from '../dist/protocol.js'
+import type {
+  SummaryRequirement,
+  SummarySubmissionCode,
+  SummarySubmissionResult,
+} from '../dist/summary.js'
 import { fixturePresetPatches } from '../dist/test-fixtures.js'
 
 export interface ModelRequestRecord {
@@ -367,17 +377,8 @@ export interface SummaryFetchCall {
   readonly data: Record<string, unknown>
 }
 
-type SummaryRequirement = 'history_read' | 'final_summary'
-type SummaryRejectionCode = 'history_required' | 'invalid_content' | 'already_completed'
-type SummarySubmissionResult = {
-  readonly [key: string]: JsonValue
-  readonly summary_text: string
-}
-type SummaryReceipt = SubmissionReceipt<SummaryRequirement, SummaryRejectionCode, SummarySubmissionResult>
-
-type ChatRequirement = 'final_response' | 'record_favorability_delta'
-type ChatRejectionCode = 'invalid_content' | 'invalid_favorability' | 'already_completed'
-type ChatReceipt = SubmissionReceipt<ChatRequirement, ChatRejectionCode, ChatSubmissionResult>
+type SummaryReceipt = SubmissionReceipt<SummaryRequirement, SummarySubmissionCode, SummarySubmissionResult>
+type ChatReceipt = SubmissionReceipt<ChatRequirement, ChatSubmissionCode, ChatSubmissionResult>
 
 function acceptedReceipt<
   Requirement extends string,
@@ -519,12 +520,7 @@ export function summarySendFrame(
   }
 }
 
-export interface ChatSubmissionResult {
-  readonly [key: string]: JsonValue
-  readonly content: string
-  readonly favorability_delta: number
-  readonly favorability_reason: string
-}
+export type { ChatSubmissionResult }
 
 export class ChatCallbackSimulator {
   content: string | undefined

@@ -23,17 +23,17 @@ const FINAL_RESPONSE = 'final_response'
 const FAVORABILITY = 'record_favorability_delta'
 const REQUIRED = [FINAL_RESPONSE, FAVORABILITY] as const
 
-type Requirement = (typeof REQUIRED)[number]
-type SubmissionCode = 'invalid_content' | 'invalid_favorability' | 'already_completed'
+export type ChatRequirement = (typeof REQUIRED)[number]
+export type ChatSubmissionCode = 'invalid_content' | 'invalid_favorability' | 'already_completed'
 
-interface ChatSubmissionResult {
+export interface ChatSubmissionResult {
   readonly [key: string]: JsonValue
   readonly content: string
   readonly favorability_delta: number
   readonly favorability_reason: string
 }
 
-function parseChatResult(value: JsonValue): ChatSubmissionResult {
+export function parseChatResult(value: JsonValue): ChatSubmissionResult {
   if (!isPlainObject(value)) throw new Error('invalid_submission_receipt')
   const resultKeys = Object.keys(value).sort()
   if (
@@ -55,14 +55,7 @@ function parseChatResult(value: JsonValue): ChatSubmissionResult {
   }
 }
 
-const completion = new PresetCompletionContract<Requirement, SubmissionCode, ChatSubmissionResult>({
-  scopeLabel: 'komari-chat-preset-state',
-  required: REQUIRED,
-  rejectionCodes: ['invalid_content', 'invalid_favorability', 'already_completed'],
-  parseResult: parseChatResult,
-  allowPartialAccept: true,
-  requireAcceptedToComplete: false,
-})
+type ChatCompletionContract = PresetCompletionContract<ChatRequirement, ChatSubmissionCode, ChatSubmissionResult, Agent>
 
 const queryToolsRegistered = new WeakSet<Agent>()
 
@@ -80,7 +73,33 @@ function registerFrozenQueryTools(ctx: Context, agent: Agent): void {
   queryToolsRegistered.add(agent)
 }
 
+async function submitChatCallback(
+  ctx: Context,
+  completion: ChatCompletionContract,
+  exec: { readonly agent?: Agent; concludeTurn(): void },
+  callbackName: 'chat.submit_final_response' | 'chat.submit_favorability',
+  args: { readonly [key: string]: JsonValue },
+): Promise<JsonValue> {
+  if (exec.agent === undefined) throw new Error('chat tool requires an agent')
+  completion.registerMissingRequirements(exec.agent)
+  const receipt = completion.applyReceipt(
+    exec.agent,
+    await ctx.komariAgent.invokeBusinessCallback(exec.agent, callbackName, args),
+  )
+  if (receipt.result !== null) exec.concludeTurn()
+  return receipt as unknown as JsonValue
+}
+
 export function apply(ctx: Context): void {
+  const completion: ChatCompletionContract = new PresetCompletionContract(ctx.komariAgent, {
+    scopeLabel: 'komari-chat-preset-state',
+    required: REQUIRED,
+    rejectionCodes: ['invalid_content', 'invalid_favorability', 'already_completed'],
+    parseResult: parseChatResult,
+    allowPartialAccept: true,
+    requireAcceptedToComplete: false,
+  })
+
   ctx.systemPrompt.section({
     name: 'komari-chat-security-boundary',
     order: 10,
@@ -95,7 +114,7 @@ export function apply(ctx: Context): void {
     try {
       registerFrozenQueryTools(ctx, payload.agent)
     } catch (error) {
-      completion.failCallback(ctx.komariAgent, payload.agent)
+      completion.failCallback(payload.agent)
       throw error
     }
     return undefined
@@ -106,9 +125,9 @@ export function apply(ctx: Context): void {
   ctx.on('agent/pre-step', async (payload, next) => {
     try {
       registerFrozenQueryTools(ctx, payload.agent)
-      completion.registerMissingRequirements(ctx.komariAgent, payload.agent)
+      completion.registerMissingRequirements(payload.agent)
     } catch {
-      completion.failCallback(ctx.komariAgent, payload.agent)
+      completion.failCallback(payload.agent)
       return { kind: 'reject' }
     }
     return next()
@@ -124,20 +143,8 @@ export function apply(ctx: Context): void {
       schema: { type: 'json' },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
-    async execute(args, exec) {
-      if (exec.agent === undefined) throw new Error('chat tool requires an agent')
-      completion.registerMissingRequirements(ctx.komariAgent, exec.agent)
-      const receipt = completion.applyReceipt(
-        ctx.komariAgent,
-        exec.agent,
-        await ctx.komariAgent.invokeBusinessCallback(
-          exec.agent,
-          'chat.submit_final_response',
-          { ...args },
-        ),
-      )
-      if (receipt.result !== null) exec.concludeTurn()
-      return receipt as unknown as JsonValue
+    execute(args, exec) {
+      return submitChatCallback(ctx, completion, exec, 'chat.submit_final_response', { ...args })
     },
   }))
 
@@ -152,20 +159,8 @@ export function apply(ctx: Context): void {
       schema: { type: 'json' },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
-    async execute(args, exec) {
-      if (exec.agent === undefined) throw new Error('chat tool requires an agent')
-      completion.registerMissingRequirements(ctx.komariAgent, exec.agent)
-      const receipt = completion.applyReceipt(
-        ctx.komariAgent,
-        exec.agent,
-        await ctx.komariAgent.invokeBusinessCallback(
-          exec.agent,
-          'chat.submit_favorability',
-          { ...args },
-        ),
-      )
-      if (receipt.result !== null) exec.concludeTurn()
-      return receipt as unknown as JsonValue
+    execute(args, exec) {
+      return submitChatCallback(ctx, completion, exec, 'chat.submit_favorability', { ...args })
     },
   }))
 }
