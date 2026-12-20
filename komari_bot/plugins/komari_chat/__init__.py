@@ -3,7 +3,6 @@
 import asyncio
 import uuid
 from collections.abc import Callable, Coroutine
-from contextlib import suppress
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -48,12 +47,10 @@ from .handlers.message_handler import (
     PendingReply,
     ReplyFailureInfo,
 )
-from .services import conversation_runtime
 from .services.admission_gate import effect_business_admitted
-from .services.conversation_flush import ConversationFlushOrchestrator
-from .services.conversation_segment_store import (
-    SEGMENT_SHUTDOWN_TIMEOUT_SECONDS,
-    ConversationSegmentStore,
+from .services.conversation_flush import (
+    get_conversation_flush_orchestrator,
+    get_conversation_flush_runtime,
 )
 from .services.proactive_reservation import ProactiveReservationService
 from .services.reply_delivery_onebot import (
@@ -71,18 +68,6 @@ __plugin_meta__ = PluginMetadata(
 matcher = on_message(rule=group_message_rule(), priority=10, block=False)
 
 _handler: MessageHandler | None = None
-
-
-class _ConversationFlushState:
-    """记忆对话片段刷盘编排器的进程内生命周期状态（单一写入点）。"""
-
-    def __init__(self) -> None:
-        self.orchestrator: ConversationFlushOrchestrator | None = None
-        self.components: tuple[Any, ...] | None = None
-        self.worker_task: asyncio.Task[None] | None = None
-
-
-_conversation_flush_state = _ConversationFlushState()
 
 
 def _resolve_runtime_components() -> tuple[Any, Any, Any] | None:
@@ -125,86 +110,24 @@ def _get_or_build_handler() -> MessageHandler | None:
         hindsight_memory=hindsight_memory,
         proactive_reservation=ProactiveReservationService(redis.redis),
         decision_engine=decision_engine,
+        conversation_flush_getter=get_conversation_flush_orchestrator,
     )
     return _handler
 
 
-def get_conversation_flush_orchestrator() -> ConversationFlushOrchestrator | None:
-    """构建/复用记忆对话片段刷盘编排器（顶层窄接缝，未就绪返回 None）。
-
-    只依赖 ``komari_context`` 持有的 Redis 客户端，不新建连接、不读取聊天
-    配置；上下文 Redis 未就绪时安静返回 ``None``。已进入关闭流程时同样返回
-    ``None`` 且不再重新构建：关闭竞态中的送达承诺因此转为重试，而不是写入
-    一个已经收束的实例。
-    """
-    if conversation_runtime.conversation_flush_closing():
-        return None
-    context_store = context_plugin.get_context_store()
-    if context_store is None:
-        return None
-    state = _conversation_flush_state
-    components = (context_store,)
-    if state.orchestrator is None or state.components != components:
-        redis_client = getattr(context_store, "redis", None)
-        if redis_client is None:
-            return None
-        state.orchestrator = ConversationFlushOrchestrator(
-            store=ConversationSegmentStore(redis_client),
-        )
-        state.components = components
-    conversation_runtime.set_conversation_flush_orchestrator(state.orchestrator)
-    return state.orchestrator
+async def _start_conversation_flush_runtime() -> None:
+    """生命周期启动钩子：开启新周期并启动进程级刷盘运行时。"""
+    await get_conversation_flush_runtime().start()
 
 
-async def _conversation_flush_worker() -> None:
-    """记忆对话片段后台刷盘循环（固定扫描节奏 + 追加即时唤醒）。"""
-    while True:
-        orchestrator = get_conversation_flush_orchestrator()
-        if orchestrator is None:
-            # 上下文 Redis 未就绪或正在关闭：安静等待，不报错也不抢跑刷盘。
-            await asyncio.sleep(5)
-            continue
-        try:
-            await orchestrator.run_forever()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("[KomariChat] 记忆对话片段刷盘循环失败")
-            await asyncio.sleep(5)
-
-
-async def _start_conversation_flush_worker() -> None:
-    """启动单进程记忆对话片段刷盘任务（并清除上一轮关闭标记）。"""
-    conversation_runtime.mark_conversation_flush_open()
-    state = _conversation_flush_state
-    if state.worker_task is None or state.worker_task.done():
-        state.worker_task = asyncio.create_task(_conversation_flush_worker())
-
-
-async def _stop_conversation_flush_worker() -> None:
-    """先停止常规循环，再在预算内强制封口并尽力刷盘。"""
-    state = _conversation_flush_state
-    task = state.worker_task
-    state.worker_task = None
-    if task is not None:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
-
-    orchestrator = state.orchestrator
-    state.orchestrator = None
-    state.components = None
-    conversation_runtime.clear_conversation_flush_orchestrator()
-    if orchestrator is None:
-        return
-    await orchestrator.shutdown_flush(
-        timeout_seconds=SEGMENT_SHUTDOWN_TIMEOUT_SECONDS
-    )
+async def _stop_conversation_flush_runtime() -> None:
+    """生命周期关闭钩子：停止循环、关闭接缝并在预算内尽力刷盘。"""
+    await get_conversation_flush_runtime().stop()
 
 
 driver = get_driver()
-driver.on_startup(_start_conversation_flush_worker)
-driver.on_shutdown(_stop_conversation_flush_worker)
+driver.on_startup(_start_conversation_flush_runtime)
+driver.on_shutdown(_stop_conversation_flush_runtime)
 
 
 async def _send_face_reaction(bot: Bot, event: GroupMessageEvent) -> None:

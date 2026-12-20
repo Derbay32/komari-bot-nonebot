@@ -38,15 +38,14 @@ from komari_bot.onebot import (
 )
 from komari_bot.plugins.komari_context import (
     MessageSchema,
-    RecentContextStore,
     get_context_config,
 )
 
 from ..services.admission_gate import effect_business_admitted
 from ..services.chat_result import ReplyResult
 from ..services.config_interface import get_config
+from ..services.conversation_flush import get_conversation_flush_orchestrator
 from ..services.conversation_ingest import build_reference_excerpt
-from ..services.conversation_runtime import get_conversation_flush_orchestrator
 from ..services.dsh_chat_service import (
     DshChatError,
     DshChatService,
@@ -71,18 +70,13 @@ require("character_binding")
 from komari_bot.plugins import user_data as user_data_plugin
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
 
-    from komari_bot.plugins.komari_memory import (
-        HindsightMemoryService,
-        HindsightRecallSession,
-    )
+    from komari_bot.plugins.komari_memory import HindsightRecallSession
 
-    from ..services.conversation_flush import ConversationFlushOrchestrator
-    from ..services.proactive_reservation import (
-        ProactiveLease,
-        ProactiveReservationService,
-    )
+    from ..services.dsh_chat_service import ChatConfigLike
 
 AttemptReplyReason = Literal["platform_summon", "required", "optional"]
 ReplyAction = Literal[
@@ -95,6 +89,137 @@ ReplyAction = Literal[
     "memory_failed",
 ]
 ReplyTriggeredCallback = Callable[[], Coroutine[Any, Any, None]]
+
+
+class RecentContextStoreProtocol(Protocol):
+    """近期上下文存储最小契约：写入、读取与失败通知冷却所需的 Redis 客户端。"""
+
+    @property
+    def redis(self) -> object: ...
+
+    async def push_message(
+        self,
+        group_id: str,
+        message: MessageSchema,
+    ) -> None: ...
+
+    async def get_buffer(
+        self,
+        group_id: str,
+        limit: int = ...,
+    ) -> list[MessageSchema]: ...
+
+
+class HindsightRecallSessionProtocol(Protocol):
+    """任务级记忆会话最小契约（召回 + 动态目标指纹）。"""
+
+    @property
+    def target_fingerprint(self) -> str: ...
+
+    async def recall(self, query: str) -> object: ...
+
+
+class HindsightSessionContextProtocol(Protocol):
+    """``open_session()`` 返回的任务会话异步上下文管理器契约。"""
+
+    async def __aenter__(self) -> HindsightRecallSessionProtocol: ...
+
+    async def __aexit__(
+        self,
+        exc_type: object,
+        exc: object,
+        tb: object,
+        /,
+    ) -> bool | None: ...
+
+
+class HindsightMemoryProtocol(Protocol):
+    """Hindsight 服务最小契约：只调用 ``open_session()``。"""
+
+    def open_session(
+        self,
+        *,
+        expected_target_fingerprint: str | None = None,
+    ) -> HindsightSessionContextProtocol: ...
+
+
+class ProactiveLeaseProtocol(Protocol):
+    """主动回复预占租约最小契约（async with + 送达确认）。"""
+
+    async def __aenter__(self) -> ProactiveLeaseProtocol: ...  # noqa: PYI034
+
+    async def __aexit__(
+        self,
+        exc_type: object,
+        exc: object,
+        tb: object,
+        /,
+    ) -> bool | None: ...
+
+    async def confirm(self) -> None: ...
+
+
+class ProactiveReservationProtocol(Protocol):
+    """主动回复预占服务最小契约：只调用 ``reserve()``。"""
+
+    async def reserve(
+        self,
+        group_id: str,
+        reservation_id: str,
+    ) -> ProactiveLeaseProtocol | ReservationDenied: ...
+
+
+class DshChatServiceProtocol(Protocol):
+    """回复生成服务最小契约：与生产 ``DshChatService.generate`` 同形。"""
+
+    async def generate(
+        self,
+        *,
+        message: MessageSchema,
+        recent_messages: Sequence[MessageSchema],
+        reply_context: ReplyContext | None,
+        recall_session: HindsightRecallSession,
+        request_trace_id: str,
+        config: ChatConfigLike,
+        bot_nickname: str,
+        caller_is_superuser: bool = False,
+        image_urls: Sequence[str] | None = None,
+    ) -> ReplyResult: ...
+
+
+class ConversationFlushOrchestratorProtocol(Protocol):
+    """群对话片段刷盘编排器最小契约：两条入缓冲写入。"""
+
+    async def append_group_message(
+        self,
+        *,
+        group_id: str,
+        message_id: str,
+        user_id: str,
+        nickname: str | None,
+        body: str,
+        timestamp: float,
+        image_present: bool = False,
+        image_description: str | None = None,
+        references: Sequence[str] = (),
+        reference_excerpt: str | None = None,
+    ) -> bool: ...
+
+    async def append_assistant_reply(
+        self,
+        *,
+        group_id: str,
+        trigger_message_id: str,
+        body: str,
+        timestamp: float,
+        role_name: str | None = None,
+        references: Sequence[str] = (),
+    ) -> bool: ...
+
+
+ConversationFlushGetter = Callable[
+    [], ConversationFlushOrchestratorProtocol | None
+]
 
 
 @dataclass(frozen=True)
@@ -226,18 +351,20 @@ class MessageHandler:
 
     def __init__(
         self,
-        redis: RecentContextStore,
-        hindsight_memory: HindsightMemoryService,
-        proactive_reservation: ProactiveReservationService,
+        redis: RecentContextStoreProtocol,
+        hindsight_memory: HindsightMemoryProtocol,
+        proactive_reservation: ProactiveReservationProtocol,
         decision_engine: DecisionEngineProtocol,
-        dsh_chat: DshChatService | None = None,
-        conversation_flush: ConversationFlushOrchestrator | None = None,
+        dsh_chat: DshChatServiceProtocol | None = None,
+        conversation_flush: ConversationFlushOrchestratorProtocol | None = None,
+        conversation_flush_getter: ConversationFlushGetter | None = None,
     ) -> None:
         """初始化消息处理器。
 
-        ``conversation_flush`` 是可选的记忆对话片段刷盘编排器：生产运行时
-        留空并按当前进程登记惰性回落 ``get_conversation_flush_orchestrator()``，
-        集成测试可注入真实编排器干净串联完整链路。
+        ``conversation_flush`` 是可选的记忆对话片段刷盘编排器；
+        ``conversation_flush_getter`` 是可选惰性回落接缝，生产入口显式传入
+        进程级 getter，未提供时回落到模块级 ``get_conversation_flush_orchestrator()``；
+        集成测试可注入真实编排器或轻量替身干净串联完整链路。
         """
         self.redis = redis
         self.hindsight_memory = hindsight_memory
@@ -246,6 +373,7 @@ class MessageHandler:
         self.proactive_reservation = proactive_reservation
         self.dsh_chat = dsh_chat or DshChatService()
         self._conversation_flush = conversation_flush
+        self._conversation_flush_getter = conversation_flush_getter
 
     @staticmethod
     def _safe_round(value: float | None) -> float | None:
@@ -867,11 +995,16 @@ class MessageHandler:
             )
             return False
 
-    def _conversation_orchestrator(self) -> ConversationFlushOrchestrator | None:
-        """返回注入的编排器；未注入时回落本进程当前登记的实例。"""
+    def _conversation_orchestrator(
+        self,
+    ) -> ConversationFlushOrchestratorProtocol | None:
+        """返回注入的编排器；未注入时回落注入的 getter 或本进程默认接缝。"""
         injected = getattr(self, "_conversation_flush", None)
         if injected is not None:
-            return injected
+            return cast("ConversationFlushOrchestratorProtocol", injected)
+        getter = getattr(self, "_conversation_flush_getter", None)
+        if getter is not None:
+            return cast("ConversationFlushGetter", getter)()
         return get_conversation_flush_orchestrator()
 
     @staticmethod
@@ -1163,7 +1296,7 @@ class MessageHandler:
         request_trace_id: str,
         bot_nickname: str | None = None,
         caller_is_superuser: bool = False,
-        recall_session: HindsightRecallSession | None = None,
+        recall_session: HindsightRecallSessionProtocol | None = None,
     ) -> ReplyResult:
         """Run the read/generate core with a supplied task memory session.
 
@@ -1210,7 +1343,7 @@ class MessageHandler:
         reply_context_requested: bool,
         reply_context_refetched: bool,
         request_trace_id: str,
-        recall_session: HindsightRecallSession,
+        recall_session: HindsightRecallSessionProtocol,
         bot_nickname: str | None = None,
         caller_is_superuser: bool = False,
     ) -> ReplyResult:
@@ -1248,7 +1381,7 @@ class MessageHandler:
                 message=message,
                 recent_messages=recent_messages,
                 reply_context=reply_context,
-                recall_session=recall_session,
+                recall_session=cast("HindsightRecallSession", recall_session),
                 request_trace_id=request_trace_id,
                 config=get_config(),
                 bot_nickname=resolved_bot_nickname,
@@ -1273,7 +1406,7 @@ class MessageHandler:
         reply_context_refetched: bool,
         force_reply: bool,
         reason: AttemptReplyReason,
-        recall_session: HindsightRecallSession,
+        recall_session: HindsightRecallSessionProtocol,
         store_current: bool,
         bot_self_id: str,
         adapter_name: str,
@@ -1294,7 +1427,7 @@ class MessageHandler:
         """
         config = get_config()
         request_trace_id = f"chat-{message.message_id}"
-        lease: ProactiveLease | None = None
+        lease: ProactiveLeaseProtocol | None = None
 
         if not force_reply:
             if not config.proactive_enabled:
@@ -1392,7 +1525,7 @@ class MessageHandler:
         reply_context_refetched: bool,
         force_reply: bool,
         reason: AttemptReplyReason,
-        recall_session: HindsightRecallSession,
+        recall_session: HindsightRecallSessionProtocol,
         store_current: bool,
         bot_self_id: str,
         adapter_name: str,
@@ -1541,7 +1674,7 @@ class MessageHandler:
         pending_reply: PendingReply,
         *,
         stored: bool,
-        lease: ProactiveLease | None,
+        lease: ProactiveLeaseProtocol | None,
         send_reply: ReplySendCallback,
     ) -> tuple[PendingReply | None, bool, ReplyFailureInfo | None]:
         """同步直发一次回复，并在送达后尽力执行三项后置动作。
@@ -1594,7 +1727,7 @@ class MessageHandler:
         self,
         pending_reply: PendingReply,
         *,
-        lease: ProactiveLease | None,
+        lease: ProactiveLeaseProtocol | None,
         platform_message_id: str | None,
     ) -> None:
         """按固定顺序在本次请求内尽力执行三项后置动作。
