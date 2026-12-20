@@ -99,10 +99,6 @@ class _FakePromptStorage:
     async def fetch_async(self, resource_id: str) -> StoredPrompt | None:
         return self._to_stored(resource_id)
 
-    async def update_if_unchanged_async(self, **_kwargs: object) -> None:
-        # 自动同步视为冲突：不写库，由调用方重读
-        return None
-
     async def replace_if_revision_async(
         self,
         *,

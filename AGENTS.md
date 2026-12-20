@@ -71,6 +71,7 @@ komari-bot/
 │   ├── config/                           # 强类型配置与 Prompt 存储共享件（加载器依赖 NoneBot 运行时）
 │   │   ├── embedding_config.py           #   Embedding dotenv 启动配置与调优参数合并
 │   │   ├── typed_config.py               #   强类型配置/Prompt 表基类、注册表、安全加载器
+│   │   ├── single_row_storage.py         #   单行修订强类型表共享持久化深模块
 │   │   ├── prompt_storage.py             #   Prompt 强类型表与运行时加载
 │   │   └── redis_config.py               #   Redis 共享配置 Schema
 │   ├── management/                       # 管理 API 与审计共享件（依赖 FastAPI）
