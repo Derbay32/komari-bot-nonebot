@@ -20,20 +20,24 @@
 1. 从 [Release](https://github.com/derbay32/komari-bot-nonebot/releases) 中下载部署包，解压
 2. 配置 `.env.example` 中的设置，设定 PostgreSQL 与 Redis 的连接方式，并将 `.env.example` 重命名为 `.env`
 3. 使用 `docker-compose` 部署机器人，命令:
+
 ```bash
 docker compose up -d
 ```
-或者你使用 `podman-compose`: 
+
+或者你使用 `podman-compose`:
+
 ```bash
 podman compose up -d
 ```
+
 4. 使用任意 nonebot 支持的 onebot v11 驱动器连接到这个机器人。
 5. 部署本项目配套的 [Komari Bot Console](https://github.com/Derbay32/komari-bot-console)，并连接到该项目的管理端点。
 6. 在配置页面设置模型配置，并放行你需要让机器人发言的群。
 
 升级前必须核对目标版本的迁移要求。
 配置开关整合要求停机升级。
-环境变量改名与升级影响见[配置开关决策](<docs/adr/0018-business-capability-switches.md#升级影响>)。
+环境变量改名与升级影响见[配置开关决策](docs/adr/0018-business-capability-switches.md#升级影响)。
 
 ## 文档
 
@@ -64,7 +68,7 @@ podman compose up -d
 
 ## 许可
 
-本项目遵循 MIT 许可证。
+本项目遵循 MITNC-1.0 许可证。
 
 ## 致谢
 
