@@ -217,9 +217,7 @@ class ConversationFlushOrchestratorProtocol(Protocol):
     ) -> bool: ...
 
 
-ConversationFlushGetter = Callable[
-    [], ConversationFlushOrchestratorProtocol | None
-]
+ConversationFlushGetter = Callable[[], ConversationFlushOrchestratorProtocol | None]
 
 
 @dataclass(frozen=True)
@@ -333,14 +331,30 @@ class _ReplyAttempt:
         return f"chat-{self.message.message_id}"
 
 
-_TerminalRetention = Literal[
-    "skip",
-    "low_value",
-    "store_or_drop",
-    "always",
-    "memory_candidate",
-    "memory_candidate_if_unstored",
-]
+@dataclass(frozen=True, slots=True)
+class _InboundContext:
+    """一次入站消息的冻结上下文（非送达终态收束共享入参）。"""
+
+    bot: Bot
+    event: GroupMessageEvent
+    message: MessageSchema
+    request: DecisionRequest
+    result: DecisionResult
+
+
+_TerminalRetention = Literal["none", "low_value", "normal"]
+
+
+def _candidate_retention(
+    *,
+    memory_candidate: bool,
+    stored: bool = False,
+    log_drop: bool = False,
+) -> _TerminalRetention:
+    """把候选/已存储布尔事实归约为三种具体保留动作。"""
+    if memory_candidate:
+        return "none" if stored else "normal"
+    return "low_value" if log_drop else "none"
 
 
 def _to_image_diagnostic(
@@ -391,15 +405,15 @@ class MessageHandler:
         proactive_reservation: ProactiveReservationProtocol,
         decision_engine: DecisionEngineProtocol,
         dsh_chat: DshChatServiceProtocol | None = None,
-        conversation_flush: ConversationFlushOrchestratorProtocol | None = None,
-        conversation_flush_getter: ConversationFlushGetter | None = None,
+        conversation_flush_getter: ConversationFlushGetter = (
+            get_conversation_flush_orchestrator
+        ),
     ) -> None:
         """初始化消息处理器。
 
-        ``conversation_flush`` 是可选的记忆对话片段刷盘编排器；
-        ``conversation_flush_getter`` 是可选惰性回落接缝，生产入口显式传入
-        进程级 getter，未提供时回落到模块级 ``get_conversation_flush_orchestrator()``；
-        集成测试可注入真实编排器或轻量替身干净串联完整链路。
+        ``conversation_flush_getter`` 是唯一的记忆对话片段刷盘编排器惰性接缝，
+        生产入口显式传入进程级 getter；集成测试注入返回真实编排器或轻量替身的
+        getter 干净串联完整链路。
         """
         self.redis = redis
         self.hindsight_memory = hindsight_memory
@@ -407,7 +421,6 @@ class MessageHandler:
         self.decision_engine = decision_engine
         self.proactive_reservation = proactive_reservation
         self.dsh_chat = dsh_chat or DshChatService()
-        self._conversation_flush = conversation_flush
         self._conversation_flush_getter = conversation_flush_getter
 
     @staticmethod
@@ -690,6 +703,13 @@ class MessageHandler:
             logger.error("[KomariChat] 判定评估边界异常，放弃本次分发")
             return None
         memory_candidate = result.memory_candidate is True
+        inbound = _InboundContext(
+            bot=bot,
+            event=event,
+            message=message,
+            request=request,
+            result=result,
+        )
 
         if result.status == "filtered":
             logger.debug(
@@ -697,11 +717,7 @@ class MessageHandler:
                 result.reason_code,
             )
             await self._finish_without_delivery(
-                bot=bot,
-                event=event,
-                message=message,
-                request=request,
-                result=result,
+                inbound,
                 reply_action="not_replied",
                 retention="low_value",
             )
@@ -715,26 +731,18 @@ class MessageHandler:
                 result.reason_code,
             )
             await self._finish_without_delivery(
-                bot=bot,
-                event=event,
-                message=message,
-                request=request,
-                result=result,
+                inbound,
                 reply_action="not_replied",
-                retention="skip",
+                retention="none",
             )
             return None
 
         if result.status == "failed":
             # 技术失败不默认回复；原消息继续既有保存处理，也不逐条刷群提示。
             await self._finish_without_delivery(
-                bot=bot,
-                event=event,
-                message=message,
-                request=request,
-                result=result,
+                inbound,
                 reply_action="decision_unavailable",
-                retention="always",
+                retention="normal",
             )
             # TSK-188：判定技术失败只提交一次既有共享私聊诊断（``group_text=None``
             # 表示不逐条刷群）。资格与重复事实由判定引擎的持久行拥有；设置/投递
@@ -753,7 +761,7 @@ class MessageHandler:
             notify_superusers = False
             chat_enabled = False
             try:
-                notify_superusers = bool(get_context_config().error_notify_enabled)
+                notify_superusers = self._read_error_notify_enabled()
                 chat_enabled = bool(get_config().chat_enabled)
             except Exception:
                 # 读取失败只静默私聊诊断（不打印原始异常，避免泄漏运行环境细节）。
@@ -782,13 +790,12 @@ class MessageHandler:
 
         if result.route != "chat":
             await self._finish_without_delivery(
-                bot=bot,
-                event=event,
-                message=message,
-                request=request,
-                result=result,
+                inbound,
                 reply_action="not_replied",
-                retention="store_or_drop",
+                retention=_candidate_retention(
+                    memory_candidate=memory_candidate,
+                    log_drop=True,
+                ),
                 memory_candidate=memory_candidate,
                 append_buffer=True,
             )
@@ -798,13 +805,12 @@ class MessageHandler:
             # 聊天封禁仍允许分类、合格原文保存与入群对话缓冲，但禁止回复
             # 生成与交接（ADR-0025 §3）。
             await self._finish_without_delivery(
-                bot=bot,
-                event=event,
-                message=message,
-                request=request,
-                result=result,
+                inbound,
                 reply_action="blocked_by_user_ban",
-                retention="store_or_drop",
+                retention=_candidate_retention(
+                    memory_candidate=memory_candidate,
+                    log_drop=True,
+                ),
                 memory_candidate=memory_candidate,
                 append_buffer=True,
             )
@@ -842,13 +848,9 @@ class MessageHandler:
         if not effect_business_admitted(group_id=message.group_id):
             # 交接成功后、任何记忆会话/生成效果前复核当前群业务准入。
             await self._finish_without_delivery(
-                bot=bot,
-                event=event,
-                message=message,
-                request=request,
-                result=result,
+                inbound,
                 reply_action="generation_failed",
-                retention="memory_candidate",
+                retention=_candidate_retention(memory_candidate=memory_candidate),
                 reason=reason,
                 memory_candidate=memory_candidate,
             )
@@ -873,13 +875,9 @@ class MessageHandler:
             # 会话/召回可用性失败沿用既有固定失败通知边界；此刻尚未贴出
             # 生成中表情，因此只可能有私聊诊断，绝不补发群内错误文本。
             await self._finish_without_delivery(
-                bot=bot,
-                event=event,
-                message=message,
-                request=request,
-                result=result,
+                inbound,
                 reply_action="memory_failed",
-                retention="memory_candidate",
+                retention=_candidate_retention(memory_candidate=memory_candidate),
                 reason=reason,
                 memory_candidate=memory_candidate,
                 conversation_buffer_appended=buffer_appended,
@@ -943,16 +941,14 @@ class MessageHandler:
             )
 
         await self._finish_without_delivery(
-            bot=bot,
-            event=event,
-            message=message,
-            request=request,
-            result=result,
+            inbound,
             reply_action="generation_failed",
-            retention="memory_candidate_if_unstored",
+            retention=_candidate_retention(
+                memory_candidate=memory_candidate,
+                stored=stored,
+            ),
             reason=reason,
             memory_candidate=memory_candidate,
-            stored=stored,
             conversation_buffer_appended=buffer_appended,
             failure=failure,
         )
@@ -960,42 +956,33 @@ class MessageHandler:
 
     async def _finish_without_delivery(
         self,
+        inbound: _InboundContext,
         *,
-        bot: Bot,
-        event: GroupMessageEvent,
-        message: MessageSchema,
-        request: DecisionRequest,
-        result: DecisionResult,
         reply_action: ReplyAction,
         retention: _TerminalRetention,
         reason: AttemptReplyReason | None = None,
         memory_candidate: bool = False,
-        stored: bool = False,
         append_buffer: bool = False,
         conversation_buffer_appended: bool | None = None,
         memory_failure_reason: str | None = None,
         failure: ReplyFailureInfo | None = None,
     ) -> None:
         """统一收束非送达终态：保留策略 → 缓冲写入 → 判定日志 → 可选失败善后。"""
+        message = inbound.message
         match retention:
             case "low_value":
                 await self._handle_low_value(message)
-            case "skip":
+            case "none":
                 pass
-            case "always":
+            case "normal":
                 await self._handle_normal_message(message)
-            case "store_or_drop":
-                await self._store_or_drop(message, memory_candidate=memory_candidate)
-            case "memory_candidate":
-                if memory_candidate:
-                    await self._handle_normal_message(message)
-            case "memory_candidate_if_unstored":
-                if memory_candidate and not stored:
-                    await self._handle_normal_message(message)
         if append_buffer:
+            if conversation_buffer_appended is not None:
+                msg = "append_buffer 不得覆盖已计算的 conversation_buffer_appended"
+                raise ValueError(msg)
             conversation_buffer_appended = await self._append_conversation_message(
                 message,
-                request,
+                inbound.request,
                 memory_candidate=memory_candidate,
             )
         self._log_decision(
@@ -1003,7 +990,7 @@ class MessageHandler:
                 group_id=message.group_id,
                 user_id=message.user_id,
                 message_id=message.message_id,
-                result=result,
+                result=inbound.result,
                 reply_action=reply_action,
                 reason=reason,
                 memory_failure_reason=memory_failure_reason,
@@ -1012,8 +999,8 @@ class MessageHandler:
         )
         if failure is not None:
             await self.report_reply_failure(
-                bot=bot,
-                event=event,
+                bot=inbound.bot,
+                event=inbound.event,
                 failure=failure,
                 reason=reason,
             )
@@ -1070,12 +1057,8 @@ class MessageHandler:
     def _conversation_orchestrator(
         self,
     ) -> ConversationFlushOrchestratorProtocol | None:
-        """返回注入的编排器；未注入时回落注入的 getter 或本进程默认接缝。"""
-        if self._conversation_flush is not None:
-            return self._conversation_flush
-        if self._conversation_flush_getter is not None:
-            return self._conversation_flush_getter()
-        return get_conversation_flush_orchestrator()
+        """返回注入的编排器；接缝未配置或正在关闭时安静返回 ``None``。"""
+        return self._conversation_flush_getter()
 
     @staticmethod
     def _attempt_reason(
@@ -1086,18 +1069,6 @@ class MessageHandler:
         if request.platform_summoned:
             return "platform_summon"
         return "required" if result.force_reply else "optional"
-
-    async def _store_or_drop(
-        self,
-        message: MessageSchema,
-        *,
-        memory_candidate: bool,
-    ) -> None:
-        """按原始保留用途保存合格原文，否则丢弃。"""
-        if memory_candidate:
-            await self._handle_normal_message(message)
-            return
-        await self._handle_low_value(message)
 
     async def _handle_low_value(self, message: MessageSchema) -> None:
         """处理低价值消息（直接丢弃，不存储）。"""
@@ -1150,6 +1121,11 @@ class MessageHandler:
         except Exception:
             logger.debug("[KomariChat] 表情反应任务执行失败", exc_info=True)
 
+    @staticmethod
+    def _read_error_notify_enabled() -> bool:
+        """读取当前生效的 SUPERUSER 失败通知开关（每次通知前实时读取）。"""
+        return bool(get_context_config().error_notify_enabled)
+
     def _build_failure_notifier(self) -> GroupTaskFailureNotifier:
         return GroupTaskFailureNotifier(
             cooldown=RedisFailureNotificationCooldown(cast("Any", self.redis.redis)),
@@ -1201,7 +1177,7 @@ class MessageHandler:
         任务取消（CancelledError）继续向上传播，不吞没。
         """
         try:
-            notify_superusers = get_context_config().error_notify_enabled
+            notify_superusers = self._read_error_notify_enabled()
         except Exception:
             logger.exception(
                 "[KomariChat] 回复失败通知配置读取失败，静默 SUPERUSER 私聊"
@@ -1288,7 +1264,7 @@ class MessageHandler:
             diagnostic = _to_image_diagnostic(summary)
             if diagnostic is None:
                 return
-            notify_superusers = get_context_config().error_notify_enabled
+            notify_superusers = self._read_error_notify_enabled()
         except Exception:
             logger.error("[KomariChat] 图片失败汇总配置/映射失败，静默 SUPERUSER 私聊")
             return
@@ -1833,8 +1809,7 @@ class MessageHandler:
                 content=pending_reply.reply,
                 timestamp=pending_reply.reply_timestamp,
                 message_id=(
-                    platform_message_id
-                    or f"bot_{pending_reply.message.message_id}"
+                    platform_message_id or f"bot_{pending_reply.message.message_id}"
                 ),
                 is_bot=True,
             )

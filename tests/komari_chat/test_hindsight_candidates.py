@@ -90,9 +90,7 @@ class _Redis:
         self.pushed.append(message)
         self.buffer.append(message)
 
-    async def get_buffer(
-        self, group_id: str, limit: int = 10
-    ) -> list[MessageSchema]:
+    async def get_buffer(self, group_id: str, limit: int = 10) -> list[MessageSchema]:
         del group_id, limit
         return list(self.buffer)
 
@@ -294,7 +292,9 @@ class _RecordingLogger:
     def __init__(self) -> None:
         self.records: list[tuple[str, str]] = []
 
-    def _record(self, level: str, message: str, *args: object, **kwargs: object) -> None:
+    def _record(
+        self, level: str, message: str, *args: object, **kwargs: object
+    ) -> None:
         del kwargs
         rendered = message.format(*args) if args else message
         self.records.append((level, rendered))
@@ -332,7 +332,7 @@ def _handler(
         proactive_reservation=_Reservation(),
         decision_engine=decision_engine or NoopDecisionEngine(),
         dsh_chat=dsh_chat or mh.DshChatService(),
-        conversation_flush=orchestrator,
+        conversation_flush_getter=lambda: orchestrator,
     )
 
 
@@ -888,7 +888,9 @@ async def test_session_unavailable_aborts_reply_but_message_still_buffered(
     assert decisions[-1]["memory_failure_reason"] == "bank_unavailable"
 
 
-async def test_debug_dry_run_never_writes_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_debug_dry_run_never_writes_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _wire_entry(monkeypatch)
     memory = FakeHindsightMemory()
     orchestrator = _RecordingOrchestrator()
@@ -1135,9 +1137,7 @@ async def test_end_to_end_restricted_group_never_reaches_hindsight(
 
     assert e2e.backend.retain_calls == []
     assert await e2e.store.sealed_groups() == ()
-    assert [diagnostic.code for diagnostic in e2e.diagnostics] == [
-        "admission_revoked"
-    ]
+    assert [diagnostic.code for diagnostic in e2e.diagnostics] == ["admission_revoked"]
 
 
 async def test_end_to_end_in_segment_reference_is_rendered_as_reply_target(
@@ -1464,9 +1464,7 @@ async def test_real_engine_retention_matrix_drives_buffer_ingestion(
         memory = FakeHindsightMemory()
         redis = _Redis()
         orchestrator = _RecordingOrchestrator()
-        handler = _real_handler(
-            engine, memory, orchestrator=orchestrator, redis=redis
-        )
+        handler = _real_handler(engine, memory, orchestrator=orchestrator, redis=redis)
         request = _request(message_id=f"matrix-{reply}-{retention}-{random_value}")
         dispatch = DecisionDispatch(request)
 
@@ -1500,9 +1498,7 @@ async def test_real_engine_duplicate_event_has_no_second_buffer_entry(
     memory = FakeHindsightMemory()
     redacted = _Redis()
     orchestrator = _RecordingOrchestrator()
-    handler = _real_handler(
-        engine, memory, orchestrator=orchestrator, redis=redacted
-    )
+    handler = _real_handler(engine, memory, orchestrator=orchestrator, redis=redacted)
     event = _Event(message_id="dup-1")
     first = DecisionDispatch(_request(message_id="dup-1"))
     await handler.process_message(

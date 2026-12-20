@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from komari_bot.context.redis_store import MessageSchema
     from komari_bot.decision.engine_protocol import DecisionEngineProtocol
     from komari_bot.plugins.komari_chat.handlers.message_handler import (
-        ConversationFlushOrchestratorProtocol,
+        ConversationFlushGetter,
         DshChatServiceProtocol,
         ProactiveReservationProtocol,
     )
@@ -134,7 +134,7 @@ def _build_handler(
     proactive_reservation: ProactiveReservationProtocol | None = None,
     decision_engine: DecisionEngineProtocol | None = None,
     dsh_chat: DshChatServiceProtocol | None = None,
-    conversation_flush: ConversationFlushOrchestratorProtocol | None = None,
+    conversation_flush_getter: ConversationFlushGetter | None = None,
 ) -> MessageHandler:
     return build_handler(
         redis=_FakeRedisManager(redis or _FakeRedis()),
@@ -142,7 +142,7 @@ def _build_handler(
         proactive_reservation=proactive_reservation,
         decision_engine=decision_engine,
         dsh_chat=dsh_chat,
-        conversation_flush=conversation_flush,
+        conversation_flush_getter=conversation_flush_getter,
     )
 
 
@@ -707,7 +707,7 @@ async def test_process_message_success_with_image_failures_notifies_once(
     handler = _build_handler(
         decision_engine=wired.engine,
         dsh_chat=service,
-        conversation_flush=_Orchestrator(),
+        conversation_flush_getter=lambda: _Orchestrator(),
     )
 
     bot = _FakeBot()

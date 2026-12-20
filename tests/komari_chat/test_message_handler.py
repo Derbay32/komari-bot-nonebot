@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from datetime import UTC, datetime
+from datetime import datetime
 from importlib import import_module
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -16,12 +16,9 @@ from komari_bot.context.redis_store import MessageSchema
 from komari_bot.decision.dispatch import DecisionDispatch
 from komari_bot.decision.jev import (
     BusinessRoute,
-    DecisionMessage,
     DecisionReason,
-    DecisionRequest,
     DecisionResult,
     DecisionStatus,
-    EventIdentity,
     ReplyEligibility,
 )
 from komari_bot.plugins.komari_chat.handlers.message_handler import (
@@ -41,6 +38,14 @@ from komari_bot.plugins.komari_chat.services.image_failure import (
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
 from komari_bot.plugins.komari_chat.services.reply_delivery_onebot import (
     ReplyDeliveryResult,
+)
+from tests.komari_chat.handler_test_support import (
+    ScriptedDecisionEngine,
+    chat_result,
+    make_decision_request,
+)
+from tests.komari_chat.handler_test_support import (
+    build_handler as build_shared_handler,
 )
 
 if TYPE_CHECKING:
@@ -144,7 +149,7 @@ class _FakeDshChat:
         )
         if self.error is not None:
             raise self.error
-        return ReplyResult(
+        return chat_result(
             content=self.content,
             favorability_delta=self.delta,
             favorability_reason=self.reason,
@@ -313,50 +318,6 @@ def _build_reply(
     )
 
 
-class _ScriptedDecisionEngine:
-    """Deterministic decision engine driven by one prepared result."""
-
-    def __init__(
-        self,
-        result: DecisionResult,
-        *,
-        evaluate_error: BaseException | None = None,
-        handoff_allowed: bool = True,
-    ) -> None:
-        self.result = result
-        self.evaluate_error = evaluate_error
-        self.handoff_allowed = handoff_allowed
-        self.evaluate_calls = 0
-        self.handoff_routes: list[str] = []
-
-    async def evaluate(self, request: DecisionRequest) -> DecisionResult:
-        del request
-        self.evaluate_calls += 1
-        if self.evaluate_error is not None:
-            raise self.evaluate_error
-        return self.result
-
-    async def claim_handoff(
-        self,
-        request: DecisionRequest,
-        result: DecisionResult,
-        route: str,
-    ) -> bool:
-        del request, result
-        self.handoff_routes.append(route)
-        return self.handoff_allowed
-
-    async def observe_delivered(
-        self,
-        message: DecisionMessage,
-        *,
-        protocol: str,
-        account_id: str,
-        received_at: datetime,
-    ) -> None:
-        del message, protocol, account_id, received_at
-
-
 def _decision_result(
     *,
     route: BusinessRoute = "chat",
@@ -382,31 +343,6 @@ def _decision_result(
             retain_recent if retain_recent is not None else memory_candidate
         ),
         memory_candidate=memory_candidate,
-    )
-
-
-_EVENT_TIME = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
-
-
-def _decision_request_for(event: _FakeEvent) -> DecisionRequest:
-    return DecisionRequest(
-        event=EventIdentity(
-            protocol="onebot_v11",
-            account_id="bot-1",
-            group_id=event.group_id,
-            message_id=event.message_id,
-        ),
-        target=DecisionMessage(
-            message_id=event.message_id,
-            group_id=event.group_id,
-            sender_id=event.user_id,
-            text=event.text,
-            timestamp=_EVENT_TIME,
-            display_name=event.nickname,
-        ),
-        received_at=_EVENT_TIME,
-        dispatch_id=f"dispatch-{event.message_id}",
-        real_platform_at=event.platform_summoned,
     )
 
 
@@ -447,25 +383,18 @@ def _build_handler(
     reservation: _FakeProactiveReservation | None = None,
     dsh_chat: _FakeDshChat | None = None,
     orchestrator: _RecordingOrchestrator | None = None,
-    handoff_allowed: bool = True,
 ) -> MessageHandler:
-    return MessageHandler(
+    return build_shared_handler(
         redis=redis if redis is not None else _FakeRedisForDebug(),
-        hindsight_memory=(
-            memory if memory is not None else FakeHindsightMemory()
-        ),
+        hindsight_memory=(memory if memory is not None else FakeHindsightMemory()),
         proactive_reservation=(
-            reservation
-            if reservation is not None
-            else _FakeProactiveReservation()
+            reservation if reservation is not None else _FakeProactiveReservation()
         ),
-        decision_engine=_ScriptedDecisionEngine(
+        decision_engine=ScriptedDecisionEngine(
             result if result is not None else _decision_result(),
-            handoff_allowed=handoff_allowed,
         ),
         dsh_chat=dsh_chat if dsh_chat is not None else _FakeDshChat(),
-        conversation_flush=orchestrator,
-        conversation_flush_getter=lambda: None,
+        conversation_flush_getter=lambda: orchestrator,
     )
 
 
@@ -492,7 +421,17 @@ async def _process_message(
     reply_allowed: bool = True,
     bot: _FakeBot | None = None,
 ) -> PendingReply | None:
-    dispatch = DecisionDispatch(_decision_request_for(event))
+    dispatch = DecisionDispatch(
+        make_decision_request(
+            group_id=event.group_id,
+            message_id=event.message_id,
+            user_id=event.user_id,
+            text=event.text,
+            display_name=event.nickname,
+            dispatch_id=f"dispatch-{event.message_id}",
+            real_platform_at=event.platform_summoned,
+        )
+    )
     return await handler.process_message(
         cast("Bot", bot if bot is not None else _FakeBot()),
         cast("GroupMessageEvent", event),
@@ -1213,9 +1152,7 @@ class _SendRecorder:
         self.quiet_drop = quiet_drop
         self.calls: list[object] = []
 
-    async def __call__(
-        self, pending_reply: PendingReply
-    ) -> ReplyDeliveryResult | None:
+    async def __call__(self, pending_reply: PendingReply) -> ReplyDeliveryResult | None:
         self.calls.append(pending_reply)
         if self.quiet_drop:
             return None
@@ -1248,9 +1185,7 @@ def test_generate_debug_reply_skips_all_side_effects(
     async def _forbidden_adjust(*_args: object, **_kwargs: object) -> object:
         raise _DebugFavorabilityWriteError
 
-    monkeypatch.setattr(
-        user_data_module, "adjust_user_favorability", _forbidden_adjust
-    )
+    monkeypatch.setattr(user_data_module, "adjust_user_favorability", _forbidden_adjust)
 
     # 注入必要的全局配置
     _patch_both_configs(
@@ -1283,7 +1218,6 @@ def test_generate_debug_reply_skips_all_side_effects(
     assert memory.recall_calls == []  # fake service owns recall in this seam test
 
 
-
 def test_generate_debug_reply_projects_partial_image_summary_without_effects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1314,9 +1248,7 @@ def test_generate_debug_reply_projects_partial_image_summary_without_effects(
     async def _forbidden_adjust(*_args: object, **_kwargs: object) -> object:
         raise _DebugFavorabilityWriteError
 
-    monkeypatch.setattr(
-        user_data_module, "adjust_user_favorability", _forbidden_adjust
-    )
+    monkeypatch.setattr(user_data_module, "adjust_user_favorability", _forbidden_adjust)
 
     built_notifiers: list[object] = []
 
@@ -1514,6 +1446,7 @@ def test_process_message_defers_side_effects_until_delivery(
     assert len(redis.pushed_messages) == 1
     assert redis.pushed_messages[0].message_id == "msg-normal-1"
 
+
 def test_proactive_generation_and_send_share_one_lease_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1566,9 +1499,7 @@ def test_proactive_generation_and_send_share_one_lease_scope(
         observed["confirmed_before_send"] = lease.confirmed
         return ReplyDeliveryResult.delivered("platform-proactive")
 
-    pending_reply = asyncio.run(
-        _process_message(handler, event, send_reply=_send)
-    )
+    pending_reply = asyncio.run(_process_message(handler, event, send_reply=_send))
 
     assert pending_reply is not None
     assert pending_reply.reply == "主动回复"
@@ -1646,9 +1577,7 @@ def test_process_message_gracefully_handles_favorability_read_failure(
     handler = _build_handler(
         redis=redis,
         dsh_chat=_FakeDshChat(
-            error=message_handler_module._FavorabilityReadError(
-                "好感度服务不可用"
-            )
+            error=message_handler_module._FavorabilityReadError("好感度服务不可用")
         ),
     )
     _patch_both_configs(monkeypatch, lambda: _chat_memory_stub(bot_nickname="小鞠"))
@@ -2043,9 +1972,7 @@ def test_send_failure_releases_proactive_lease_and_reports_deliver_stage(
 
     assert len(send.calls) == 1
     assert pending_reply is None
-    assert [message.message_id for message in redis.pushed_messages] == [
-        "message-lost"
-    ]
+    assert [message.message_id for message in redis.pushed_messages] == ["message-lost"]
     assert len(failures.failures) == 1
     failure = failures.failures[0]
     assert failure.stage == "deliver"
@@ -2095,9 +2022,7 @@ def test_send_failure_skips_favorability_and_reply_history(
     send = _SendRecorder(state="not_delivered", error_type="TimeoutError")
     failures = _record_failures(monkeypatch, handler)
 
-    pending_reply = asyncio.run(
-        _process_message(handler, event, send_reply=send)
-    )
+    pending_reply = asyncio.run(_process_message(handler, event, send_reply=send))
 
     assert pending_reply is None
     assert len(failures.failures) == 1
@@ -2152,9 +2077,7 @@ def test_pre_send_admission_denial_quietly_drops_without_actions(
     send = _SendRecorder(quiet_drop=True)
     failures = _record_failures(monkeypatch, handler)
 
-    pending_reply = asyncio.run(
-        _process_message(handler, event, send_reply=send)
-    )
+    pending_reply = asyncio.run(_process_message(handler, event, send_reply=send))
 
     assert len(send.calls) == 1
     assert pending_reply is None
@@ -2357,9 +2280,7 @@ def test_post_action_segment_and_observe_failures_are_isolated(
         msg = "判定观测失败"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(
-        _decision_module(), "observe_delivered_reply", _failing_observe
-    )
+    monkeypatch.setattr(_decision_module(), "observe_delivered_reply", _failing_observe)
     send = _SendRecorder(platform_message_id="platform-8")
 
     pending_reply = asyncio.run(_run_post_action_attempt(handler, send=send))
@@ -2375,9 +2296,7 @@ def test_proactive_confirm_failure_does_not_block_other_post_actions(
     """预占确认失败只记日志：好感度与回复历史仍然尽力完成。"""
     redis = _FakeRedisForDebug()
     orchestrator = _RecordingOrchestrator()
-    reservation_svc = _FakeProactiveReservation(
-        confirm_error=RuntimeError("确认失败")
-    )
+    reservation_svc = _FakeProactiveReservation(confirm_error=RuntimeError("确认失败"))
     handler = _make_post_action_handler(
         monkeypatch,
         redis=redis,
@@ -2419,9 +2338,7 @@ def test_read_buffers_failure_returns_failure_with_reaction_sent_false(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """read_buffers阶段异常→ failure.reaction_sent=False。"""
-    redis = _FakeRedisForDebug(
-        get_buffer_error=RuntimeError("Redis 读缓冲失败")
-    )
+    redis = _FakeRedisForDebug(get_buffer_error=RuntimeError("Redis 读缓冲失败"))
     handler = _build_handler(redis=redis, memory=FakeHindsightMemory())
     _patch_both_configs(
         monkeypatch,

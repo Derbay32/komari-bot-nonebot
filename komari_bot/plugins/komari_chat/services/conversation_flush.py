@@ -533,14 +533,16 @@ class ConversationFlushRuntime:
             Callable[[Coroutine[Any, Any, None]], asyncio.Task[None]] | None
         ) = None,
     ) -> None:
-        self._context_store_getter = context_store_getter or _default_context_store_getter
+        self._context_store_getter = (
+            context_store_getter or _default_context_store_getter
+        )
         self._orchestrator_factory = (
             orchestrator_factory or _default_orchestrator_factory
         )
         self._sleep: Callable[[float], Awaitable[object]] = sleep or asyncio.sleep
-        self._create_task: Callable[
-            [Coroutine[Any, Any, None]], asyncio.Task[None]
-        ] = create_task or asyncio.create_task
+        self._create_task: Callable[[Coroutine[Any, Any, None]], asyncio.Task[None]] = (
+            create_task or asyncio.create_task
+        )
         self._orchestrator: ConversationFlushOrchestrator | None = None
         self._components: tuple[Any, ...] | None = None
         self._closing = False
@@ -549,13 +551,6 @@ class ConversationFlushRuntime:
     def mark_open(self) -> None:
         """新启动周期开始：清除上一轮关闭标记，允许接缝重新构建编排器。"""
         self._closing = False
-
-    def reset(self) -> None:
-        """清空缓存状态（测试隔离与显式重置；运行中的 worker 须先 ``stop()``）。"""
-        self._orchestrator = None
-        self._components = None
-        self._closing = False
-        self._worker_task = None
 
     def get_orchestrator(self) -> ConversationFlushOrchestrator | None:
         """构建/复用编排器；未就绪或正在关闭时安静返回 ``None``。"""
@@ -596,18 +591,17 @@ class ConversationFlushRuntime:
             self._worker_task = self._create_task(self._worker_loop())
 
     async def stop(self) -> None:
-        """先停止常规循环，立即关闭接缝，再在预算内强制封口并尽力刷盘。"""
+        """立即关闭接缝、停止常规循环，再在预算内强制封口并尽力刷盘。"""
         task = self._worker_task
         self._worker_task = None
+        self._closing = True
+        orchestrator = self._orchestrator
+        self._orchestrator = None
+        self._components = None
         if task is not None:
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
-
-        orchestrator = self._orchestrator
-        self._orchestrator = None
-        self._components = None
-        self._closing = True
         if orchestrator is None:
             return
         await orchestrator.shutdown_flush(

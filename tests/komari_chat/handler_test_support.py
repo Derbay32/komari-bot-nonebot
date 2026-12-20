@@ -8,6 +8,7 @@ suites can construct real ``MessageHandler`` instances instead of bypassing
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -26,7 +27,6 @@ if TYPE_CHECKING:
     from komari_bot.decision.engine_protocol import DecisionEngineProtocol
     from komari_bot.plugins.komari_chat.handlers.message_handler import (
         ConversationFlushGetter,
-        ConversationFlushOrchestratorProtocol,
         DshChatServiceProtocol,
         HindsightMemoryProtocol,
         ProactiveLeaseProtocol,
@@ -158,7 +158,6 @@ def build_handler(
     proactive_reservation: ProactiveReservationProtocol | None = None,
     decision_engine: DecisionEngineProtocol | None = None,
     dsh_chat: DshChatServiceProtocol | None = None,
-    conversation_flush: ConversationFlushOrchestratorProtocol | None = None,
     conversation_flush_getter: ConversationFlushGetter | None = None,
 ) -> MessageHandler:
     """Construct a real ``MessageHandler`` with explicit collaborators."""
@@ -168,7 +167,6 @@ def build_handler(
         proactive_reservation=proactive_reservation or NoopProactiveReservation(),
         decision_engine=decision_engine or NoopDecisionEngine(),
         dsh_chat=dsh_chat,
-        conversation_flush=conversation_flush,
         conversation_flush_getter=conversation_flush_getter or (lambda: None),
     )
 
@@ -181,11 +179,13 @@ def make_decision_request(
     text: str,
     account_id: str = "bot-1",
     timestamp: datetime = DEFAULT_TEST_TIMESTAMP,
+    display_name: str = "",
+    dispatch_id: str | None = None,
     real_platform_at: bool = False,
     reply_to_bot: bool = False,
 ) -> DecisionRequest:
     """Build one frozen request for real ``DecisionDispatch`` carriers."""
-    return DecisionRequest(
+    request = DecisionRequest(
         event=EventIdentity(
             protocol="onebot_v11",
             account_id=account_id,
@@ -198,11 +198,15 @@ def make_decision_request(
             sender_id=user_id,
             text=text,
             timestamp=timestamp,
+            display_name=display_name,
         ),
         received_at=timestamp,
         real_platform_at=real_platform_at,
         reply_to_bot=reply_to_bot,
     )
+    if dispatch_id is None:
+        return request
+    return replace(request, dispatch_id=dispatch_id)
 
 
 def scripted_dispatch(
