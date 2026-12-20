@@ -5,18 +5,24 @@ from __future__ import annotations
 import asyncio
 from importlib import import_module
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import pytest
+from nonebot.adapters.onebot.v11 import Message
 
 from komari_bot.agent import AgentHost, AgentTaskResult
-from komari_bot.context.redis_store import MessageSchema
+from komari_bot.decision.jev import DecisionResult
 from komari_bot.plugins.komari_chat.config_schema import KomariChatConfigSchema
+from komari_bot.plugins.komari_chat.services.chat_result import ReplyResult
 from komari_bot.plugins.komari_context import KomariContextConfigSchema
-from tests.komari_chat.hindsight_recall_support import (
-    FakeHindsightMemory,
-    fake_recall_session,
+from tests.komari_chat.handler_test_support import (
+    build_handler,
+    scripted_dispatch,
 )
+from tests.komari_chat.hindsight_recall_support import FakeHindsightMemory
+
+if TYPE_CHECKING:
+    from komari_bot.context.redis_store import MessageSchema
 
 message_handler_module = import_module("komari_bot.plugins.komari_chat.handlers.message_handler")
 
@@ -34,61 +40,93 @@ class _FakeDshChat:
         self.calls: list[dict[str, object]] = []
         self.error: BaseException | None = None
 
-    async def generate(self, **kwargs: object) -> object:
+    async def generate(self, **kwargs: object) -> ReplyResult:
         self.calls.append(kwargs)
         if self.error is not None:
             raise self.error
-        return import_module(
-            "komari_bot.plugins.komari_chat.services.chat_result"
-        ).ReplyResult(
+        return ReplyResult(
             content=self.content,
             favorability_delta=0,
             favorability_reason="预算测试",
         )
 
 
-def _wire_dsh_handler(
+def _wire_config(
     monkeypatch: pytest.MonkeyPatch,
     config: SimpleNamespace,
-) -> tuple[Any, _FakeDshChat]:
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = _FakeRedis()
-    handler.hindsight_memory = FakeHindsightMemory()
-    handler._reaction_tasks = set()
-    service = _FakeDshChat()
-    handler.dsh_chat = service
+) -> None:
+    async def _not_superuser(_bot: object, _event: object) -> bool:
+        return False
+
     monkeypatch.setattr(message_handler_module, "get_config", lambda: config)
     monkeypatch.setattr(message_handler_module, "get_context_config", lambda: config)
-    return handler, service
+    monkeypatch.setattr(message_handler_module, "SUPERUSER", _not_superuser)
 
 
 class _FakeRedis:
+    def __init__(self) -> None:
+        self.redis = object()
+        self.pushed: list[MessageSchema] = []
+
     async def get_buffer(self, group_id: str, limit: int = 100) -> list[MessageSchema]:
         del group_id, limit
         return []
 
     async def push_message(self, group_id: str, message: MessageSchema) -> None:
-        del group_id, message
-
-    async def get_global_interaction_buffer(
-        self,
-        user_id: str,
-        limit: int = 10,
-    ) -> list[dict[str, object]]:
-        del user_id, limit
-        return []
+        del group_id
+        self.pushed.append(message)
 
 
-def _make_message(message_id: str = "msg-1") -> MessageSchema:
-    return MessageSchema(
+class _Event:
+    user_id = "user-1"
+    group_id = 100
+    message_id = "msg-1"
+    self_id = 12345
+    to_me = False
+    reply = None
+    message: ClassVar[Any] = Message("测试预算")
+    sender = SimpleNamespace(user_id="user-1", nickname="测试用户", card="")
+
+    def get_plaintext(self) -> str:
+        return "测试预算"
+
+
+class _Bot:
+    self_id = "bot-1"
+    type = "OneBot V11"
+
+
+def _chat_result() -> DecisionResult:
+    return DecisionResult(
+        decision_id="decision-budget",
+        status="success",
+        reason_code="classified",
+        route="chat",
+        force_reply=True,
+        effective_reply="required",
+        retain_recent=True,
+        memory_candidate=True,
+    )
+
+
+def _dispatch() -> Any:
+    dispatch, engine = scripted_dispatch(
+        result=_chat_result(),
+        group_id="100",
+        message_id="msg-1",
         user_id="user-1",
-        user_nickname="测试用户",
-        group_id="group-1",
-        content="测试预算",
-        timestamp=1.0,
-        message_id=message_id,
+        text="测试预算",
+        account_id="bot-1",
+    )
+    return SimpleNamespace(dispatch=dispatch, engine=engine)
+
+
+async def _process(handler: Any, dispatch: Any) -> Any:
+    return await handler.process_message(
+        _Bot(),  # type: ignore[arg-type]
+        _Event(),  # type: ignore[arg-type]
+        decision_dispatch=dispatch,
+        reply_allowed=True,
     )
 
 
@@ -96,26 +134,18 @@ def test_normal_entry_passes_frozen_config_to_shared_dsh_service(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _build_chat_config_stub(agent_max_rounds=2, agent_max_total_tool_calls=8)
-    handler, service = _wire_dsh_handler(monkeypatch, config)
-
-    pending, _stored, failure = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=_make_message(),
-            reply_to_message_id="msg-1",
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=fake_recall_session(handler.hindsight_memory),
-            store_current=True,
-        )
+    _wire_config(monkeypatch, config)
+    service = _FakeDshChat()
+    wired = _dispatch()
+    handler = build_handler(
+        redis=_FakeRedis(),
+        hindsight_memory=FakeHindsightMemory(),
+        decision_engine=wired.engine,
+        dsh_chat=service,
     )
 
-    assert failure is None
+    pending = asyncio.run(_process(handler, wired.dispatch))
+
     assert pending is not None
     assert pending.reply == "预算测试回复"
     assert len(service.calls) == 1
@@ -127,7 +157,13 @@ def test_debug_entry_passes_frozen_config_to_shared_dsh_service(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _build_chat_config_stub(agent_max_rounds=2, agent_max_total_tool_calls=8)
-    handler, service = _wire_dsh_handler(monkeypatch, config)
+    _wire_config(monkeypatch, config)
+    service = _FakeDshChat()
+    handler = build_handler(
+        redis=_FakeRedis(),
+        hindsight_memory=FakeHindsightMemory(),
+        dsh_chat=service,
+    )
 
     result = asyncio.run(
         handler.generate_debug_reply(
@@ -191,7 +227,15 @@ def test_normal_and_debug_entries_share_one_chat_generation_service(
     entry: str,
 ) -> None:
     config = _build_chat_config_stub()
-    handler, service = _wire_dsh_handler(monkeypatch, config)
+    _wire_config(monkeypatch, config)
+    service = _FakeDshChat()
+    wired = _dispatch()
+    handler = build_handler(
+        redis=_FakeRedis(),
+        hindsight_memory=FakeHindsightMemory(),
+        decision_engine=wired.engine,
+        dsh_chat=service,
+    )
     if entry == "debug":
         result = asyncio.run(
             handler.generate_debug_reply(
@@ -203,23 +247,7 @@ def test_normal_and_debug_entries_share_one_chat_generation_service(
         )
         assert result.reply == "预算测试回复"
     else:
-        pending, _stored, failure = asyncio.run(
-            handler._attempt_reply(
-                bot_self_id="bot-1",
-                adapter_name="OneBot V11",
-                message=_make_message(),
-                reply_to_message_id="msg-1",
-                image_urls=None,
-                reply_context=None,
-                reply_context_requested=False,
-                reply_context_refetched=False,
-                force_reply=True,
-                reason="platform_summon",
-                recall_session=fake_recall_session(handler.hindsight_memory),
-                store_current=True,
-            )
-        )
-        assert failure is None
+        pending = asyncio.run(_process(handler, wired.dispatch))
         assert pending is not None
     assert len(service.calls) == 1
 
@@ -228,28 +256,35 @@ def test_handler_reports_dsh_task_failure_as_reply_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _build_chat_config_stub()
-    handler, service = _wire_dsh_handler(monkeypatch, config)
+    _wire_config(monkeypatch, config)
+    service = _FakeDshChat()
     service.error = RuntimeError("callback_failed")
-
-    pending, _stored, failure = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=_make_message(),
-            reply_to_message_id="msg-1",
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=fake_recall_session(handler.hindsight_memory),
-            store_current=True,
-        )
+    wired = _dispatch()
+    handler = build_handler(
+        redis=_FakeRedis(),
+        hindsight_memory=FakeHindsightMemory(),
+        decision_engine=wired.engine,
+        dsh_chat=service,
     )
+    reported: list[Any] = []
+
+    async def _record_failure(
+        *,
+        bot: object,
+        event: object,
+        failure: object,
+        reason: object,
+    ) -> None:
+        del bot, event, reason
+        reported.append(failure)
+
+    monkeypatch.setattr(handler, "report_reply_failure", _record_failure)
+
+    pending = asyncio.run(_process(handler, wired.dispatch))
 
     assert pending is None
-    assert failure is not None
+    assert len(reported) == 1
+    failure = reported[0]
     assert failure.stage == "generate"
     assert failure.error_type == "RuntimeError"
     assert "callback_failed" in (failure.summary or "")
@@ -321,17 +356,22 @@ def test_real_chat_and_context_configs_pass_bot_nickname_without_budget_error(
         search_available_getter=lambda: False,
         fetch_available_getter=lambda: False,
     )
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    wired = _dispatch()
+    handler = build_handler(
+        redis=_FakeRedis(),
+        hindsight_memory=FakeHindsightMemory(),
+        decision_engine=wired.engine,
+        dsh_chat=real_service,
     )
-    handler.redis = _FakeRedis()
-    handler.hindsight_memory = FakeHindsightMemory()
-    handler._reaction_tasks = set()
-    handler.dsh_chat = real_service
     monkeypatch.setattr(message_handler_module, "get_config", lambda: chat_config)
     monkeypatch.setattr(
         message_handler_module, "get_context_config", lambda: context_config
     )
+
+    async def _not_superuser(_bot: object, _event: object) -> bool:
+        return False
+
+    monkeypatch.setattr(message_handler_module, "SUPERUSER", _not_superuser)
     monkeypatch.setattr(
         service_module,
         "_user_data_config",
@@ -350,23 +390,7 @@ def test_real_chat_and_context_configs_pass_bot_nickname_without_budget_error(
         )
         assert result.reply == "真实配置回复"
     else:
-        pending, _stored, failure = asyncio.run(
-            handler._attempt_reply(
-                bot_self_id="bot-1",
-                adapter_name="OneBot V11",
-                message=_make_message(),
-                reply_to_message_id="msg-1",
-                image_urls=None,
-                reply_context=None,
-                reply_context_requested=False,
-                reply_context_refetched=False,
-                force_reply=True,
-                reason="platform_summon",
-                recall_session=fake_recall_session(handler.hindsight_memory),
-                store_current=True,
-            )
-        )
-        assert failure is None
+        pending = asyncio.run(_process(handler, wired.dispatch))
         assert pending is not None
         assert pending.reply == "真实配置回复"
         assert pending.bot_nickname == "小鞠测试"

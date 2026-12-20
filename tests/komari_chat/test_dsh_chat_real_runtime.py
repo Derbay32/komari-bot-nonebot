@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 from importlib import import_module
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
 from komari_bot.agent import AgentTaskError
 from komari_bot.context.redis_store import MessageSchema
+from komari_bot.decision.jev import DecisionResult
 from komari_bot.plugins.komari_chat.config_schema import KomariChatConfigSchema
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
 from komari_bot.plugins.komari_context import KomariContextConfigSchema
@@ -18,6 +19,11 @@ from tests.komari_agent.dsh_test_support import (
     MAIN_HOST_SCRIPT,
     ToolCallResponse,
     running_dsh,
+)
+from tests.komari_chat.handler_test_support import (
+    NoopDecisionEngine,
+    build_handler,
+    scripted_dispatch,
 )
 from tests.komari_chat.hindsight_recall_support import (
     FakeHindsightMemory,
@@ -182,21 +188,34 @@ class _RedisBuffer:
     def __init__(self, messages: list[MessageSchema]) -> None:
         self.messages = messages
         self.pushed: list[MessageSchema] = []
+        self.redis = object()
 
-    async def get_buffer(self, _group_id: str, limit: int = 100) -> list[MessageSchema]:
-        del limit
+    async def get_buffer(self, group_id: str, limit: int = 100) -> list[MessageSchema]:
+        del group_id, limit
         return list(self.messages)
 
-    async def push_message(self, _group_id: str, message: MessageSchema) -> None:
+    async def push_message(self, group_id: str, message: MessageSchema) -> None:
+        del group_id
         self.pushed.append(message)
 
 
-class _UnusedReservation:
-    pass
+class _Event:
+    user_id = "u-0"
+    group_id = "g-1"
+    message_id = "m-0"
+    self_id = 12345
+    to_me = False
+    reply = None
+    message: ClassVar[list[object]] = []
+    sender = SimpleNamespace(user_id="u-0", nickname="用户0", card="")
+
+    def get_plaintext(self) -> str:
+        return "履约前的真实消息"
 
 
-class _UnusedDecision:
-    pass
+class _Bot:
+    self_id = "bot-1"
+    type = "OneBot V11"
 
 
 async def test_real_dsh_result_enters_pending_reply_delivery_seam(
@@ -212,7 +231,6 @@ async def test_real_dsh_result_enters_pending_reply_delivery_seam(
         ),
     )
     memory = FakeHindsightMemory(response=recall_response())
-    session = fake_recall_session(memory)
     handler_module = import_module(
         "komari_bot.plugins.komari_chat.handlers.message_handler"
     )
@@ -223,6 +241,28 @@ async def test_real_dsh_result_enters_pending_reply_delivery_seam(
     )
     monkeypatch.setattr(handler_module, "get_config", _config)
     monkeypatch.setattr(handler_module, "get_context_config", _context_config)
+
+    async def _not_superuser(_bot: object, _event: object) -> bool:
+        return False
+
+    monkeypatch.setattr(handler_module, "SUPERUSER", _not_superuser)
+    result = DecisionResult(
+        decision_id="decision-delivery",
+        status="success",
+        reason_code="classified",
+        route="chat",
+        force_reply=True,
+        effective_reply="required",
+        retain_recent=False,
+        memory_candidate=False,
+    )
+    dispatch, engine = scripted_dispatch(
+        result=result,
+        group_id="g-1",
+        message_id="m-0",
+        user_id="u-0",
+        text="履约前的真实消息",
+    )
 
     async with running_dsh(
         tmp_path,
@@ -237,31 +277,20 @@ async def test_real_dsh_result_enters_pending_reply_delivery_seam(
             favorability_getter=_favorability,
             group_bindings_getter=_group_bindings,
         )
-        handler = handler_module.MessageHandler(
+        handler = build_handler(
             redis=_RedisBuffer([_message(1)]),
             hindsight_memory=memory,
-            proactive_reservation=_UnusedReservation(),
-            decision_engine=_UnusedDecision(),
+            decision_engine=engine,
             dsh_chat=service,
         )
 
-        pending, stored, failure = await handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=_message(0, content="履约前的真实消息"),
-            reply_to_message_id="m-0",
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=session,
-            store_current=False,
+        pending = await handler.process_message(
+            _Bot(),  # type: ignore[arg-type]
+            _Event(),  # type: ignore[arg-type]
+            decision_dispatch=dispatch,
+            reply_allowed=True,
         )
 
-    assert failure is None
-    assert stored is False
     assert pending is not None
     assert pending.reply == "进入履约的回复"
     assert pending.reply_result.content == "进入履约的回复"
@@ -276,7 +305,8 @@ class _DebugReservedError(AssertionError):
 
 
 class _ForbiddenReservation:
-    async def reserve(self, *_args: object, **_kwargs: object) -> object:
+    async def reserve(self, group_id: str, reservation_id: str) -> Any:
+        del group_id, reservation_id
         raise _DebugReservedError
 
 
@@ -320,11 +350,11 @@ async def test_real_dsh_debug_uses_same_preset_without_side_effects(
             group_bindings_getter=_group_bindings,
         )
         redis = _RedisBuffer([_message(1)])
-        handler = handler_module.MessageHandler(
+        handler = build_handler(
             redis=redis,
             hindsight_memory=memory,
             proactive_reservation=_ForbiddenReservation(),
-            decision_engine=_UnusedDecision(),
+            decision_engine=NoopDecisionEngine(),
             dsh_chat=service,
         )
 

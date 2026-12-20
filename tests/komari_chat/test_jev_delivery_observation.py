@@ -20,6 +20,8 @@ import pytest
 import komari_bot.plugins.komari_decision as decision_module
 from komari_bot.context.redis_store import MessageSchema
 from komari_bot.plugins.komari_decision.services import jev_dispatch
+from tests.komari_chat.handler_test_support import build_handler
+from tests.komari_chat.hindsight_recall_support import FakeHindsightMemory
 from tests.komari_decision.jev_test_support import (
     DecisionHarness,
     HarnessOptions,
@@ -60,8 +62,13 @@ class _Redis:
 
     def __init__(self) -> None:
         self.pushed: list[tuple[str, Any]] = []
+        self.redis = object()
 
-    async def push_message(self, group_id: str, message: Any) -> None:
+    async def get_buffer(self, group_id: str, limit: int = 10) -> list[MessageSchema]:
+        del group_id, limit
+        return []
+
+    async def push_message(self, group_id: str, message: MessageSchema) -> None:
         self.pushed.append((group_id, message))
 
 
@@ -90,12 +97,10 @@ class _DeliveryWorld:
         self.platform_message_id = platform_message_id
         self.redis = _Redis()
         self.user_data = _UserData()
-        self.handler = message_handler_module.MessageHandler.__new__(
-            message_handler_module.MessageHandler
+        self.handler = build_handler(
+            redis=self.redis,
+            hindsight_memory=FakeHindsightMemory(),
         )
-        self.handler.redis = self.redis
-        self.handler._conversation_flush = None
-        self.handler._reaction_tasks = set()
         self.pending_reply = SimpleNamespace(
             reply=reply_content,
             reply_to_message_id=None,
@@ -129,7 +134,7 @@ class _DeliveryWorld:
             else self.platform_message_id
         )
         await self.handler._run_post_actions(
-            self.pending_reply,
+            cast("Any", self.pending_reply),
             lease=None,
             platform_message_id=cast("str | None", platform_message_id),
         )

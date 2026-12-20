@@ -21,6 +21,10 @@ from komari_bot.plugins.komari_chat.services.image_downloader import (
 )
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
 from komari_bot.plugins.komari_context import KomariContextConfigSchema
+from tests.komari_chat.handler_test_support import (
+    NullRecentContext,
+    build_handler,
+)
 from tests.komari_chat.hindsight_recall_support import (
     FakeHindsightMemory,
     fake_recall_session,
@@ -703,15 +707,6 @@ def test_download_policy_is_frozen_before_recall(
     assert len(host.requests[0].task_data["images"]) == 2
 
 
-class _DebugRedis:
-    async def get_buffer(self, _group_id: str, limit: int = 100) -> list[object]:
-        del limit
-        return []
-
-    async def push_message(self, _group_id: str, _message: object) -> None:
-        return None
-
-
 def test_debug_image_failure_clears_handler_and_service_frame_locals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -729,11 +724,11 @@ def test_debug_image_failure_clears_handler_and_service_frame_locals(
         "_user_data_config",
         lambda: SimpleNamespace(max_favorability_delta_per_reply=3),
     )
-    handler = handler_module.MessageHandler.__new__(handler_module.MessageHandler)
-    handler.redis = _DebugRedis()
-    handler.hindsight_memory = FakeHindsightMemory(response=recall_response())
-    handler._reaction_tasks = set()
-    handler.dsh_chat = _service(host)
+    handler = build_handler(
+        redis=NullRecentContext(),
+        hindsight_memory=FakeHindsightMemory(response=recall_response()),
+        dsh_chat=_service(host),
+    )
     monkeypatch.setattr(handler_module, "get_config", lambda: _config())
     monkeypatch.setattr(handler_module, "get_context_config", lambda: _context_config())
 
