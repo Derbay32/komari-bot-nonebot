@@ -31,7 +31,6 @@ export class SharedTaskPolicy {
   private roundsUsed = 0
   private toolCallsUsed = 0
   private batchRejected = false
-  private completed = false
   private terminalCode: TaskPolicyFailure | undefined
   private missingRequirements: (() => readonly string[]) | undefined
   private readonly seenAssistantEvents = new Set<number>()
@@ -98,10 +97,6 @@ export class SharedTaskPolicy {
 
   registerMissingRequirements(checker: () => readonly string[]): void {
     this.missingRequirements = checker
-  }
-
-  markCompleted(): void {
-    this.completed = true
   }
 
   get rounds(): number {

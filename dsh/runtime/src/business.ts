@@ -341,7 +341,6 @@ export default class KomariAgentRuntime extends Service {
     const serialized = JSON.stringify(result)
     if (Buffer.byteLength(serialized, 'utf8') > MAX_RESULT_BYTES) throw new TaskFailure('result_too_large')
     task.result = deepFreezeJson(result)
-    task.policy?.markCompleted()
   }
 
   /**

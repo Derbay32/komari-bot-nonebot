@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AddressInfo } from 'node:net'
 import type { PatchOptions } from '@deepseek-ai/cordis-plugin-include'
+import type { SubmissionReceipt } from '../dist/preset-completion.js'
 import type { JsonValue } from '../dist/protocol.js'
 import { fixturePresetPatches } from '../dist/test-fixtures.js'
 
@@ -366,6 +367,51 @@ export interface SummaryFetchCall {
   readonly data: Record<string, unknown>
 }
 
+type SummaryRequirement = 'history_read' | 'final_summary'
+type SummaryRejectionCode = 'history_required' | 'invalid_content' | 'already_completed'
+type SummarySubmissionResult = {
+  readonly [key: string]: JsonValue
+  readonly summary_text: string
+}
+type SummaryReceipt = SubmissionReceipt<SummaryRequirement, SummaryRejectionCode, SummarySubmissionResult>
+
+type ChatRequirement = 'final_response' | 'record_favorability_delta'
+type ChatRejectionCode = 'invalid_content' | 'invalid_favorability' | 'already_completed'
+type ChatReceipt = SubmissionReceipt<ChatRequirement, ChatRejectionCode, ChatSubmissionResult>
+
+function acceptedReceipt<
+  Requirement extends string,
+  Code extends string,
+  Result extends { readonly [key: string]: JsonValue },
+>(
+  missing: readonly Requirement[],
+  result: Result | null,
+): SubmissionReceipt<Requirement, Code, Result> {
+  return {
+    accepted: true,
+    code: null,
+    missing: [...missing],
+    result,
+  }
+}
+
+function rejectedReceipt<
+  Requirement extends string,
+  Code extends string,
+  Result extends { readonly [key: string]: JsonValue },
+>(
+  code: Code,
+  missing: readonly Requirement[],
+  result: Result | null = null,
+): SubmissionReceipt<Requirement, Code, Result> {
+  return {
+    accepted: false,
+    code,
+    missing: [...missing],
+    result,
+  }
+}
+
 export class SummaryCallbackSimulator {
   rows: SummaryHistoryRow[] = []
   pageSize = 64
@@ -377,7 +423,7 @@ export class SummaryCallbackSimulator {
   readonly pageCalls: Array<{ readonly generation: number; readonly offset: number }> = []
   readonly finalCalls: Array<Record<string, unknown>> = []
 
-  submit(name: string, data: Record<string, unknown>): Record<string, unknown> {
+  submit(name: string, data: Record<string, unknown>): Record<string, unknown> | SummaryReceipt {
     if (name === 'summary.fetch_recent' || name === 'summary.fetch_user' || name === 'summary.fetch_topic') {
       this.fetchCalls.push({ name, data })
       this.generation += 1
@@ -416,19 +462,19 @@ export class SummaryCallbackSimulator {
     }
     if (name === 'summary.final_summary') {
       this.finalCalls.push(data)
-      if (this.completed) {
-        return { accepted: false, code: 'already_completed', missing: [], result: { summary_text: this.resultText } }
+      if (this.completed && this.resultText !== undefined) {
+        return rejectedReceipt('already_completed', [], { summary_text: this.resultText })
       }
       if (!this.read) {
-        return { accepted: false, code: 'history_required', missing: ['history_read', 'final_summary'], result: null }
+        return rejectedReceipt('history_required', ['history_read', 'final_summary'])
       }
       const content = data.content
       if (Object.keys(data).length !== 1 || typeof content !== 'string' || content.trim().length === 0) {
-        return { accepted: false, code: 'invalid_content', missing: ['final_summary'], result: null }
+        return rejectedReceipt('invalid_content', ['final_summary'])
       }
       this.resultText = content.trim()
       this.completed = true
-      return { accepted: true, code: null, missing: [], result: { summary_text: this.resultText } }
+      return acceptedReceipt([], { summary_text: this.resultText })
     }
     throw new Error(`unexpected summary callback ${name}`)
   }
@@ -474,6 +520,7 @@ export function summarySendFrame(
 }
 
 export interface ChatSubmissionResult {
+  readonly [key: string]: JsonValue
   readonly content: string
   readonly favorability_delta: number
   readonly favorability_reason: string
@@ -494,26 +541,26 @@ export class ChatCallbackSimulator {
     }
   }
 
-  private missing(): string[] {
-    const missing: string[] = []
+  private missing(): ChatRequirement[] {
+    const missing: ChatRequirement[] = []
     if (this.content === undefined) missing.push('final_response')
     if (this.delta === undefined || this.reason === undefined) missing.push('record_favorability_delta')
     return missing
   }
 
-  submit(name: string, data: Record<string, unknown>): Record<string, unknown> {
+  submit(name: string, data: Record<string, unknown>): ChatReceipt {
     this.submissions.push({ name, data })
     const result = this.result()
     if (result !== null) {
-      return { accepted: false, code: 'already_completed', missing: [], result }
+      return rejectedReceipt('already_completed', [], result)
     }
     if (name === 'chat.submit_final_response') {
       const content = data.content
       if (Object.keys(data).length !== 1 || typeof content !== 'string' || content.trim().length === 0 || content.trim().length > 2000) {
-        return { accepted: false, code: 'invalid_content', missing: this.missing(), result: null }
+        return rejectedReceipt('invalid_content', this.missing())
       }
       this.content = content.trim()
-      return { accepted: true, code: null, missing: this.missing(), result: this.result() }
+      return acceptedReceipt(this.missing(), this.result())
     }
     const delta = data.delta
     const reason = data.reason
@@ -527,11 +574,11 @@ export class ChatCallbackSimulator {
       || reason.trim().length === 0
       || reason.trim().length > 200
     ) {
-      return { accepted: false, code: 'invalid_favorability', missing: this.missing(), result: null }
+      return rejectedReceipt('invalid_favorability', this.missing())
     }
     this.delta = delta
     this.reason = reason.trim()
-    return { accepted: true, code: null, missing: this.missing(), result: this.result() }
+    return acceptedReceipt(this.missing(), this.result())
   }
 }
 

@@ -13,6 +13,7 @@ import type {} from '@deepseek-ai/dsh-settings'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { CHAT_SAFETY_BOUNDARY, decodeChatTaskData } from './chat-input.js'
 import { registerChatQueryTools } from './chat-query-tools.js'
+import { PresetCompletionContract } from './preset-completion.js'
 import { isPlainObject, type JsonValue } from './protocol.js'
 
 export const name = 'komari-chat-preset'
@@ -25,127 +26,58 @@ const REQUIRED = [FINAL_RESPONSE, FAVORABILITY] as const
 type Requirement = (typeof REQUIRED)[number]
 type SubmissionCode = 'invalid_content' | 'invalid_favorability' | 'already_completed'
 
-interface ChatSubmissionReceipt {
-  readonly accepted: boolean
-  readonly code: SubmissionCode | null
-  readonly missing: readonly Requirement[]
-  readonly result: {
-    readonly content: string
-    readonly favorability_delta: number
-    readonly favorability_reason: string
-  } | null
+interface ChatSubmissionResult {
+  readonly [key: string]: JsonValue
+  readonly content: string
+  readonly favorability_delta: number
+  readonly favorability_reason: string
 }
 
-interface ChatPresetState {
-  missing: readonly Requirement[]
-  completed: boolean
-  cleanupRegistered: boolean
-  queryToolsRegistered: boolean
-}
-
-const states = new Map<string, ChatPresetState>()
-
-function invalidReceipt(): never {
-  throw new Error('invalid_submission_receipt')
-}
-
-function parseReceipt(value: JsonValue): ChatSubmissionReceipt {
-  if (!isPlainObject(value)) invalidReceipt()
-  const keys = Object.keys(value).sort()
-  if (keys.length !== 4 || keys[0] !== 'accepted' || keys[1] !== 'code' || keys[2] !== 'missing' || keys[3] !== 'result') {
-    invalidReceipt()
-  }
-  if (typeof value.accepted !== 'boolean') invalidReceipt()
+function parseChatResult(value: JsonValue): ChatSubmissionResult {
+  if (!isPlainObject(value)) throw new Error('invalid_submission_receipt')
+  const resultKeys = Object.keys(value).sort()
   if (
-    value.code !== null
-    && value.code !== 'invalid_content'
-    && value.code !== 'invalid_favorability'
-    && value.code !== 'already_completed'
-  ) invalidReceipt()
-  if (!Array.isArray(value.missing)) invalidReceipt()
-  const missing: Requirement[] = []
-  for (const item of value.missing) {
-    if (item !== FINAL_RESPONSE && item !== FAVORABILITY) invalidReceipt()
-    if (missing.includes(item)) invalidReceipt()
-    missing.push(item)
-  }
-  let result: ChatSubmissionReceipt['result'] = null
-  if (value.result !== null) {
-    if (!isPlainObject(value.result)) invalidReceipt()
-    const resultKeys = Object.keys(value.result).sort()
-    if (
-      resultKeys.length !== 3
-      || resultKeys[0] !== 'content'
-      || resultKeys[1] !== 'favorability_delta'
-      || resultKeys[2] !== 'favorability_reason'
-    ) invalidReceipt()
-    if (
-      typeof value.result.content !== 'string'
-      || typeof value.result.favorability_delta !== 'number'
-      || !Number.isSafeInteger(value.result.favorability_delta)
-      || typeof value.result.favorability_reason !== 'string'
-    ) invalidReceipt()
-    result = {
-      content: value.result.content,
-      favorability_delta: value.result.favorability_delta,
-      favorability_reason: value.result.favorability_reason,
-    }
-  }
-  if (value.accepted && value.code !== null) invalidReceipt()
-  if (!value.accepted && value.code === null) invalidReceipt()
+    resultKeys.length !== 3
+    || resultKeys[0] !== 'content'
+    || resultKeys[1] !== 'favorability_delta'
+    || resultKeys[2] !== 'favorability_reason'
+  ) throw new Error('invalid_submission_receipt')
+  if (
+    typeof value.content !== 'string'
+    || typeof value.favorability_delta !== 'number'
+    || !Number.isSafeInteger(value.favorability_delta)
+    || typeof value.favorability_reason !== 'string'
+  ) throw new Error('invalid_submission_receipt')
   return {
-    accepted: value.accepted,
-    code: value.code,
-    missing,
-    result,
+    content: value.content,
+    favorability_delta: value.favorability_delta,
+    favorability_reason: value.favorability_reason,
   }
 }
 
-function ensureState(ctx: Context, agent: Agent): ChatPresetState {
-  const id = String(agent.id)
-  let state = states.get(id)
-  if (state === undefined) {
-    state = {
-      missing: [...REQUIRED],
-      completed: false,
-      cleanupRegistered: false,
-      queryToolsRegistered: false,
-    }
-    states.set(id, state)
-  }
-  if (!state.cleanupRegistered) {
-    state.cleanupRegistered = true
-    agent.ctx.effect(() => () => {
-      states.delete(id)
-    }, 'komari-chat-preset-state')
-  }
-  return state
-}
+const completion = new PresetCompletionContract<Requirement, SubmissionCode, ChatSubmissionResult>({
+  scopeLabel: 'komari-chat-preset-state',
+  required: REQUIRED,
+  rejectionCodes: ['invalid_content', 'invalid_favorability', 'already_completed'],
+  parseResult: parseChatResult,
+  allowPartialAccept: true,
+  requireAcceptedToComplete: false,
+})
 
-function registerMissingRequirements(ctx: Context, agent: Agent, state: ChatPresetState): void {
-  ctx.komariAgent.registerCompletionCheck(agent, () => state.missing)
-}
+const queryToolsRegistered = new WeakSet<Agent>()
 
 /**
  * Read the frozen task snapshot through the trusted agent/session seam and
  * declare only the query capability subset this task froze. Registration is
  * idempotent across the creation event and later pre-step events.
  */
-function registerFrozenQueryTools(ctx: Context, agent: Agent, state: ChatPresetState): void {
-  if (state.queryToolsRegistered) return
+function registerFrozenQueryTools(ctx: Context, agent: Agent): void {
+  if (queryToolsRegistered.has(agent)) return
   const rawTaskData = ctx.komariAgent.getTaskData(agent)
   if (rawTaskData === undefined) throw new Error('task_data_unavailable')
   const taskData = decodeChatTaskData(rawTaskData)
   registerChatQueryTools(ctx, agent, taskData.capabilities)
-  state.queryToolsRegistered = true
-}
-
-function terminalCallbackFailure(ctx: Context, agent: Agent): void {
-  try {
-    ctx.komariAgent.failTask(agent, 'callback_failed')
-  } catch {
-    // The original callback failure is still thrown to the tool runtime.
-  }
+  queryToolsRegistered.add(agent)
 }
 
 export function apply(ctx: Context): void {
@@ -161,10 +93,9 @@ export function apply(ctx: Context): void {
   // which is earlier than the first assembly/pre-step.
   ctx.on('agent/created', (payload) => {
     try {
-      const state = ensureState(ctx, payload.agent)
-      registerFrozenQueryTools(ctx, payload.agent, state)
+      registerFrozenQueryTools(ctx, payload.agent)
     } catch (error) {
-      terminalCallbackFailure(ctx, payload.agent)
+      completion.failCallback(ctx.komariAgent, payload.agent)
       throw error
     }
     return undefined
@@ -174,11 +105,10 @@ export function apply(ctx: Context): void {
   // steered. Tool execution refreshes the same registration.
   ctx.on('agent/pre-step', async (payload, next) => {
     try {
-      const state = ensureState(ctx, payload.agent)
-      registerFrozenQueryTools(ctx, payload.agent, state)
-      registerMissingRequirements(ctx, payload.agent, state)
+      registerFrozenQueryTools(ctx, payload.agent)
+      completion.registerMissingRequirements(ctx.komariAgent, payload.agent)
     } catch {
-      terminalCallbackFailure(ctx, payload.agent)
+      completion.failCallback(ctx.komariAgent, payload.agent)
       return { kind: 'reject' }
     }
     return next()
@@ -196,18 +126,16 @@ export function apply(ctx: Context): void {
     },
     async execute(args, exec) {
       if (exec.agent === undefined) throw new Error('chat tool requires an agent')
-      const state = ensureState(ctx, exec.agent)
-      try {
-        registerMissingRequirements(ctx, exec.agent, state)
-      } catch (error) {
-        terminalCallbackFailure(ctx, exec.agent)
-        throw error
-      }
-      const receipt = completeOrStage(ctx, exec.agent, state, await ctx.komariAgent.invokeBusinessCallback(
+      completion.registerMissingRequirements(ctx.komariAgent, exec.agent)
+      const receipt = completion.applyReceipt(
+        ctx.komariAgent,
         exec.agent,
-        'chat.submit_final_response',
-        { ...args },
-      ))
+        await ctx.komariAgent.invokeBusinessCallback(
+          exec.agent,
+          'chat.submit_final_response',
+          { ...args },
+        ),
+      )
       if (receipt.result !== null) exec.concludeTurn()
       return receipt as unknown as JsonValue
     },
@@ -226,43 +154,20 @@ export function apply(ctx: Context): void {
     },
     async execute(args, exec) {
       if (exec.agent === undefined) throw new Error('chat tool requires an agent')
-      const state = ensureState(ctx, exec.agent)
-      try {
-        registerMissingRequirements(ctx, exec.agent, state)
-      } catch (error) {
-        terminalCallbackFailure(ctx, exec.agent)
-        throw error
-      }
-      const receipt = completeOrStage(ctx, exec.agent, state, await ctx.komariAgent.invokeBusinessCallback(
+      completion.registerMissingRequirements(ctx.komariAgent, exec.agent)
+      const receipt = completion.applyReceipt(
+        ctx.komariAgent,
         exec.agent,
-        'chat.submit_favorability',
-        { ...args },
-      ))
+        await ctx.komariAgent.invokeBusinessCallback(
+          exec.agent,
+          'chat.submit_favorability',
+          { ...args },
+        ),
+      )
       if (receipt.result !== null) exec.concludeTurn()
       return receipt as unknown as JsonValue
     },
   }))
-}
-
-function completeOrStage(
-  ctx: Context,
-  agent: Agent,
-  state: ChatPresetState,
-  rawReceipt: JsonValue,
-): ChatSubmissionReceipt {
-  let receipt: ChatSubmissionReceipt
-  try {
-    receipt = parseReceipt(rawReceipt)
-  } catch (error) {
-    terminalCallbackFailure(ctx, agent)
-    throw error
-  }
-  state.missing = [...receipt.missing]
-  if (receipt.result !== null && !state.completed) {
-    ctx.komariAgent.complete(agent, receipt.result)
-    state.completed = true
-  }
-  return receipt
 }
 
 export { FINAL_RESPONSE, FAVORABILITY, REQUIRED }

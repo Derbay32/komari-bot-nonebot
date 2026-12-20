@@ -11,6 +11,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-loop'
 import type {} from '@deepseek-ai/dsh-settings'
 import { defineTool, type ParameterSchemaSpec, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { PresetCompletionContract } from './preset-completion.js'
 import {
   isPlainObject,
   MAX_FINAL_SUMMARY_CALLBACK_BYTES,
@@ -90,7 +91,6 @@ const ROW_KEYS = [
   'trust_level',
   'content',
 ] as const
-const RECEIPT_KEYS = ['accepted', 'code', 'missing', 'result'] as const
 
 function invalid(): never {
   throw new Error('invalid_summary_task_data')
@@ -348,41 +348,25 @@ function validateTopicArguments(args: Record<string, unknown>): Record<string, u
   return payload
 }
 
-interface SummaryPresetState {
-  missing: readonly Requirement[]
-  completed: boolean
-  cleanupRegistered: boolean
+interface SummarySubmissionResult {
+  readonly [key: string]: JsonValue
+  readonly summary_text: string
 }
 
-const states = new Map<string, SummaryPresetState>()
-
-function ensureState(ctx: Context, agent: Agent): SummaryPresetState {
-  const id = String(agent.id)
-  let state = states.get(id)
-  if (state === undefined) {
-    state = { missing: [...REQUIRED], completed: false, cleanupRegistered: false }
-    states.set(id, state)
-  }
-  if (!state.cleanupRegistered) {
-    state.cleanupRegistered = true
-    agent.ctx.effect(() => () => {
-      states.delete(id)
-    }, 'komari-summary-preset-state')
-  }
-  return state
+function parseSummaryResult(value: JsonValue): SummarySubmissionResult {
+  if (!isPlainObject(value)) invalid()
+  exactKeys(value, ['summary_text'])
+  return { summary_text: stringValue(value.summary_text) }
 }
 
-function registerMissingRequirements(ctx: Context, agent: Agent, state: SummaryPresetState): void {
-  ctx.komariAgent.registerCompletionCheck(agent, () => state.missing)
-}
-
-function terminalCallbackFailure(ctx: Context, agent: Agent): void {
-  try {
-    ctx.komariAgent.failTask(agent, 'callback_failed')
-  } catch {
-    // The original failure still reaches the tool runtime.
-  }
-}
+const completion = new PresetCompletionContract<Requirement, SubmissionCode, SummarySubmissionResult>({
+  scopeLabel: 'komari-summary-preset-state',
+  required: REQUIRED,
+  rejectionCodes: ['history_required', 'invalid_content', 'already_completed'],
+  parseResult: parseSummaryResult,
+  allowPartialAccept: false,
+  requireAcceptedToComplete: true,
+})
 
 function invalidArguments(): JsonValue {
   return { error: 'invalid_arguments' }
@@ -391,7 +375,6 @@ function invalidArguments(): JsonValue {
 async function invokeHistoryTool(
   ctx: Context,
   agent: Agent,
-  state: SummaryPresetState,
   name: string,
   args: Record<string, unknown>,
 ): Promise<JsonValue> {
@@ -400,7 +383,7 @@ async function invokeHistoryTool(
   try {
     descriptor = decodeDescriptor(raw)
   } catch (error) {
-    terminalCallbackFailure(ctx, agent)
+    completion.failCallback(ctx.komariAgent, agent)
     throw error
   }
   if (descriptor === null) return invalidArguments()
@@ -414,7 +397,7 @@ async function invokeHistoryTool(
   while (true) {
     pageCount += 1
     if (pageCount > MAX_HISTORY_PAGES) {
-      terminalCallbackFailure(ctx, agent)
+      completion.failCallback(ctx.komariAgent, agent)
       throw new Error('summary_history_page_limit')
     }
     const rawPage = await ctx.komariAgent.invokeBusinessCallback(
@@ -426,11 +409,11 @@ async function invokeHistoryTool(
     try {
       page = decodePage(rawPage)
     } catch (error) {
-      terminalCallbackFailure(ctx, agent)
+      completion.failCallback(ctx.komariAgent, agent)
       throw error
     }
     if (page.generation !== descriptor.generation || page.offset !== offset) {
-      terminalCallbackFailure(ctx, agent)
+      completion.failCallback(ctx.komariAgent, agent)
       throw new Error('summary_history_page_mismatch')
     }
     total = page.total
@@ -445,13 +428,13 @@ async function invokeHistoryTool(
     }
     if (exhausted || page.next_offset === null) break
     if (page.next_offset <= offset || page.next_offset > total) {
-      terminalCallbackFailure(ctx, agent)
+      completion.failCallback(ctx.komariAgent, agent)
       throw new Error('summary_history_page_range')
     }
     offset = page.next_offset
   }
 
-  state.missing = ['final_summary']
+  completion.setMissing(agent, ['final_summary'])
   const payloadRows = [...rows]
   let visibleChars = transcriptChars
   while (true) {
@@ -487,68 +470,11 @@ async function invokeHistoryTool(
     if (Array.from(wrapped).length <= MAX_TOOL_RESULT_CHARS) return wrapped
     const removed = payloadRows.pop()
     if (removed === undefined) {
-      terminalCallbackFailure(ctx, agent)
+      completion.failCallback(ctx.komariAgent, agent)
       throw new Error('summary_tool_result_too_large')
     }
     visibleChars -= Array.from(removed.rendered_line).length
   }
-}
-
-interface SummarySubmissionReceipt {
-  readonly accepted: boolean
-  readonly code: SubmissionCode | null
-  readonly missing: readonly Requirement[]
-  readonly result: { readonly summary_text: string } | null
-}
-
-function parseReceipt(value: JsonValue): SummarySubmissionReceipt {
-  if (!isPlainObject(value)) invalid()
-  exactKeys(value, RECEIPT_KEYS)
-  if (typeof value.accepted !== 'boolean') invalid()
-  if (
-    value.code !== null
-    && value.code !== 'history_required'
-    && value.code !== 'invalid_content'
-    && value.code !== 'already_completed'
-  ) invalid()
-  if (!Array.isArray(value.missing)) invalid()
-  const missing: Requirement[] = []
-  for (const item of value.missing) {
-    if (item !== 'history_read' && item !== 'final_summary') invalid()
-    if (missing.includes(item)) invalid()
-    missing.push(item)
-  }
-  let result: SummarySubmissionReceipt['result'] = null
-  if (value.result !== null) {
-    if (!isPlainObject(value.result)) invalid()
-    exactKeys(value.result, ['summary_text'])
-    result = { summary_text: stringValue(value.result.summary_text) }
-  }
-  if (value.accepted && value.code !== null) invalid()
-  if (!value.accepted && value.code === null) invalid()
-  if (value.accepted && result === null) invalid()
-  return { accepted: value.accepted, code: value.code, missing, result }
-}
-
-function completeOrStage(
-  ctx: Context,
-  agent: Agent,
-  state: SummaryPresetState,
-  rawReceipt: JsonValue,
-): SummarySubmissionReceipt {
-  let receipt: SummarySubmissionReceipt
-  try {
-    receipt = parseReceipt(rawReceipt)
-  } catch (error) {
-    terminalCallbackFailure(ctx, agent)
-    throw error
-  }
-  state.missing = [...receipt.missing]
-  if (receipt.accepted && receipt.result !== null && !state.completed) {
-    ctx.komariAgent.complete(agent, { summary_text: receipt.result.summary_text })
-    state.completed = true
-  }
-  return receipt
 }
 
 function historyTool<const S extends ParameterSchemaSpec>(
@@ -572,16 +498,10 @@ function historyTool<const S extends ParameterSchemaSpec>(
     },
     async execute(args, exec) {
       if (exec.agent === undefined) throw new Error('summary tool requires an agent')
-      const state = ensureState(ctx, exec.agent)
-      try {
-        registerMissingRequirements(ctx, exec.agent, state)
-      } catch (error) {
-        terminalCallbackFailure(ctx, exec.agent)
-        throw error
-      }
+      completion.registerMissingRequirements(ctx.komariAgent, exec.agent)
       const sanitized = schema(args as unknown as Record<string, unknown>)
       if (sanitized === null) return invalidArguments()
-      return invokeHistoryTool(ctx, exec.agent, state, callbackName, sanitized)
+      return invokeHistoryTool(ctx, exec.agent, callbackName, sanitized)
     },
   })
 }
@@ -596,10 +516,8 @@ export function apply(ctx: Context): void {
 
   ctx.on('agent/pre-step', async (payload, next) => {
     try {
-      const state = ensureState(ctx, payload.agent)
-      registerMissingRequirements(ctx, payload.agent, state)
+      completion.registerMissingRequirements(ctx.komariAgent, payload.agent)
     } catch {
-      terminalCallbackFailure(ctx, payload.agent)
       return { kind: 'reject' }
     }
     return next()
@@ -656,19 +574,13 @@ export function apply(ctx: Context): void {
     },
     async execute(args, exec) {
       if (exec.agent === undefined) throw new Error('summary tool requires an agent')
-      const state = ensureState(ctx, exec.agent)
-      try {
-        registerMissingRequirements(ctx, exec.agent, state)
-      } catch (error) {
-        terminalCallbackFailure(ctx, exec.agent)
-        throw error
-      }
+      completion.registerMissingRequirements(ctx.komariAgent, exec.agent)
       const rawArgs = args as unknown as Record<string, unknown>
       if (Buffer.byteLength(JSON.stringify({ ...rawArgs }), 'utf8') > MAX_FINAL_SUMMARY_CALLBACK_BYTES) {
         return {
           accepted: false,
           code: 'invalid_content',
-          missing: [...state.missing],
+          missing: [...completion.getMissing(exec.agent)],
           result: null,
         } as unknown as JsonValue
       }
@@ -680,10 +592,10 @@ export function apply(ctx: Context): void {
           { ...args } as unknown as { readonly [key: string]: JsonValue },
         )
       } catch (error) {
-        terminalCallbackFailure(ctx, exec.agent)
+        completion.failCallback(ctx.komariAgent, exec.agent)
         throw error
       }
-      const receipt = completeOrStage(ctx, exec.agent, state, raw)
+      const receipt = completion.applyReceipt(ctx.komariAgent, exec.agent, raw)
       if (receipt.accepted) exec.concludeTurn()
       return receipt as unknown as JsonValue
     },
