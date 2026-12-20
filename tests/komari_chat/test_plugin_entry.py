@@ -259,6 +259,10 @@ async def _drive_entry(
         async def report_reply_failure(**kwargs: object) -> None:
             observed.reported.append(kwargs["failure"])
 
+        @staticmethod
+        def log_delivered_decision(_pending_reply: object) -> None:
+            return None
+
     _install_allowed_entry_dependencies(chat_module, monkeypatch, _Handler())
     monkeypatch.setattr(chat_module, "logger", _LoggerStub())
     await chat_module.handle_group_message(
@@ -447,6 +451,37 @@ async def test_entry_does_not_send_when_handler_returns_no_reply(
 
 
 @pytest.mark.asyncio
+async def test_build_send_reply_passes_concrete_delivery_request(
+    chat_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """入口发送窄接缝使用具体冻结数据类，而不是匿名鸭子类型载荷。"""
+    captured: list[object] = []
+
+    class _Sender:
+        def __init__(self, bot: object) -> None:
+            self.bot = bot
+
+        async def __call__(self, request: object) -> object:
+            captured.append(request)
+            return chat_module.ReplyDeliveryResult.delivered("7788")
+
+    monkeypatch.setattr(chat_module, "OneBotReplySender", _Sender)
+    pending = _pending_reply(reply="测试回复", reply_to_message_id="9")
+    send_reply = chat_module._build_send_reply(cast("Any", _EntryBot([])))
+
+    result = await send_reply(cast("Any", pending))
+
+    assert result is not None and result.state == "delivered"
+    assert len(captured) == 1
+    request = cast("Any", captured[0])
+    assert isinstance(request, chat_module.ReplyDeliveryRequest)
+    assert request.group_id == "114514"
+    assert request.reply == "测试回复"
+    assert request.reply_to_message_id == "9"
+
+
+@pytest.mark.asyncio
 async def test_llm_cq_literal_is_sent_as_one_plain_text_segment(
     chat_module: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -525,8 +560,8 @@ async def test_entry_logs_decision_payload_after_delivery(
             return pending
 
         @staticmethod
-        def _log_decision(payload: object) -> None:
-            logged.append(payload)
+        def log_delivered_decision(pending_reply: object) -> None:
+            logged.append(cast("Any", pending_reply).decision_payload)
 
     _install_allowed_entry_dependencies(chat_module, monkeypatch, _Handler())
 
@@ -571,8 +606,8 @@ async def test_entry_keeps_delivered_reply_when_decision_logging_fails(
             return pending
 
         @staticmethod
-        def _log_decision(payload: object) -> None:
-            observed.logged.append(payload)
+        def log_delivered_decision(pending_reply: object) -> None:
+            observed.logged.append(cast("Any", pending_reply).decision_payload)
             msg = "模拟判定日志写入失败"
             raise RuntimeError(msg)
 

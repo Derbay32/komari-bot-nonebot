@@ -26,6 +26,15 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class ReplyDeliveryRequest:
+    """发送边界消费的具体回复载荷（冻结的群、正文与引用目标）。"""
+
+    group_id: str | int
+    reply: str
+    reply_to_message_id: str | None = None
+
+
+@dataclass(frozen=True)
 class ReplyDeliveryResult:
     """平台发送结果翻译后的领域送达事实（两态、互斥）。
 
@@ -158,4 +167,9 @@ class OneBotReplySender:
         return ReplyDeliveryResult.delivered(self._platform_message_id(response))
 
 
-__all__ = ["DeliveryRequest", "OneBotReplySender", "ReplyDeliveryResult"]
+__all__ = [
+    "DeliveryRequest",
+    "OneBotReplySender",
+    "ReplyDeliveryRequest",
+    "ReplyDeliveryResult",
+]
