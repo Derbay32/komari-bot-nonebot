@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -46,7 +47,8 @@ from .conversation_segment_store import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Sequence
+    from typing import Any
 
     from komari_bot.plugins.komari_memory import HindsightMemoryService
 
@@ -494,6 +496,138 @@ class ConversationFlushOrchestrator:
             return
 
 
+#: 后台循环在编排器未就绪或单轮异常后的安静等待间隔（秒）。
+_FLUSH_WORKER_WAIT_SECONDS = 5.0
+
+
+def _default_context_store_getter() -> Any | None:
+    """惰性读取上下文插件持有的 store，避免模块加载期跨插件依赖。"""
+    from komari_bot.plugins import komari_context as komari_context_package
+
+    return komari_context_package.get_context_store()
+
+
+def _default_orchestrator_factory(redis_client: Any) -> ConversationFlushOrchestrator:
+    return ConversationFlushOrchestrator(
+        store=ConversationSegmentStore(redis_client),
+    )
+
+
+class ConversationFlushRuntime:
+    """记忆对话片段刷盘运行时的单一行生命周期拥有者。
+
+    独占缓存的编排器实例、组件指纹（上下文 store 身份）、``closing`` 关闭
+    闸门与后台 worker 任务句柄。关闭流程开始后接缝持续返回 ``None`` 且不再
+    重建，直到下一次显式 ``mark_open()`` / ``start()`` 启动周期。
+    """
+
+    def __init__(
+        self,
+        *,
+        context_store_getter: Callable[[], Any | None] | None = None,
+        orchestrator_factory: (
+            Callable[[Any], ConversationFlushOrchestrator] | None
+        ) = None,
+        sleep: Callable[[float], Awaitable[object]] | None = None,
+        create_task: (
+            Callable[[Coroutine[Any, Any, None]], asyncio.Task[None]] | None
+        ) = None,
+    ) -> None:
+        self._context_store_getter = context_store_getter or _default_context_store_getter
+        self._orchestrator_factory = (
+            orchestrator_factory or _default_orchestrator_factory
+        )
+        self._sleep: Callable[[float], Awaitable[object]] = sleep or asyncio.sleep
+        self._create_task: Callable[
+            [Coroutine[Any, Any, None]], asyncio.Task[None]
+        ] = create_task or asyncio.create_task
+        self._orchestrator: ConversationFlushOrchestrator | None = None
+        self._components: tuple[Any, ...] | None = None
+        self._closing = False
+        self._worker_task: asyncio.Task[None] | None = None
+
+    def mark_open(self) -> None:
+        """新启动周期开始：清除上一轮关闭标记，允许接缝重新构建编排器。"""
+        self._closing = False
+
+    def reset(self) -> None:
+        """清空缓存状态（测试隔离与显式重置；运行中的 worker 须先 ``stop()``）。"""
+        self._orchestrator = None
+        self._components = None
+        self._closing = False
+        self._worker_task = None
+
+    def get_orchestrator(self) -> ConversationFlushOrchestrator | None:
+        """构建/复用编排器；未就绪或正在关闭时安静返回 ``None``。"""
+        if self._closing:
+            return None
+        context_store = self._context_store_getter()
+        if context_store is None:
+            return None
+        redis_client = getattr(context_store, "redis", None)
+        if redis_client is None:
+            return None
+        components = (context_store,)
+        if self._orchestrator is None or self._components != components:
+            self._orchestrator = self._orchestrator_factory(redis_client)
+            self._components = components
+        return self._orchestrator
+
+    async def _worker_loop(self) -> None:
+        """固定扫描节奏的后台刷盘循环，异常单轮隔离后重试等待。"""
+        while True:
+            orchestrator = self.get_orchestrator()
+            if orchestrator is None:
+                # 上下文 Redis 未就绪或正在关闭：安静等待，不报错也不抢跑刷盘。
+                await self._sleep(_FLUSH_WORKER_WAIT_SECONDS)
+                continue
+            try:
+                await orchestrator.run_forever()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("[KomariChat] 记忆对话片段刷盘循环失败")
+                await self._sleep(_FLUSH_WORKER_WAIT_SECONDS)
+
+    async def start(self) -> None:
+        """开启新周期并幂等启动单个后台刷盘任务。"""
+        self.mark_open()
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = self._create_task(self._worker_loop())
+
+    async def stop(self) -> None:
+        """先停止常规循环，立即关闭接缝，再在预算内强制封口并尽力刷盘。"""
+        task = self._worker_task
+        self._worker_task = None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+        orchestrator = self._orchestrator
+        self._orchestrator = None
+        self._components = None
+        self._closing = True
+        if orchestrator is None:
+            return
+        await orchestrator.shutdown_flush(
+            timeout_seconds=SEGMENT_SHUTDOWN_TIMEOUT_SECONDS
+        )
+
+
+_default_runtime = ConversationFlushRuntime()
+
+
+def get_conversation_flush_runtime() -> ConversationFlushRuntime:
+    """返回本进程唯一的刷盘运行时控制器。"""
+    return _default_runtime
+
+
+def get_conversation_flush_orchestrator() -> ConversationFlushOrchestrator | None:
+    """进程级窄接缝：返回当前编排器，未就绪或正在关闭时返回 ``None``。"""
+    return _default_runtime.get_orchestrator()
+
+
 def _classify_unavailable(reason_code: str) -> _SubmitOutcome:
     """按安全失败码区分「永久丢弃」「清空整群」与「退避保留队头」。"""
     match reason_code:
@@ -513,8 +647,11 @@ __all__ = [
     "SEGMENT_SCHEMA_VERSION",
     "SEGMENT_SOURCE_TYPE",
     "ConversationFlushOrchestrator",
+    "ConversationFlushRuntime",
     "FlushDiagnostic",
     "build_segment_retain_request",
+    "get_conversation_flush_orchestrator",
+    "get_conversation_flush_runtime",
     "group_token",
     "segment_metadata",
     "segment_token",

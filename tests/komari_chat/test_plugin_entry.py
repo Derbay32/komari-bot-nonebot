@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import importlib.util
 import sys
 import types
@@ -602,140 +601,80 @@ async def test_entry_keeps_delivered_reply_when_decision_logging_fails(
     assert GROUP_ERROR_TEXT not in sent_texts
 
 
-# ── 片段刷盘生命周期（保留） ──────────────────────────────────
-
-
-class _FakeAsyncio:
-    """受控的 asyncio 命名空间：记录 create_task、门控 sleep。
-
-    monkeypatch 到 ``chat_module.asyncio`` 只替换被测模块的引用，
-    不触碰全局 asyncio 模块，避免干扰 pytest-asyncio 的事件循环。
-    每次 sleep 挂起在一个独立 Event 上，由测试逐个放行或直接取消任务。
-    """
-
-    CancelledError = asyncio.CancelledError
-
-    def __init__(self) -> None:
-        self.sleep_calls: list[float] = []
-        self.created_tasks: list[asyncio.Task[None]] = []
-        self._sleep_gates: list[asyncio.Event] = []
-
-    async def sleep(self, seconds: float) -> None:
-        """记录请求的等待间隔并挂起，直到测试放行或任务被取消。"""
-        self.sleep_calls.append(seconds)
-        gate = asyncio.Event()
-        self._sleep_gates.append(gate)
-        await gate.wait()
-
-    def release_next_sleep(self) -> None:
-        """放行当前挂起的那一拍 sleep（worker 串行，同一时刻至多一拍）。"""
-        self._sleep_gates[-1].set()
-
-    def create_task(self, coro: Any) -> asyncio.Task[None]:
-        task = asyncio.create_task(coro)
-        self.created_tasks.append(task)
-        return task
-
-
-async def _wait_for(
-    predicate: Callable[[], bool],
-    max_wait: float = 5.0,
-) -> None:
-    """轮询等待条件成立，避免依赖真实 wall-clock 长等待。"""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + max_wait
-    while not predicate():
-        if loop.time() > deadline:
-            msg = "等待 worker 节拍超时"
-            raise AssertionError(msg)
-        await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
-async def test_conversation_flush_loop_starts_and_flushes_on_shutdown(
+def test_get_or_build_handler_passes_flush_getter_seam(
     chat_module: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """TSK-223：生命周期并列启动片段刷盘循环，关闭时先停循环再预算内刷盘。"""
-    lifespan = chat_module.driver._lifespan
-    assert chat_module._start_conversation_flush_worker in lifespan._startup_funcs
-    assert chat_module._stop_conversation_flush_worker in lifespan._shutdown_funcs
+    """生产入口向 MessageHandler 显式注入刷盘编排器 getter 接缝。"""
+    captured: dict[str, object] = {}
 
-    fake_asyncio = _FakeAsyncio()
-    monkeypatch.setattr(chat_module, "asyncio", fake_asyncio)
-    started: list[int] = []
-    flushed: list[float] = []
+    class _Handler:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+            self.decision_engine = kwargs["decision_engine"]
+            self.redis = kwargs["redis"]
+            self.hindsight_memory = kwargs["hindsight_memory"]
 
-    class _Orchestrator:
-        async def run_forever(self) -> None:
-            started.append(1)
-            await asyncio.Event().wait()
+    def _flush_getter() -> None:
+        return None
 
-        async def shutdown_flush(self, timeout_seconds: float = 5.0) -> None:
-            flushed.append(timeout_seconds)
-
-    orchestrator = _Orchestrator()
+    redis_store = SimpleNamespace(redis=object())
+    monkeypatch.setattr(chat_module, "MessageHandler", _Handler)
+    monkeypatch.setattr(
+        chat_module,
+        "context_plugin",
+        SimpleNamespace(get_context_store=lambda: redis_store),
+    )
+    monkeypatch.setattr(
+        chat_module,
+        "memory_plugin",
+        SimpleNamespace(get_hindsight_memory=object),
+    )
+    monkeypatch.setattr(chat_module, "get_decision_engine", object)
     monkeypatch.setattr(
         chat_module,
         "get_conversation_flush_orchestrator",
-        lambda: orchestrator,
+        _flush_getter,
     )
 
-    state = chat_module._conversation_flush_state
-    await chat_module._start_conversation_flush_worker()
-    task = state.worker_task
-    assert task is not None
-    await _wait_for(lambda: started == [1])
-    assert not task.done()
+    handler = chat_module._get_or_build_handler()
 
-    await chat_module._start_conversation_flush_worker()
-    assert len(fake_asyncio.created_tasks) == 1
+    assert isinstance(handler, _Handler)
+    assert captured["conversation_flush_getter"] is _flush_getter
 
-    state.orchestrator = orchestrator
-    chat_module.conversation_runtime.set_conversation_flush_orchestrator(orchestrator)
-    await chat_module._stop_conversation_flush_worker()
 
-    assert state.worker_task is None
-    assert state.orchestrator is None
-    assert chat_module.conversation_runtime.get_conversation_flush_orchestrator() is None
-    assert flushed == [5.0]
-    assert task.cancelled()
+# ── 片段刷盘生命周期（TSK-241 单一运行时拥有者） ──────────────
 
 
 @pytest.mark.asyncio
-async def test_conversation_flush_loop_waits_quietly_without_context_store(
+async def test_conversation_flush_lifecycle_hooks_delegate_to_runtime(
     chat_module: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """上下文 Redis 未就绪时安静跳过，不构建编排器也不报错。"""
-    fake_asyncio = _FakeAsyncio()
-    monkeypatch.setattr(chat_module, "asyncio", fake_asyncio)
-    state = chat_module._conversation_flush_state
-    state.orchestrator = None
-    state.components = None
-    errors_logged: list[int] = []
+    """生命周期钩子只委托进程级刷盘运行时控制器。"""
+    lifespan = chat_module.driver._lifespan
+    assert chat_module._start_conversation_flush_runtime in lifespan._startup_funcs
+    assert chat_module._stop_conversation_flush_runtime in lifespan._shutdown_funcs
+
+    calls: list[str] = []
+
+    class _Runtime:
+        async def start(self) -> None:
+            calls.append("start")
+
+        async def stop(self) -> None:
+            calls.append("stop")
+
     monkeypatch.setattr(
         chat_module,
-        "logger",
-        SimpleNamespace(exception=lambda *_args, **_kwargs: errors_logged.append(1)),
+        "get_conversation_flush_runtime",
+        lambda: _Runtime(),
     )
 
-    class _Store:
-        @staticmethod
-        def get_context_store() -> object | None:
-            return None
+    await chat_module._start_conversation_flush_runtime()
+    await chat_module._stop_conversation_flush_runtime()
 
-    monkeypatch.setattr(chat_module, "context_plugin", _Store())
-
-    assert chat_module.get_conversation_flush_orchestrator() is None
-
-    await chat_module._start_conversation_flush_worker()
-    await _wait_for(lambda: len(fake_asyncio.sleep_calls) == 1)
-    assert fake_asyncio.sleep_calls == [5]
-    assert errors_logged == []
-
-    await chat_module._stop_conversation_flush_worker()
-    assert fake_asyncio.sleep_calls == [5]
+    assert calls == ["start", "stop"]
 
 
 @pytest.mark.asyncio
@@ -744,41 +683,46 @@ async def test_conversation_flush_seam_stays_closed_after_shutdown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """关闭流程开始后接缝持续返回 None，只在下一个启动周期才能重建。"""
-
-    class _Redis:
-        async def execute_command(self, *_args: object) -> object:
-            return []
-
-    class _Store:
-        redis = _Redis()
-
-    monkeypatch.setattr(
-        chat_module,
-        "context_plugin",
-        SimpleNamespace(get_context_store=lambda: _Store()),
+    from komari_bot.plugins.komari_chat.services.conversation_flush import (
+        ConversationFlushRuntime,
     )
-    state = chat_module._conversation_flush_state
-    state.orchestrator = None
-    state.components = None
-    chat_module.conversation_runtime.mark_conversation_flush_open()
 
+    flushed: list[float] = []
+    built: list[object] = []
+
+    class _FakeOrchestrator:
+        async def shutdown_flush(self, timeout_seconds: float = 5.0) -> None:
+            flushed.append(timeout_seconds)
+
+    def _factory(redis_client: object) -> Any:
+        built.append(redis_client)
+        return _FakeOrchestrator()
+
+    store = SimpleNamespace(redis=object())
+    runtime = ConversationFlushRuntime(
+        context_store_getter=lambda: store,
+        orchestrator_factory=_factory,
+    )
+    flush_module = sys.modules[chat_module.get_conversation_flush_runtime.__module__]
+    monkeypatch.setattr(flush_module, "_default_runtime", runtime)
+    assert chat_module.get_conversation_flush_runtime() is runtime
+
+    runtime.mark_open()
     orchestrator = chat_module.get_conversation_flush_orchestrator()
     assert orchestrator is not None
-    assert (
-        chat_module.conversation_runtime.get_conversation_flush_orchestrator()
-        is orchestrator
-    )
+    assert runtime.get_orchestrator() is orchestrator
 
-    await chat_module._stop_conversation_flush_worker()
+    await chat_module._stop_conversation_flush_runtime()
 
     assert chat_module.get_conversation_flush_orchestrator() is None, (
         "关闭竞态中的本次后置写入必须拿到 None 并安静跳过，而不是写入已收束实例"
     )
-    assert chat_module.conversation_runtime.get_conversation_flush_orchestrator() is None
-    assert state.orchestrator is None
+    assert runtime.get_orchestrator() is None
+    assert flushed == [5.0]
 
-    chat_module.conversation_runtime.mark_conversation_flush_open()
+    runtime.mark_open()
     rebuilt = chat_module.get_conversation_flush_orchestrator()
     assert rebuilt is not None
     assert rebuilt is not orchestrator
-    await chat_module._stop_conversation_flush_worker()
+    assert len(built) == 2
+    await chat_module._stop_conversation_flush_runtime()
