@@ -21,7 +21,7 @@ import json
 from datetime import UTC, datetime
 from importlib import import_module
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -45,6 +45,11 @@ from tests.komari_chat.conversation_segment_support import (
     build_hindsight_service,
     service_config,
 )
+from tests.komari_chat.handler_test_support import build_handler
+from tests.komari_chat.hindsight_recall_support import FakeHindsightMemory
+
+if TYPE_CHECKING:
+    from komari_bot.context.redis_store import MessageSchema
 
 GROUP_ID = "700100"
 USER_ID = "67890"
@@ -65,15 +70,17 @@ class _RecentContext:
     """近期上下文存储替身：记录已确认送达回复的幂等写入。"""
 
     def __init__(self) -> None:
-        self.messages: list[Any] = []
+        self.messages: list[MessageSchema] = []
         self.operations: list[tuple[str, int | None]] = []
         self._seen: set[str] = set()
+        self.redis = object()
 
-    async def push_message(self, _group_id: str, message: Any) -> None:
+    async def push_message(self, group_id: str, message: MessageSchema) -> None:
+        del group_id
         self.messages.append(message)
 
-    async def get_buffer(self, _group_id: str, *, limit: int = 10) -> list[Any]:
-        del limit
+    async def get_buffer(self, group_id: str, limit: int = 10) -> list[MessageSchema]:
+        del group_id, limit
         return list(self.messages)
 
     async def get_global_interaction_buffer(
@@ -265,11 +272,10 @@ def loop(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
 
 
-def _wire_entry(monkeypatch: pytest.MonkeyPatch, orchestrator: Any) -> None:
+def _wire_entry(monkeypatch: pytest.MonkeyPatch) -> None:
     chat_config = _chat_config()
     monkeypatch.setattr(mh, "get_config", lambda: chat_config)
     monkeypatch.setattr(mh, "get_context_config", lambda: chat_config)
-    monkeypatch.setattr(mh, "get_conversation_flush_orchestrator", lambda: orchestrator)
     monkeypatch.setattr(mh.time, "time", lambda: NOW)
 
     async def _not_superuser(_bot: object, _event: object) -> bool:
@@ -279,16 +285,12 @@ def _wire_entry(monkeypatch: pytest.MonkeyPatch, orchestrator: Any) -> None:
 
 
 def _handler(orchestrator: Any) -> Any:
-    from tests.komari_chat.hindsight_recall_support import FakeHindsightMemory
-
-    handler = mh.MessageHandler.__new__(mh.MessageHandler)
-    handler.redis = _RecentContext()  # type: ignore[assignment]
-    handler.hindsight_memory = FakeHindsightMemory()  # type: ignore[assignment]
-    handler.proactive_reservation = _Reservation()  # type: ignore[assignment]
-    handler.decision_engine = SimpleNamespace()  # type: ignore[assignment]
-    handler._reaction_tasks = set()
-    handler._conversation_flush = orchestrator  # type: ignore[assignment]
-    return handler
+    return build_handler(
+        redis=_RecentContext(),
+        hindsight_memory=FakeHindsightMemory(),
+        proactive_reservation=_Reservation(),
+        conversation_flush_getter=lambda: orchestrator,
+    )
 
 
 class _FavorabilityRecorder:
@@ -324,9 +326,7 @@ def _delivered_reply(
     """构造一条已送达回复载荷，返回驱动后置动作的协程工厂。"""
     recorder = _FavorabilityRecorder()
     monkeypatch.setattr(mh, "user_data_plugin", recorder)
-    chat_result = import_module(
-        "komari_bot.plugins.komari_chat.services.chat_result"
-    )
+    chat_result = import_module("komari_bot.plugins.komari_chat.services.chat_result")
     from komari_bot.context.redis_store import MessageSchema as ContextMessage
 
     pending_reply = SimpleNamespace(
@@ -371,7 +371,7 @@ async def test_user_message_and_delivered_reply_reach_hindsight_as_one_dialogue(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("TZ", "Asia/Shanghai")
-    _wire_entry(monkeypatch, loop.orchestrator)
+    _wire_entry(monkeypatch)
     handler = _handler(loop.orchestrator)
 
     await _ingest_user_message(handler)
@@ -408,7 +408,7 @@ async def test_tz_rendering_follows_the_process_timezone(
 ) -> None:
     """同一时刻在不同 ``TZ`` 下按本地带时区渲染，不影响片段身份。"""
     monkeypatch.setenv("TZ", "UTC")
-    _wire_entry(monkeypatch, loop.orchestrator)
+    _wire_entry(monkeypatch)
     handler = _handler(loop.orchestrator)
 
     await _ingest_user_message(handler)
@@ -426,7 +426,7 @@ async def test_delivered_reply_is_not_buffered_twice_on_repeat_delivery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """同一送达后置动作重复执行不会重复并入角色回复（事件键幂等）。"""
-    _wire_entry(monkeypatch, loop.orchestrator)
+    _wire_entry(monkeypatch)
     handler = _handler(loop.orchestrator)
     deliver = _delivered_reply(handler, monkeypatch)
 
@@ -447,7 +447,7 @@ async def test_synthetic_message_id_is_used_when_platform_id_is_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """平台未返回消息 ID 时近期上下文回退为 ``bot_{trigger}``，片段仍只并入一次。"""
-    _wire_entry(monkeypatch, loop.orchestrator)
+    _wire_entry(monkeypatch)
     handler = _handler(loop.orchestrator)
 
     await _ingest_user_message(handler)

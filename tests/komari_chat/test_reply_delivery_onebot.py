@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import asyncio
 from importlib import import_module, util
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from nonebot.adapters.onebot.v11 import ActionFailed
 from nonebot.exception import NetworkError
+
+from komari_bot.plugins.komari_chat.services.reply_delivery_onebot import (
+    ReplyDeliveryRequest,
+)
 
 
 class _Bot:
@@ -37,8 +40,8 @@ def _onebot_module() -> Any:
     return import_module(module_name)
 
 
-def _request(*, reply_to_message_id: str | None = "message-1") -> SimpleNamespace:
-    return SimpleNamespace(
+def _request(*, reply_to_message_id: str | None = "message-1") -> ReplyDeliveryRequest:
+    return ReplyDeliveryRequest(
         group_id="114514",
         reply="回复正文",
         reply_to_message_id=reply_to_message_id,
@@ -157,9 +160,7 @@ async def test_success_without_platform_message_id_is_still_delivered() -> None:
     module = _onebot_module()
     bot = _Bot([{}])
 
-    result = await module.OneBotReplySender(bot)(
-        _request(reply_to_message_id=None)
-    )
+    result = await module.OneBotReplySender(bot)(_request(reply_to_message_id=None))
 
     assert result == module.ReplyDeliveryResult.delivered()
 
@@ -178,3 +179,21 @@ async def test_cancelled_error_during_plain_retry_propagates() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await module.OneBotReplySender(bot)(_request())
+
+
+def test_reply_delivery_request_is_frozen_concrete_payload() -> None:
+    """发送请求是具体不可变数据类，不再是匿名鸭子类型对象。"""
+    from dataclasses import FrozenInstanceError
+
+    module = _onebot_module()
+    request = module.ReplyDeliveryRequest(
+        group_id="114514",
+        reply="回复正文",
+        reply_to_message_id="message-1",
+    )
+
+    assert request.group_id == "114514"
+    assert request.reply == "回复正文"
+    assert request.reply_to_message_id == "message-1"
+    with pytest.raises(FrozenInstanceError):
+        request.reply = "other"

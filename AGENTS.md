@@ -606,14 +606,14 @@ System One 不提供人为停用开关。
 #### 记忆对话片段缓冲与后台刷盘（TSK-223）
 
 修改片段切分、渲染格式或刷盘错误分类前，读取 [ADR-0025](<docs/adr/0025-hindsight-conversation-segment-retain.md>)。
-`komari_chat` 内的新流水线按四层拆分：`services/conversation_segment_store.py`（Redis 有界缓冲 + 单一原子 Lua 多路复用脚本）、`services/conversation_render.py`（纯函数对白渲染）、`services/conversation_flush.py`（后台刷盘编排器）、`services/conversation_runtime.py`（进程级窄接缝）。
+`komari_chat` 内的新流水线按三层拆分：`services/conversation_segment_store.py`（Redis 有界缓冲 + 单一原子 Lua 多路复用脚本）、`services/conversation_render.py`（纯函数对白渲染）、`services/conversation_flush.py`（后台刷盘编排器 + 单一拥有运行时控制器 `ConversationFlushRuntime`，统一持有缓存编排器、组件指纹、关闭闸门与 worker 任务）。
 键空间独立于近期上下文：`komari_chat:memory_segment:*`，客户端复用 `komari_context.get_context_store().redis`。
 切分阈值是内置常量：静默 `300` 秒、单段 `25` 条、正文 `16 KiB`、最长驻留 `1800` 秒、单群已封口队列 `8` 个、片段保留 `86400` 秒、关闭预算 `5.0` 秒；不得新增动态配置、PG 表或迁移。
 渲染按 `TZ` 环境变量输出本地带时区时间，正文/称呼/摘录中的换行一律转义为字面 `\n` 并剔除 NUL（行数恒等于条目数），请求 `timestamp` 锚定片段末条发言，`source_id` 为 `segment:<group_id>:<sha256(有序事件身份)>`。
 编排器先按时间封口，再按群串行提交队头：24 小时过期丢弃、提交前复查 `effect_business_admitted`（受限即原子清空整群缓冲）、`open_session()` 现取 `target_fingerprint` 动态绑定、`retain(submission_guard=实时准入)`；`document_conflict`/载荷非法丢弃并推进，其余非永久 `HindsightUnavailableError` 与传输异常按指数退避保留队头保序。
 诊断只记录错误码、群号哈希与片段标识哈希，绝不记录正文或凭据。
 插件入口只注册片段刷盘后台循环（ADR-0026 起不再有履约 worker）；关闭时先停循环，再 `shutdown_flush(timeout_seconds=5.0)` 强制封口并尽力刷盘，预算耗尽时已封口片段留在 Redis，下次启动自动续推。
-聊天入口（TSK-224/225）只经 `conversation_runtime.get_conversation_flush_orchestrator()` 取编排器并调用 `append_group_message` / `append_assistant_reply` / `notify`；未就绪返回 `None` 时视为本次不入缓冲，不得当成失败。
+聊天入口（TSK-224/225）只经 `conversation_flush.get_conversation_flush_orchestrator()` 取编排器并调用 `append_group_message` / `append_assistant_reply` / `notify`（生产入口向 `MessageHandler` 显式注入该 getter 接缝）；未就绪或正在关闭返回 `None` 时视为本次不入缓冲，不得当成失败。
 
 `process_message(..., reply_allowed=False)` 用于 chat 封禁：保留原消息的判定和缓冲写入，但在 `_attempt_reply()` 前返回，并记录 `blocked_by_user_ban`。
 

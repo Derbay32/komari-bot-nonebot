@@ -25,6 +25,11 @@ from tests.group_admission.chat_admission_support import (
     ScriptedAdjudicate,
     install_scripted_adjudicate,
 )
+from tests.komari_chat.handler_test_support import (
+    NullRecentContext,
+    build_handler,
+)
+from tests.komari_chat.hindsight_recall_support import FakeHindsightMemory
 
 pytestmark = pytest.mark.group_admission_acceptance
 
@@ -152,12 +157,13 @@ async def test_group_read_restricted_blocks_get_msg(
             get_msg_called.append(message_id)
             raise RuntimeError("模拟：受限接入下不应发生 get_msg")  # noqa: TRY003
 
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    handler = build_handler(
+        redis=NullRecentContext(),
+        hindsight_memory=FakeHindsightMemory(),
     )
     reply = SimpleNamespace(message_id="12")
 
-    await handler._refetch_reply(bot=cast("Any", _FakeBot()), reply=reply)
+    await handler._refetch_reply(bot=cast("Any", _FakeBot()), reply=cast("Any", reply))
 
     assert scripted.calls != [], "chat.group_read 读取前未调用 adjudicate"
     assert get_msg_called == [], "chat.group_read 在受限下仍发生了 get_msg 平台读取"
@@ -181,10 +187,10 @@ async def test_reaction_restricted_blocks_fire_and_forget(
     async def callback() -> None:
         fired.append(True)
 
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    handler = build_handler(
+        redis=NullRecentContext(),
+        hindsight_memory=FakeHindsightMemory(),
     )
-    handler._reaction_tasks = set()
 
     scheduled = handler._schedule_reply_reaction(callback)
     await asyncio.sleep(0)  # 允许任何已派发的 fire-and-forget 任务运行一次
@@ -225,10 +231,10 @@ async def test_fixed_failure_text_restricted_not_notified(
         lambda _redis: SimpleNamespace(),
     )
 
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    handler = build_handler(
+        redis=NullRecentContext(),
+        hindsight_memory=FakeHindsightMemory(),
     )
-    handler.redis = SimpleNamespace(redis=SimpleNamespace())
 
     event = SimpleNamespace(group_id=GROUP_ID, message_id=7)
     failure = SimpleNamespace(
@@ -245,7 +251,7 @@ async def test_fixed_failure_text_restricted_not_notified(
         bot=cast("Any", SimpleNamespace()),
         event=cast("Any", event),
         failure=cast("Any", failure),
-        reason="at",
+        reason="platform_summon",
     )
 
     assert scripted.calls != [], "chat.fixed_failure_text 拒绝前未调用 adjudicate"

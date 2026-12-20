@@ -13,6 +13,21 @@ from nonebot.adapters.onebot.v11 import Message, MessageSegment
 from nonebot.adapters.onebot.v11.event import Reply, Sender
 
 from komari_bot.context.redis_store import MessageSchema
+from komari_bot.decision.dispatch import DecisionDispatch
+from komari_bot.decision.jev import (
+    BusinessRoute,
+    DecisionReason,
+    DecisionResult,
+    DecisionStatus,
+    ReplyEligibility,
+)
+from komari_bot.plugins.komari_chat.handlers.message_handler import (
+    MessageHandler,
+    PendingReply,
+    ReplyFailureInfo,
+    ResolvedReplyContext,
+)
+from komari_bot.plugins.komari_chat.services.chat_result import ReplyResult
 from komari_bot.plugins.komari_chat.services.dsh_chat_service import (
     ImageTransportTaskError,
 )
@@ -21,10 +36,31 @@ from komari_bot.plugins.komari_chat.services.image_failure import (
     ImageUnderstandingFailureError,
 )
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
+from komari_bot.plugins.komari_chat.services.reply_delivery_onebot import (
+    ReplyDeliveryResult,
+)
+from tests.komari_chat.handler_test_support import (
+    ScriptedDecisionEngine,
+    chat_result,
+    make_decision_request,
+)
+from tests.komari_chat.handler_test_support import (
+    build_handler as build_shared_handler,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
+    from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
+
+    from komari_bot.plugins.komari_chat.handlers.message_handler import (
+        ReplySendCallback,
+        ReplyTriggeredCallback,
+    )
+    from komari_bot.plugins.komari_chat.services.dsh_chat_service import (
+        ChatConfigLike,
+    )
+    from komari_bot.plugins.komari_memory import HindsightRecallSession
 import pytest
 
 message_handler_module = import_module(
@@ -50,19 +86,17 @@ def _patch_both_configs(
     monkeypatch.setattr(message_handler_module, "get_context_config", stub)
 
 
-from tests.komari_chat.hindsight_recall_support import (
-    FakeHindsightMemory,
-    FakeRecallSession,
-    fake_recall_session,
-)
+from tests.komari_chat.hindsight_recall_support import FakeHindsightMemory
 
 
-def _attempt_recall_session(handler: object) -> FakeRecallSession:
-    memory = getattr(handler, "hindsight_memory", None)
-    if isinstance(memory, FakeHindsightMemory):
-        return fake_recall_session(memory)
-    return fake_recall_session(FakeHindsightMemory())
+@pytest.fixture(autouse=True)
+def _deny_superuser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The handler asks SUPERUSER permission; tests exercise ordinary users."""
 
+    async def _not_superuser(_bot: object, _event: object) -> bool:
+        return False
+
+    monkeypatch.setattr(message_handler_module, "SUPERUSER", _not_superuser)
 
 
 class _DebugFavorabilityWriteError(AssertionError):
@@ -78,26 +112,50 @@ class _FakeDshChat:
         content: str = "生成成功",
         delta: int | None = 1,
         reason: str | None = "测试",
-        error: Exception | None = None,
-        image_failure_summary: object | None = None,
+        error: BaseException | None = None,
+        image_failure_summary: ImageFailureSummary | None = None,
     ) -> None:
         self.content = content
         self.delta = delta
         self.reason = reason
         self.error = error
         self.image_failure_summary = image_failure_summary
-        self.calls: list[dict[str, Any]] = []
+        self.calls: list[dict[str, object]] = []
 
-    async def generate(self, **kwargs: object) -> object:
-        self.calls.append(kwargs)
+    async def generate(
+        self,
+        *,
+        message: MessageSchema,
+        recent_messages: Sequence[MessageSchema],
+        reply_context: ReplyContext | None,
+        recall_session: HindsightRecallSession,
+        request_trace_id: str,
+        config: ChatConfigLike,
+        bot_nickname: str,
+        caller_is_superuser: bool = False,
+        image_urls: Sequence[str] | None = None,
+    ) -> ReplyResult:
+        del recall_session, config
+        self.calls.append(
+            {
+                "message": message,
+                "recent_messages": recent_messages,
+                "reply_context": reply_context,
+                "request_trace_id": request_trace_id,
+                "bot_nickname": bot_nickname,
+                "caller_is_superuser": caller_is_superuser,
+                "image_urls": image_urls,
+            }
+        )
         if self.error is not None:
             raise self.error
-        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
+        return chat_result(
             content=self.content,
             favorability_delta=self.delta,
             favorability_reason=self.reason,
             image_failure_summary=self.image_failure_summary,
         )
+
 
 class _FakeEvent:
     def __init__(
@@ -107,28 +165,28 @@ class _FakeEvent:
         to_me: bool = False,
         reply: Reply | None = None,
         self_id: int = 669293859,
+        user_id: str = "user-1",
+        group_id: str = "group-1",
+        message_id: str = "msg-1",
+        nickname: str = "测试用户",
+        message: list[object] | None = None,
+        platform_summoned: bool = False,
     ) -> None:
+        self.text = text
         self._text = text
         self.to_me = to_me
         self.reply = reply
         self.self_id = self_id
+        self.user_id = user_id
+        self.group_id = group_id
+        self.message_id = message_id
+        self.nickname = nickname
+        self.sender = SimpleNamespace(nickname=nickname, card=nickname)
+        self.message = message if message is not None else []
+        self.platform_summoned = platform_summoned
 
     def get_plaintext(self) -> str:
         return self._text
-
-
-def _patch_config(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    bot_nickname: str = "小鞠知花",
-) -> None:
-    _patch_both_configs(
-        monkeypatch,
-        lambda: SimpleNamespace(
-            bot_nickname=bot_nickname,
-            bot_aliases=["小鞠", "小鞠知花", "komari"],
-        ),
-    )
 
 
 def _chat_memory_stub(**overrides: object) -> SimpleNamespace:
@@ -144,8 +202,6 @@ def _chat_memory_stub(**overrides: object) -> SimpleNamespace:
         "knowledge_limit": 3,
         "bot_nickname": "小鞠",
         "memory_agent_lock_timeout_seconds": 5,
-        "global_interaction_enabled": True,
-        "global_interaction_trigger_size": 20,
         "face_reaction_enabled": False,
         "face_reaction_id": "76",
         "image_understanding_mode": "delegated",
@@ -172,15 +228,26 @@ def _chat_memory_stub(**overrides: object) -> SimpleNamespace:
 
 
 class _FakeRedis:
-    def __init__(self, history: list[MessageSchema]) -> None:
-        self.history = list(history)
+    def __init__(
+        self,
+        history: list[MessageSchema] | None = None,
+        *,
+        get_buffer_error: BaseException | None = None,
+    ) -> None:
+        self.history = list(history or [])
         self.buffer_calls: list[dict[str, object]] = []
         self.pushed_messages: list[MessageSchema] = []
-        self.pushed_global_interactions: list[dict[str, object]] = []
-        self.global_interaction_buffer_calls: list[dict[str, object]] = []
+        self.get_buffer_error = get_buffer_error
+        self._redis_client = _FakeCooldownRedis()
+
+    @property
+    def redis(self) -> object:
+        return self._redis_client
 
     async def get_buffer(self, group_id: str, limit: int = 100) -> list[MessageSchema]:
         self.buffer_calls.append({"group_id": group_id, "limit": limit})
+        if self.get_buffer_error is not None:
+            raise self.get_buffer_error
         return list(self.history[-limit:])
 
     async def push_message(self, group_id: str, message: MessageSchema) -> None:
@@ -188,49 +255,32 @@ class _FakeRedis:
         self.pushed_messages.append(message)
         self.history.append(message)
 
-    async def get_global_interaction_buffer(
-        self,
-        user_id: str,
-        limit: int = 10,
-    ) -> list[dict[str, object]]:
-        self.global_interaction_buffer_calls.append(
-            {"user_id": user_id, "limit": limit}
-        )
-        return [{"event": "旧互动", "result": "旧回应", "emotion": "平静"}]
 
-    async def push_global_interaction(
+class _FakeCooldownRedis:
+    """Minimal Redis SET client needed by failure-notification cooldowns."""
+
+    async def set(
         self,
+        key: str,
+        value: object,
         *,
-        user_id: str,
-        record: dict[str, object],
-        trigger_size: int,
-    ) -> None:
-        self.pushed_global_interactions.append(
-            {"user_id": user_id, "record": record, "trigger_size": trigger_size}
-        )
-
-
-class _FakeQueryRewrite:
-    def __init__(self) -> None:
-        self.current_query: str | None = None
-        self.request_trace_id: str | None = None
-
-    async def rewrite_query(
-        self,
-        current_query: str,
-        *,
-        request_trace_id: str | None = None,
-    ) -> str:
-        self.current_query = current_query
-        self.request_trace_id = request_trace_id
-        return "重写后的查询"
+        ex: int | None = None,
+        nx: bool = False,
+    ) -> bool:
+        del key, value, ex, nx
+        return True
 
 
 class _FakeBot:
-    self_id = "669293859"
-
-    def __init__(self, payload: dict[str, object] | Exception | None = None) -> None:
+    def __init__(
+        self,
+        payload: dict[str, object] | Exception | None = None,
+        *,
+        self_id: str = "bot-1",
+    ) -> None:
         self.payload = payload
+        self.self_id = self_id
+        self.type = "OneBot V11"
         self.calls: list[int] = []
 
     async def get_msg(self, *, message_id: int) -> dict[str, object]:
@@ -265,6 +315,130 @@ def _build_reply(
         real_id=message_id,
         sender=_build_sender(sender_user_id, nickname=nickname),
         message=message,
+    )
+
+
+def _decision_result(
+    *,
+    route: BusinessRoute = "chat",
+    status: DecisionStatus = "success",
+    reason_code: DecisionReason = "classified",
+    force_reply: bool = True,
+    memory_candidate: bool = True,
+    effective_reply: ReplyEligibility | None = None,
+    retain_recent: bool | None = None,
+) -> DecisionResult:
+    return DecisionResult(
+        decision_id="decision-1",
+        status=status,
+        reason_code=reason_code,
+        route=route,
+        force_reply=force_reply,
+        effective_reply=(
+            effective_reply
+            if effective_reply is not None
+            else ("required" if force_reply else "optional")
+        ),
+        retain_recent=(
+            retain_recent if retain_recent is not None else memory_candidate
+        ),
+        memory_candidate=memory_candidate,
+    )
+
+
+class _FailureRecorder:
+    """Record ``report_reply_failure`` diagnostics without platform effects."""
+
+    def __init__(self) -> None:
+        self.failures: list[ReplyFailureInfo] = []
+        self.reasons: list[str | None] = []
+
+    async def __call__(
+        self,
+        *,
+        bot: object,
+        event: object,
+        failure: ReplyFailureInfo,
+        reason: str | None,
+    ) -> None:
+        del bot, event
+        self.failures.append(failure)
+        self.reasons.append(reason)
+
+
+def _record_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: MessageHandler,
+) -> _FailureRecorder:
+    recorder = _FailureRecorder()
+    monkeypatch.setattr(handler, "report_reply_failure", recorder)
+    return recorder
+
+
+def _build_handler(
+    *,
+    result: DecisionResult | None = None,
+    redis: _FakeRedis | _FakeRedisForDebug | None = None,
+    memory: FakeHindsightMemory | None = None,
+    reservation: _FakeProactiveReservation | None = None,
+    dsh_chat: _FakeDshChat | None = None,
+    orchestrator: _RecordingOrchestrator | None = None,
+) -> MessageHandler:
+    return build_shared_handler(
+        redis=redis if redis is not None else _FakeRedisForDebug(),
+        hindsight_memory=(memory if memory is not None else FakeHindsightMemory()),
+        proactive_reservation=(
+            reservation if reservation is not None else _FakeProactiveReservation()
+        ),
+        decision_engine=ScriptedDecisionEngine(
+            result if result is not None else _decision_result(),
+        ),
+        dsh_chat=dsh_chat if dsh_chat is not None else _FakeDshChat(),
+        conversation_flush_getter=lambda: orchestrator,
+    )
+
+
+async def _resolve_reply_context(
+    handler: MessageHandler,
+    *,
+    bot: _FakeBot,
+    event: _FakeEvent,
+    platform_summoned: bool,
+) -> ResolvedReplyContext:
+    return await handler._resolve_reply_context(
+        bot=cast("Bot", bot),
+        event=cast("GroupMessageEvent", event),
+        platform_summoned=platform_summoned,
+    )
+
+
+async def _process_message(
+    handler: MessageHandler,
+    event: _FakeEvent,
+    *,
+    send_reply: ReplySendCallback | None = None,
+    on_reply_triggered: ReplyTriggeredCallback | None = None,
+    reply_allowed: bool = True,
+    bot: _FakeBot | None = None,
+) -> PendingReply | None:
+    dispatch = DecisionDispatch(
+        make_decision_request(
+            group_id=event.group_id,
+            message_id=event.message_id,
+            user_id=event.user_id,
+            text=event.text,
+            display_name=event.nickname,
+            dispatch_id=f"dispatch-{event.message_id}",
+            real_platform_at=event.platform_summoned,
+        )
+    )
+    return await handler.process_message(
+        cast("Bot", bot if bot is not None else _FakeBot()),
+        cast("GroupMessageEvent", event),
+        on_reply_triggered,
+        decision_dispatch=dispatch,
+        reply_allowed=reply_allowed,
+        send_reply=send_reply,
     )
 
 
@@ -321,10 +495,7 @@ def test_read_buffers_uses_context_limit_instead_of_summary_limit(
         for index in range(20)
     ]
     redis = _FakeRedis(history)
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
+    handler = _build_handler(redis=redis)
     _patch_both_configs(
         monkeypatch,
         lambda: SimpleNamespace(
@@ -376,10 +547,7 @@ def test_read_buffers_excludes_chat_trigger_from_its_own_prompt_snapshot(
         )
     ]
     redis = _FakeRedis(history)
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
+    handler = _build_handler(redis=redis)
     _patch_both_configs(
         monkeypatch,
         lambda: SimpleNamespace(
@@ -410,7 +578,7 @@ def test_read_buffers_excludes_chat_trigger_from_its_own_prompt_snapshot(
     assert [message.message_id for message in redis.pushed_messages] == ["current"]
 
 
-def test_attempt_reply_delegates_to_dsh_service_without_side_effects(
+def test_process_message_delegates_to_dsh_service_without_side_effects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     previous_message = MessageSchema(
@@ -421,120 +589,79 @@ def test_attempt_reply_delegates_to_dsh_service_without_side_effects(
         timestamp=1.0,
         message_id="msg-1",
     )
-    current_message = MessageSchema(
-        user_id="user-1",
-        user_nickname="阿虚",
-        group_id="group-1",
-        content="当前待回复消息",
-        timestamp=2.0,
-        message_id="msg-2",
-    )
 
     redis = _FakeRedis([previous_message])
     memory = FakeHindsightMemory()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler.hindsight_memory = memory
     service = _FakeDshChat(content="收到啦", delta=1, reason="正常互动")
-    handler.dsh_chat = service
+    handler = _build_handler(redis=redis, memory=memory, dsh_chat=service)
     _patch_both_configs(monkeypatch, lambda: _chat_memory_stub())
-
-    result = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=current_message,
-            reply_to_message_id=current_message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-        )
+    event = _FakeEvent(
+        "当前待回复消息",
+        user_id="user-1",
+        group_id="group-1",
+        message_id="msg-2",
+        nickname="阿虚",
+        platform_summoned=True,
     )
 
-    pending_reply = result[0]
+    pending_reply = asyncio.run(_process_message(handler, event))
+
     assert pending_reply is not None
     assert pending_reply.reply == "收到啦"
-    assert pending_reply.reply_to_message_id == current_message.message_id
+    assert pending_reply.reply_to_message_id == "msg-2"
     assert len(service.calls) == 1
     call = service.calls[0]
-    assert call["message"] is current_message
-    assert [message.message_id for message in call["recent_messages"]] == ["msg-1"]
-    assert call["image_urls"] is None
+    dsh_message = cast("MessageSchema", call["message"])
+    assert dsh_message.message_id == "msg-2"
+    assert dsh_message.user_id == "user-1"
+    assert dsh_message.user_nickname == "阿虚"
+    assert dsh_message.group_id == "group-1"
+    assert dsh_message.content == "当前待回复消息"
+    recent_messages = cast("list[MessageSchema]", call["recent_messages"])
+    assert [message.message_id for message in recent_messages] == ["msg-1"]
+    assert call["image_urls"] == []
     assert call["request_trace_id"] == "chat-msg-2"
-    assert redis.global_interaction_buffer_calls == []
-    assert redis.pushed_global_interactions == []
+    assert [message.message_id for message in redis.pushed_messages] == ["msg-2"]
+
 
 def _wire_reaction_sent_case(
     monkeypatch: "pytest.MonkeyPatch",
     *,
     face_reaction_enabled: bool,
-) -> tuple[Any, MessageSchema]:
+) -> tuple[MessageHandler, _FakeRedisForDebug, _FakeEvent]:
     """reaction_sent 字段双分支公共布线（KOMARIBOT-11）。"""
     redis = _FakeRedisForDebug()
     memory = FakeHindsightMemory()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler.hindsight_memory = memory
-    handler._reaction_tasks = set()
-    handler.dsh_chat = _FakeDshChat()
-
+    handler = _build_handler(redis=redis, memory=memory, dsh_chat=_FakeDshChat())
     _patch_both_configs(
         monkeypatch,
         lambda: _chat_memory_stub(
-            proactive_enabled=False,
-            context_messages_limit=10,
-            summary_max_buffer_size=500,
-            memory_search_limit=3,
-            bot_nickname="小鞠",
-            memory_agent_lock_timeout_seconds=5,
-            global_interaction_enabled=True,
-            global_interaction_trigger_size=20,
             face_reaction_enabled=face_reaction_enabled,
             face_reaction_id="76",
             image_understanding_mode="native",
             error_notify_enabled=False,
         ),
     )
-    message = MessageSchema(
+    event = _FakeEvent(
+        "待回复",
         user_id="user-1",
-        user_nickname="测试用户",
         group_id="group-1",
-        content="待回复",
-        timestamp=1.0,
         message_id="msg-1",
+        nickname="测试用户",
+        platform_summoned=True,
     )
-    return handler, message
+    return handler, redis, event
 
 
-def _run_reaction_sent_attempt(handler: Any, message: MessageSchema) -> Any:
+def _run_reaction_sent_attempt(
+    handler: MessageHandler,
+    event: _FakeEvent,
+) -> PendingReply | None:
     async def _dummy_reaction() -> None:
         return None
 
     return asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=message,
-            reply_to_message_id=message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-            on_reply_triggered=_dummy_reaction,
-        )
+        _process_message(handler, event, on_reply_triggered=_dummy_reaction)
     )
 
 
@@ -542,32 +669,30 @@ def test_pending_reply_reaction_sent_true_when_reaction_dispatched(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """KOMARIBOT-11：表情真实派发时 PendingReply.reaction_sent=True。"""
-    handler, message = _wire_reaction_sent_case(monkeypatch, face_reaction_enabled=True)
-    pending_reply, stored, failure = _run_reaction_sent_attempt(handler, message)
-    assert failure is None
-    assert stored is True
+    handler, redis, event = _wire_reaction_sent_case(
+        monkeypatch, face_reaction_enabled=True
+    )
+    pending_reply = _run_reaction_sent_attempt(handler, event)
     assert pending_reply is not None
     assert pending_reply.reaction_sent is True
+    assert [message.message_id for message in redis.pushed_messages] == ["msg-1"]
 
 
 def test_pending_reply_reaction_sent_false_when_reaction_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """KOMARIBOT-11：face_reaction_enabled=False 边界下 reaction_sent=False。"""
-    handler, message = _wire_reaction_sent_case(
+    handler, redis, event = _wire_reaction_sent_case(
         monkeypatch, face_reaction_enabled=False
     )
-    pending_reply, stored, failure = _run_reaction_sent_attempt(handler, message)
-    assert failure is None
-    assert stored is True
+    pending_reply = _run_reaction_sent_attempt(handler, event)
     assert pending_reply is not None
     assert pending_reply.reaction_sent is False
+    assert [message.message_id for message in redis.pushed_messages] == ["msg-1"]
 
 
 def test_resolve_reply_context_builds_user_side_text_context() -> None:
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
+    handler = _build_handler()
     event = _FakeEvent(
         "你怎么看",
         to_me=True,
@@ -579,7 +704,8 @@ def test_resolve_reply_context_builds_user_side_text_context() -> None:
     )
 
     result = asyncio.run(
-        handler._resolve_reply_context(
+        _resolve_reply_context(
+            handler,
             bot=_FakeBot(),
             event=event,
             platform_summoned=True,
@@ -597,9 +723,7 @@ def test_resolve_reply_context_builds_user_side_text_context() -> None:
 
 
 def test_resolve_reply_context_builds_assistant_side_text_context() -> None:
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
+    handler = _build_handler()
     event = _FakeEvent(
         "继续说",
         to_me=True,
@@ -612,7 +736,8 @@ def test_resolve_reply_context_builds_assistant_side_text_context() -> None:
     )
 
     result = asyncio.run(
-        handler._resolve_reply_context(
+        _resolve_reply_context(
+            handler,
             bot=_FakeBot(),
             event=event,
             platform_summoned=True,
@@ -625,9 +750,7 @@ def test_resolve_reply_context_builds_assistant_side_text_context() -> None:
 
 
 def test_resolve_reply_context_extracts_image_sources_from_url_and_file() -> None:
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
+    handler = _build_handler()
     reply_message = Message(
         [
             MessageSegment("image", {"url": "https://example.com/a.png"}),
@@ -645,7 +768,8 @@ def test_resolve_reply_context_extracts_image_sources_from_url_and_file() -> Non
     )
 
     result = asyncio.run(
-        handler._resolve_reply_context(
+        _resolve_reply_context(
+            handler,
             bot=_FakeBot(),
             event=event,
             platform_summoned=True,
@@ -663,9 +787,7 @@ def test_resolve_reply_context_extracts_image_sources_from_url_and_file() -> Non
 
 
 def test_resolve_reply_context_refetches_when_image_source_is_missing() -> None:
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
+    handler = _build_handler()
     event = _FakeEvent(
         "图呢",
         to_me=True,
@@ -693,7 +815,8 @@ def test_resolve_reply_context_refetches_when_image_source_is_missing() -> None:
     )
 
     result = asyncio.run(
-        handler._resolve_reply_context(
+        _resolve_reply_context(
+            handler,
             bot=bot,
             event=event,
             platform_summoned=True,
@@ -709,9 +832,7 @@ def test_resolve_reply_context_refetches_when_image_source_is_missing() -> None:
 
 
 def test_resolve_reply_context_skips_when_message_is_not_to_bot() -> None:
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
+    handler = _build_handler()
     bot = _FakeBot(
         {
             "time": 1,
@@ -734,7 +855,8 @@ def test_resolve_reply_context_skips_when_message_is_not_to_bot() -> None:
     )
 
     result = asyncio.run(
-        handler._resolve_reply_context(
+        _resolve_reply_context(
+            handler,
             bot=bot,
             event=event,
             platform_summoned=False,
@@ -752,34 +874,31 @@ def test_resolve_reply_context_skips_when_message_is_not_to_bot() -> None:
 class _FakeRedisForDebug:
     """Debug 测试用 Redis：记录所有副作用调用。"""
 
-    def __init__(self, history: list[MessageSchema] | None = None) -> None:
+    def __init__(
+        self,
+        history: list[MessageSchema] | None = None,
+        *,
+        get_buffer_error: BaseException | None = None,
+    ) -> None:
         self.history = list(history or [])
         self.pushed_messages: list[MessageSchema] = []
-        self.pushed_global_interactions: list[dict[str, object]] = []
-        self.global_interaction_buffer_calls: list[dict[str, object]] = []
+        self.buffer_calls: list[dict[str, object]] = []
+        self.get_buffer_error = get_buffer_error
+        self._redis_client = _FakeCooldownRedis()
+
+    @property
+    def redis(self) -> object:
+        return self._redis_client
 
     async def get_buffer(self, group_id: str, limit: int = 100) -> list[MessageSchema]:
-        del group_id, limit
+        self.buffer_calls.append({"group_id": group_id, "limit": limit})
+        if self.get_buffer_error is not None:
+            raise self.get_buffer_error
         return list(self.history)
 
     async def push_message(self, group_id: str, message: MessageSchema) -> None:
         del group_id
         self.pushed_messages.append(message)
-
-    async def get_global_interaction_buffer(
-        self, user_id: str, limit: int = 10
-    ) -> list[dict[str, object]]:
-        self.global_interaction_buffer_calls.append(
-            {"user_id": user_id, "limit": limit}
-        )
-        return []
-
-    async def push_global_interaction(
-        self, *, user_id: str, record: dict[str, object], trigger_size: int
-    ) -> None:
-        self.pushed_global_interactions.append(
-            {"user_id": user_id, "record": record, "trigger_size": trigger_size}
-        )
 
 
 class _FakeProactiveLease:
@@ -835,15 +954,21 @@ class _FakeProactiveReservation:
         cooldown_seconds: int = 300,
         denied_reason: str | None = None,
         confirm_error: BaseException | None = None,
+        reserve_error: BaseException | None = None,
     ) -> None:
         self.cooldown_seconds = cooldown_seconds
         self.denied_reason = denied_reason
         self.confirm_error = confirm_error
+        self.reserve_error = reserve_error
+        self.reserve_calls: list[tuple[str, str]] = []
         self.last_lease: _FakeProactiveLease | None = None
 
     async def reserve(
         self, group_id: str, reservation_id: str
     ) -> _FakeProactiveLease | ReservationDenied:
+        self.reserve_calls.append((group_id, reservation_id))
+        if self.reserve_error is not None:
+            raise self.reserve_error
         if self.denied_reason is not None:
             return ReservationDenied(
                 group_id=group_id,
@@ -856,14 +981,63 @@ class _FakeProactiveReservation:
 
 
 class _RecordingOrchestrator:
-    """记录 append_assistant_reply 参数的群对话片段编排器替身。"""
+    """记录群对话片段写入参数的编排器替身。"""
 
     def __init__(self, error: BaseException | None = None) -> None:
         self.calls: list[dict[str, object]] = []
+        self.group_calls: list[dict[str, object]] = []
         self.error = error
 
-    async def append_assistant_reply(self, **kwargs: object) -> bool:
-        self.calls.append(dict(kwargs))
+    async def append_group_message(
+        self,
+        *,
+        group_id: str,
+        message_id: str,
+        user_id: str,
+        nickname: str | None,
+        body: str,
+        timestamp: float,
+        image_present: bool = False,
+        image_description: str | None = None,
+        references: Sequence[str] = (),
+        reference_excerpt: str | None = None,
+    ) -> bool:
+        self.group_calls.append(
+            {
+                "group_id": group_id,
+                "message_id": message_id,
+                "user_id": user_id,
+                "nickname": nickname,
+                "body": body,
+                "timestamp": timestamp,
+                "image_present": image_present,
+                "image_description": image_description,
+                "references": references,
+                "reference_excerpt": reference_excerpt,
+            }
+        )
+        return True
+
+    async def append_assistant_reply(
+        self,
+        *,
+        group_id: str,
+        trigger_message_id: str,
+        body: str,
+        timestamp: float,
+        role_name: str | None = None,
+        references: Sequence[str] = (),
+    ) -> bool:
+        self.calls.append(
+            {
+                "group_id": group_id,
+                "trigger_message_id": trigger_message_id,
+                "body": body,
+                "timestamp": timestamp,
+                "role_name": role_name,
+                "references": references,
+            }
+        )
         if self.error is not None:
             raise self.error
         return True
@@ -882,12 +1056,6 @@ class _FakeUserData:
             raise self.error
 
 
-def _delivery_module() -> Any:
-    return import_module(
-        "komari_bot.plugins.komari_chat.services.reply_delivery_onebot"
-    )
-
-
 def _decision_module() -> Any:
     return import_module("komari_bot.plugins.komari_decision")
 
@@ -901,23 +1069,38 @@ def _recording_observe(observed: list[dict[str, object]]):
     return _observe
 
 
+def _post_action_event() -> _FakeEvent:
+    return _FakeEvent(
+        "消息",
+        user_id="user-42",
+        group_id="group-actions",
+        message_id="msg-actions",
+        nickname="测试用户",
+        platform_summoned=False,
+    )
+
+
 def _make_post_action_handler(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    redis: object,
+    redis: _FakeRedisForDebug,
     orchestrator: _RecordingOrchestrator,
     observed: list[dict[str, object]] | None = None,
     reservation: _FakeProactiveReservation | None = None,
-) -> Any:
-    """构造只覆盖后置动作路径的 handler：读缓冲/生成固定为成功。"""
+) -> MessageHandler:
+    """构造覆盖后置动作路径的 handler（真实协作者 + 假生成/存储）。"""
     user_data = _FakeUserData()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    handler = _build_handler(
+        result=_decision_result(force_reply=False, memory_candidate=False),
+        redis=redis,
+        reservation=reservation or _FakeProactiveReservation(),
+        dsh_chat=_FakeDshChat(
+            content="后置动作回复",
+            delta=5,
+            reason="测试",
+        ),
+        orchestrator=orchestrator,
     )
-    handler.redis = redis
-    handler._reaction_tasks = set()
-    handler._conversation_flush = orchestrator
-    handler.proactive_reservation = reservation or _FakeProactiveReservation()
     monkeypatch.setattr(message_handler_module, "user_data_plugin", user_data)
     if observed is not None:
         monkeypatch.setattr(
@@ -925,67 +1108,27 @@ def _make_post_action_handler(
             "observe_delivered_reply",
             _recording_observe(observed),
         )
-
-    async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
-        return [], True
-
-    async def _fake_generate_core(**_kwargs: object) -> object:
-        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
-            content="后置动作回复",
-            favorability_delta=5,
-            favorability_reason="测试",
-        )
-
-    monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
-    monkeypatch.setattr(handler, "_generate_reply_core", _fake_generate_core)
-    monkeypatch.setattr(
-        message_handler_module,
-        "get_config",
-        lambda: SimpleNamespace(
+    _patch_both_configs(
+        monkeypatch,
+        lambda: _chat_memory_stub(
             bot_nickname="小鞠",
             proactive_enabled=True,
-            proactive_max_per_hour=3,
-            proactive_reservation_ttl_seconds=360,
-            proactive_cooldown=300,
             face_reaction_enabled=False,
             face_reaction_id=None,
         ),
-    )
-    monkeypatch.setattr(
-        message_handler_module,
-        "get_context_config",
-        lambda: SimpleNamespace(bot_nickname="小鞠"),
     )
     return handler
 
 
 async def _run_post_action_attempt(
-    handler: Any,
+    handler: MessageHandler,
     *,
     send: _SendRecorder,
-) -> tuple[Any, bool, Any]:
-    """以固定消息驱动 ``_attempt_reply`` 的后置动作路径。"""
-    message = MessageSchema(
-        user_id="user-42",
-        user_nickname="测试用户",
-        group_id="group-actions",
-        content="消息",
-        timestamp=1.0,
-        message_id="msg-actions",
-    )
-    return await handler._attempt_reply(
-        bot_self_id="bot-1",
-        adapter_name="OneBot V11",
-        message=message,
-        reply_to_message_id="quoted-9",
-        image_urls=None,
-        reply_context=None,
-        reply_context_requested=False,
-        reply_context_refetched=False,
-        force_reply=False,
-        reason="score",
-        recall_session=_attempt_recall_session(handler),
-        store_current=True,
+) -> PendingReply | None:
+    """以固定消息驱动 process_message 的后置动作路径。"""
+    return await _process_message(
+        handler,
+        _post_action_event(),
         send_reply=send,
     )
 
@@ -1009,14 +1152,13 @@ class _SendRecorder:
         self.quiet_drop = quiet_drop
         self.calls: list[object] = []
 
-    async def __call__(self, pending_reply: object) -> object:
+    async def __call__(self, pending_reply: PendingReply) -> ReplyDeliveryResult | None:
         self.calls.append(pending_reply)
-        module = _delivery_module()
         if self.quiet_drop:
             return None
         if self.state == "delivered":
-            return module.ReplyDeliveryResult.delivered(self.platform_message_id)
-        return module.ReplyDeliveryResult.not_delivered(
+            return ReplyDeliveryResult.delivered(self.platform_message_id)
+        return ReplyDeliveryResult.not_delivered(
             error_type=self.error_type,
             error_summary=self.error_summary,
         )
@@ -1028,36 +1170,27 @@ def test_generate_debug_reply_skips_all_side_effects(
     """验证 debug reply 路径不触发 Redis push、好感度 adjust、互动写入、冷却/频控。"""
     redis = _FakeRedisForDebug()
     memory = FakeHindsightMemory()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler.hindsight_memory = memory
-    handler.dsh_chat = _FakeDshChat(
-        content="debug测试回复",
-        delta=1,
-        reason="debug测试",
+    reservation = _FakeProactiveReservation()
+    handler = _build_handler(
+        redis=redis,
+        memory=memory,
+        reservation=reservation,
+        dsh_chat=_FakeDshChat(
+            content="debug测试回复",
+            delta=1,
+            reason="debug测试",
+        ),
     )
 
     async def _forbidden_adjust(*_args: object, **_kwargs: object) -> object:
         raise _DebugFavorabilityWriteError
 
-    monkeypatch.setattr(
-        user_data_module, "adjust_user_favorability", _forbidden_adjust
-    )
+    monkeypatch.setattr(user_data_module, "adjust_user_favorability", _forbidden_adjust)
 
     # 注入必要的全局配置
     _patch_both_configs(
         monkeypatch,
-        lambda: _chat_memory_stub(
-            summary_max_buffer_size=500,
-            memory_search_limit=3,
-            bot_nickname="小鞠",
-            memory_agent_lock_timeout_seconds=5,
-            global_interaction_enabled=True,
-            global_interaction_trigger_size=20,
-            image_understanding_mode="native",
-        ),
+        lambda: _chat_memory_stub(image_understanding_mode="native"),
     )
 
     result = asyncio.run(
@@ -1081,11 +1214,8 @@ def test_generate_debug_reply_skips_all_side_effects(
 
     # 断言零副作用
     assert redis.pushed_messages == []  # 没有 push 当前消息或 AI 回复
-    assert redis.pushed_global_interactions == []  # 没有写互动历史
-    # debug 路径不触达预占 module（冷却/频控零副作用）：本测试未布线
-    # proactive_reservation，任何预占触达都会以 AttributeError 红灯
+    assert reservation.reserve_calls == []  # 冷却/频控零副作用
     assert memory.recall_calls == []  # fake service owns recall in this seam test
-
 
 
 def test_generate_debug_reply_projects_partial_image_summary_without_effects(
@@ -1103,45 +1233,31 @@ def test_generate_debug_reply_projects_partial_image_summary_without_effects(
         error_types=("image_unavailable",),
         stages=("download",),
     )
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler.hindsight_memory = memory
-    handler.dsh_chat = _FakeDshChat(
-        content="debug附图回复",
-        delta=0,
-        reason="无变化",
-        image_failure_summary=summary,
+    handler = _build_handler(
+        redis=redis,
+        memory=memory,
+        dsh_chat=_FakeDshChat(
+            content="debug附图回复",
+            delta=0,
+            reason="无变化",
+            image_failure_summary=summary,
+        ),
     )
     _patch_both_configs(monkeypatch, lambda: _chat_memory_stub())
 
     async def _forbidden_adjust(*_args: object, **_kwargs: object) -> object:
         raise _DebugFavorabilityWriteError
 
-    monkeypatch.setattr(
-        user_data_module, "adjust_user_favorability", _forbidden_adjust
-    )
+    monkeypatch.setattr(user_data_module, "adjust_user_favorability", _forbidden_adjust)
 
-    def _forbidden_notifier(*_args: object, **_kwargs: object) -> object:
+    built_notifiers: list[object] = []
+
+    def _record_notifier(*args: object, **kwargs: object) -> object:
+        built_notifiers.append((args, kwargs))
         raise AssertionError("debug must not construct the notifier")  # noqa: TRY003
 
     monkeypatch.setattr(
-        message_handler_module, "GroupTaskFailureNotifier", _forbidden_notifier
-    )
-
-    async def _forbidden_notify(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("debug must not notify")  # noqa: TRY003
-
-    monkeypatch.setattr(handler, "_notify_image_failure_summary", _forbidden_notify)
-
-    async def _forbidden_summary_adjust(
-        *_args: object, **_kwargs: object
-    ) -> object:
-        raise _DebugFavorabilityWriteError
-
-    monkeypatch.setattr(
-        user_data_module, "adjust_user_favorability", _forbidden_summary_adjust
+        message_handler_module, "GroupTaskFailureNotifier", _record_notifier
     )
 
     result = asyncio.run(
@@ -1160,8 +1276,9 @@ def test_generate_debug_reply_projects_partial_image_summary_without_effects(
     assert "http" not in str(rendered)
     assert "base64" not in str(rendered)
     assert redis.pushed_messages == []
-    assert redis.pushed_global_interactions == []
     assert memory.retain_calls == []
+    assert built_notifiers == []
+
 
 def test_generate_debug_reply_uses_explicit_request_trace_id(
     monkeypatch: pytest.MonkeyPatch,
@@ -1169,13 +1286,8 @@ def test_generate_debug_reply_uses_explicit_request_trace_id(
     """TSK-200/TSK-203: the command trace ID reaches the same DSH service."""
     redis = _FakeRedisForDebug()
     memory = FakeHindsightMemory()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler.hindsight_memory = memory
     service = _FakeDshChat(content="带trace的回复", delta=2, reason="trace测试")
-    handler.dsh_chat = service
+    handler = _build_handler(redis=redis, memory=memory, dsh_chat=service)
     _patch_both_configs(monkeypatch, lambda: _chat_memory_stub())
 
     result = asyncio.run(
@@ -1192,29 +1304,14 @@ def test_generate_debug_reply_uses_explicit_request_trace_id(
     assert service.calls[0]["request_trace_id"] == "debug-reply-supplied"
     assert result.reply == "带trace的回复"
 
-class _DebugImageService:
-    def __init__(self, error: BaseException) -> None:
-        self.error = error
-        self.calls: list[dict[str, object]] = []
-
-    async def generate(self, **kwargs: object) -> object:
-        self.calls.append(dict(kwargs))
-        raise self.error
-
 
 def _debug_handler_with_service(
     monkeypatch: pytest.MonkeyPatch,
-    service: _DebugImageService,
-) -> Any:
+    service: _FakeDshChat,
+) -> tuple[MessageHandler, _FakeRedisForDebug, FakeHindsightMemory]:
     redis = _FakeRedisForDebug()
     memory = FakeHindsightMemory()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler.hindsight_memory = memory
-    handler._reaction_tasks = set()
-    handler.dsh_chat = service
+    handler = _build_handler(redis=redis, memory=memory, dsh_chat=service)
     _patch_both_configs(monkeypatch, lambda: _chat_memory_stub())
     return handler, redis, memory
 
@@ -1223,17 +1320,8 @@ def test_generate_debug_reply_transport_failure_has_no_business_effects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Debug surfaces a safe transport failure without falling back or writing."""
-    redis = _FakeRedisForDebug()
-    memory = FakeHindsightMemory()
-    service = _DebugImageService(ImageTransportTaskError("invalid_image_input"))
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler.hindsight_memory = memory
-    handler._reaction_tasks = set()
-    handler.dsh_chat = service
-    _patch_both_configs(monkeypatch, lambda: _chat_memory_stub())
+    service = _FakeDshChat(error=ImageTransportTaskError("invalid_image_input"))
+    handler, redis, memory = _debug_handler_with_service(monkeypatch, service)
 
     reply_ctx = ReplyContext(
         source_side="user",
@@ -1262,8 +1350,9 @@ def test_generate_debug_reply_transport_failure_has_no_business_effects(
     assert "example.com" not in str(exc_info.value)
     assert memory.open_calls == 1
     assert redis.pushed_messages == []
-    assert redis.pushed_global_interactions == []
-    assert service.calls and service.calls[0]["image_urls"] == ["https://example.com/img.png"]
+    assert service.calls and service.calls[0]["image_urls"] == [
+        "https://example.com/img.png"
+    ]
 
 
 def test_generate_debug_reply_image_failure_never_notifies_or_returns_summary(
@@ -1281,7 +1370,7 @@ def test_generate_debug_reply_image_failure_never_notifies_or_returns_summary(
             stages=("download",),
         )
     )
-    service = _DebugImageService(error)
+    service = _FakeDshChat(error=error)
     handler, redis, _memory = _debug_handler_with_service(monkeypatch, service)
 
     class _RecordingBot:
@@ -1297,17 +1386,15 @@ def test_generate_debug_reply_image_failure_never_notifies_or_returns_summary(
 
     bot = _RecordingBot()
 
-    def _forbidden_notifier(*_args: object, **_kwargs: object) -> object:
+    built_notifiers: list[object] = []
+
+    def _record_notifier(*args: object, **kwargs: object) -> object:
+        built_notifiers.append((args, kwargs))
         raise AssertionError("debug 路径禁止构造通知器")  # noqa: TRY003
 
     monkeypatch.setattr(
-        message_handler_module, "GroupTaskFailureNotifier", _forbidden_notifier
+        message_handler_module, "GroupTaskFailureNotifier", _record_notifier
     )
-
-    async def _forbidden_notify(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("debug 路径禁止调用汇总")  # noqa: TRY003
-
-    monkeypatch.setattr(handler, "_notify_image_failure_summary", _forbidden_notify)
 
     with pytest.raises(ImageUnderstandingFailureError):
         asyncio.run(
@@ -1325,55 +1412,40 @@ def test_generate_debug_reply_image_failure_never_notifies_or_returns_summary(
     assert bot.calls == []
     assert service.calls
     assert redis.pushed_messages == []
+    assert built_notifiers == []
 
-def test_normal_attempt_reply_defers_side_effects_until_delivery(
+
+def test_process_message_defers_side_effects_until_delivery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证正常回复仅在确认送达后提交副作用。"""
-    current_message = MessageSchema(
-        user_id="user-1",
-        user_nickname="阿虚",
-        group_id="group-1",
-        content="当前待回复消息",
-        timestamp=2.0,
-        message_id="msg-normal-1",
-    )
     redis = _FakeRedisForDebug()
     memory = FakeHindsightMemory()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    handler = _build_handler(
+        redis=redis,
+        memory=memory,
+        dsh_chat=_FakeDshChat(content="正常回复", delta=1, reason="正常互动"),
     )
-    handler.redis = redis
-    handler.hindsight_memory = memory
-    handler.dsh_chat = _FakeDshChat(content="正常回复", delta=1, reason="正常互动")
     _patch_both_configs(monkeypatch, lambda: _chat_memory_stub())
-
-    result = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=current_message,
-            reply_to_message_id=current_message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-        )
+    event = _FakeEvent(
+        "当前待回复消息",
+        user_id="user-1",
+        group_id="group-1",
+        message_id="msg-normal-1",
+        nickname="阿虚",
+        platform_summoned=True,
     )
 
-    pending_reply = result[0]
+    pending_reply = asyncio.run(_process_message(handler, event))
+
     assert pending_reply is not None
     assert pending_reply.reply == "正常回复"
     assert pending_reply.reply_to_message_id == "msg-normal-1"
-    assert result[1] is True
 
     # 当前用户消息属于输入缓冲，不是回复副作用；其余写入必须等待送达确认
     assert len(redis.pushed_messages) == 1
-    assert redis.pushed_global_interactions == []
+    assert redis.pushed_messages[0].message_id == "msg-normal-1"
+
 
 def test_proactive_generation_and_send_share_one_lease_scope(
     monkeypatch: pytest.MonkeyPatch,
@@ -1385,80 +1457,56 @@ def test_proactive_generation_and_send_share_one_lease_scope(
     """
     redis = _FakeRedisForDebug()
     reservation_svc = _FakeProactiveReservation(cooldown_seconds=300)
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler._reaction_tasks = set()
-    handler.proactive_reservation = reservation_svc
-    handler._conversation_flush = None
-
-    async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
-        return [], True
-
-    async def _fake_generate_core(**_kwargs: object) -> object:
-        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
+    handler = _build_handler(
+        result=_decision_result(
+            force_reply=False,
+            memory_candidate=True,
+        ),
+        redis=redis,
+        reservation=reservation_svc,
+        dsh_chat=_FakeDshChat(
             content="主动回复",
-            favorability_delta=0,
-            favorability_reason="主动关心",
-        )
-
-    monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
-    monkeypatch.setattr(handler, "_generate_reply_core", _fake_generate_core)
+            delta=0,
+            reason="主动关心",
+        ),
+    )
     _patch_both_configs(
         monkeypatch,
-        lambda: SimpleNamespace(
-            proactive_enabled=True,
-            proactive_max_per_hour=3,
-            proactive_reservation_ttl_seconds=360,
-            proactive_cooldown=300,
+        lambda: _chat_memory_stub(
             bot_nickname="小鞠",
+            proactive_enabled=True,
             face_reaction_enabled=False,
             face_reaction_id=None,
         ),
     )
-    message = MessageSchema(
+    event = _FakeEvent(
+        "看起来值得主动回复",
         user_id="user-proactive",
-        user_nickname="测试用户",
         group_id="group-proactive",
-        content="看起来值得主动回复",
-        timestamp=1.0,
         message_id="message-proactive",
+        nickname="测试用户",
+        platform_summoned=False,
     )
 
     observed: dict[str, object] = {}
 
-    async def _send(_pending_reply: object) -> object:
+    async def _send(_pending_reply: PendingReply) -> ReplyDeliveryResult:
         lease = reservation_svc.last_lease
         assert lease is not None
         # 发送发生在租约作用域之内：已进入、未退出、未确认。
         observed["entered"] = lease.entered
         observed["exited"] = lease.exited
         observed["confirmed_before_send"] = lease.confirmed
-        return _delivery_module().ReplyDeliveryResult.delivered("platform-proactive")
+        return ReplyDeliveryResult.delivered("platform-proactive")
 
-    pending_reply, stored, failure = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=message,
-            reply_to_message_id=message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=False,
-            reason="score",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-            send_reply=_send,  # type: ignore[arg-type]
-        )
-    )
+    pending_reply = asyncio.run(_process_message(handler, event, send_reply=_send))
 
     assert pending_reply is not None
     assert pending_reply.reply == "主动回复"
-    assert stored is True
-    assert failure is None
+    assert [message.message_id for message in redis.pushed_messages] == [
+        "message-proactive",
+        "platform-proactive",
+    ]
     assert observed == {
         "entered": True,
         "exited": False,
@@ -1476,60 +1524,39 @@ def test_proactive_generation_failure_returns_failure_and_lease_exit_releases(
     """主动回复生成失败：失败路径未移交，预占释放由租约退出协议结构默认完成。"""
     redis = _FakeRedisForDebug()
     reservation_svc = _FakeProactiveReservation()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler.proactive_reservation = reservation_svc
-
-    async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
-        return [], True
-
-    async def _fail_generate_core(**_kwargs: object) -> object:
-        msg = "好感度读取失败"
-        raise message_handler_module._FavorabilityReadError(msg)
-
-    monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
-    monkeypatch.setattr(handler, "_generate_reply_core", _fail_generate_core)
-    _patch_both_configs(
-        monkeypatch,
-        lambda: SimpleNamespace(
-            proactive_enabled=True,
-            proactive_max_per_hour=3,
-            proactive_reservation_ttl_seconds=360,
-            bot_nickname="小鞠",
+    handler = _build_handler(
+        result=_decision_result(force_reply=False, memory_candidate=True),
+        redis=redis,
+        reservation=reservation_svc,
+        dsh_chat=_FakeDshChat(
+            error=message_handler_module._FavorabilityReadError("好感度读取失败")
         ),
     )
-    message = MessageSchema(
+    _patch_both_configs(
+        monkeypatch,
+        lambda: _chat_memory_stub(
+            bot_nickname="小鞠",
+            proactive_enabled=True,
+        ),
+    )
+    event = _FakeEvent(
+        "生成会失败",
         user_id="user-proactive",
-        user_nickname="测试用户",
         group_id="group-proactive",
-        content="生成会失败",
-        timestamp=1.0,
         message_id="message-failed",
+        nickname="测试用户",
+        platform_summoned=False,
     )
+    failures = _record_failures(monkeypatch, handler)
 
-    result = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=message,
-            reply_to_message_id=message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=False,
-            reason="score",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-        )
-    )
+    result = asyncio.run(_process_message(handler, event))
 
-    assert result[0] is None
-    assert result[1] is True
-    failure = result[2]
-    assert failure is not None
+    assert result is None
+    assert [message.message_id for message in redis.pushed_messages] == [
+        "message-failed"
+    ]
+    assert len(failures.failures) == 1
+    failure = failures.failures[0]
     assert failure.stage == "generate"
     assert failure.error_type == "_FavorabilityReadError"
     assert failure.reaction_sent is False
@@ -1542,57 +1569,36 @@ def test_proactive_generation_failure_returns_failure_and_lease_exit_releases(
     assert lease.exited is True
 
 
-def test_normal_attempt_reply_gracefully_handles_favorability_read_failure(
+def test_process_message_gracefully_handles_favorability_read_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """正常聊天读取好感度失败时保持旧语义：返回生成失败而非向上抛出。"""
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    redis = _FakeRedisForDebug()
+    handler = _build_handler(
+        redis=redis,
+        dsh_chat=_FakeDshChat(
+            error=message_handler_module._FavorabilityReadError("好感度服务不可用")
+        ),
     )
-
-    async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
-        return [], True
-
-    async def _fake_generate_core(**_kwargs: object) -> object:
-        msg = "好感度服务不可用"
-        raise message_handler_module._FavorabilityReadError(msg)
-
-    monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
-    monkeypatch.setattr(handler, "_generate_reply_core", _fake_generate_core)
-    _patch_both_configs(
-        monkeypatch,
-        lambda: SimpleNamespace(bot_nickname="小鞠"),
-    )
-
-    message = MessageSchema(
+    _patch_both_configs(monkeypatch, lambda: _chat_memory_stub(bot_nickname="小鞠"))
+    event = _FakeEvent(
+        "你好",
         user_id="user-favor-error",
-        user_nickname="测试用户",
         group_id="group-favor-error",
-        content="你好",
-        timestamp=1.0,
         message_id="msg-favor-error",
+        nickname="测试用户",
+        platform_summoned=True,
     )
-    result = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=message,
-            reply_to_message_id=message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-        )
-    )
+    failures = _record_failures(monkeypatch, handler)
 
-    assert result[0] is None
-    assert result[1] is True
-    failure = result[2]
-    assert failure is not None
+    result = asyncio.run(_process_message(handler, event))
+
+    assert result is None
+    assert [message.message_id for message in redis.pushed_messages] == [
+        "msg-favor-error"
+    ]
+    assert len(failures.failures) == 1
+    failure = failures.failures[0]
     assert failure.stage == "generate"
     assert failure.error_type == "_FavorabilityReadError"
     assert failure.reaction_sent is False
@@ -1602,26 +1608,14 @@ def test_generate_debug_reply_refetches_quoted_image_without_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """引用图片缺少可下载 URL 时，debug reply 通过 get_msg 补取完整上下文。"""
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    redis = _FakeRedisForDebug()
+    service = _FakeDshChat(
+        content="已读取引用图片",
+        delta=0,
+        reason="无变化",
     )
-    captured: dict[str, object] = {}
-
-    async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
-        return [], False
-
-    async def _fake_generate_core(**kwargs: object) -> object:
-        captured.update(kwargs)
-        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
-            content="已读取引用图片",
-            favorability_delta=0,
-            favorability_reason="无变化",
-        )
-
-    monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
-    monkeypatch.setattr(handler, "_generate_reply_core", _fake_generate_core)
-
-    from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
+    handler = _build_handler(redis=redis, dsh_chat=service)
+    _patch_both_configs(monkeypatch, lambda: _chat_memory_stub())
 
     original_context = ReplyContext(
         source_side="user",
@@ -1660,44 +1654,37 @@ def test_generate_debug_reply_refetches_quoted_image_without_url(
         )
     )
 
-    refetched_context = cast("ReplyContext", captured["reply_context"])
+    refetched_context = cast("ReplyContext", service.calls[0]["reply_context"])
     assert bot.calls == [456]
     assert refetched_context.image_sources == ("https://example.com/refetched.png",)
-    assert captured["reply_context_refetched"] is True
     assert result.reply_to_message_id == "456"
+    assert redis.pushed_messages == []
 
 
 # ── 表情反应前置 + 失败分流 测试 ──
 
 
-def test_reaction_scheduled_before_generate_core(
+def test_reaction_scheduled_before_generation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证表情反应回调在 _generate_reply_core 之前通过 create_task 派发。"""
+    """验证表情反应回调在生成回复之前通过 create_task 派发。"""
     reaction_called = False
 
     redis = _FakeRedisForDebug()
     memory = FakeHindsightMemory()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    handler = _build_handler(
+        redis=redis,
+        memory=memory,
+        dsh_chat=_FakeDshChat(
+            content="带表情的回复",
+            delta=1,
+            reason="表情互动",
+        ),
     )
-    handler.redis = redis
-    handler.hindsight_memory = memory
-    handler.dsh_chat = _FakeDshChat(content="带表情的回复", delta=1, reason="表情互动")
-    handler._reaction_tasks = set()
-    handler.query_rewrite = _FakeQueryRewrite()
-
     _patch_both_configs(
         monkeypatch,
         lambda: _chat_memory_stub(
-            proactive_enabled=False,
-            context_messages_limit=10,
-            summary_max_buffer_size=500,
-            memory_search_limit=3,
             bot_nickname="小鞠",
-            memory_agent_lock_timeout_seconds=5,
-            global_interaction_enabled=True,
-            global_interaction_trigger_size=20,
             face_reaction_enabled=True,
             face_reaction_id="76",
             image_understanding_mode="native",
@@ -1705,52 +1692,24 @@ def test_reaction_scheduled_before_generate_core(
         ),
     )
 
-    async def _fake_build_prompt(**_kwargs: object) -> list[dict[str, object]]:
-        return [{"role": "user", "content": "test"}]
-
-    async def _fake_generate(**_kwargs: object) -> object:
-        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
-            content="带表情的回复",
-            favorability_delta=1,
-            favorability_reason="表情互动",
-        )
-
     async def _fake_reaction() -> None:
         nonlocal reaction_called
         reaction_called = True
 
-
-
-    current_message = MessageSchema(
+    event = _FakeEvent(
+        "表情测试",
         user_id="user-reaction",
-        user_nickname="表情测试用户",
         group_id="group-reaction",
-        content="表情测试",
-        timestamp=1.0,
         message_id="msg-reaction",
+        nickname="表情测试用户",
+        platform_summoned=True,
     )
 
-    result = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=current_message,
-            reply_to_message_id=current_message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-            on_reply_triggered=_fake_reaction,
-        )
+    pending_reply = asyncio.run(
+        _process_message(handler, event, on_reply_triggered=_fake_reaction)
     )
 
-    pending_reply, _stored, failure = result
     assert pending_reply is not None
-    assert failure is None
     # 表情回调在 _schedule_reply_reaction 中被 create_task 派发
     assert reaction_called is True
 
@@ -1762,25 +1721,15 @@ def test_reaction_not_scheduled_when_disabled(
     reaction_called = False
     redis = _FakeRedisForDebug()
     memory = FakeHindsightMemory()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    handler = _build_handler(
+        redis=redis,
+        memory=memory,
+        dsh_chat=_FakeDshChat(content="无表情回复", delta=1, reason="测试"),
     )
-    handler.redis = redis
-    handler.hindsight_memory = memory
-    handler.dsh_chat = _FakeDshChat(content="无表情回复", delta=1, reason="测试")
-    handler.query_rewrite = _FakeQueryRewrite()
-
     _patch_both_configs(
         monkeypatch,
         lambda: _chat_memory_stub(
-            proactive_enabled=False,
-            context_messages_limit=10,
-            summary_max_buffer_size=500,
-            memory_search_limit=3,
             bot_nickname="小鞠",
-            memory_agent_lock_timeout_seconds=5,
-            global_interaction_enabled=True,
-            global_interaction_trigger_size=20,
             face_reaction_enabled=False,
             face_reaction_id="76",
             image_understanding_mode="native",
@@ -1788,52 +1737,24 @@ def test_reaction_not_scheduled_when_disabled(
         ),
     )
 
-    async def _fake_build_prompt(**_kwargs: object) -> list[dict[str, object]]:
-        return [{"role": "user", "content": "test"}]
-
-    async def _fake_generate(**_kwargs: object) -> object:
-        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
-            content="无表情回复",
-            favorability_delta=1,
-            favorability_reason="测试",
-        )
-
     async def _fake_reaction() -> None:
         nonlocal reaction_called
         reaction_called = True
 
-
-
-    current_message = MessageSchema(
+    event = _FakeEvent(
+        "无表情",
         user_id="user-no-reaction",
-        user_nickname="无表情用户",
         group_id="group-no-reaction",
-        content="无表情",
-        timestamp=1.0,
         message_id="msg-no-reaction",
+        nickname="无表情用户",
+        platform_summoned=True,
     )
 
-    result = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=current_message,
-            reply_to_message_id=current_message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-            on_reply_triggered=_fake_reaction,
-        )
+    pending_reply = asyncio.run(
+        _process_message(handler, event, on_reply_triggered=_fake_reaction)
     )
 
-    pending_reply, _stored, failure = result
     assert pending_reply is not None
-    assert failure is None
     assert reaction_called is False
 
 
@@ -1843,76 +1764,45 @@ def test_reaction_sent_then_empty_reply_returns_failure_with_reaction_sent_true(
     """贴表情后LLM返回空回复→ failure.reaction_sent=True（需发群内错误文本）。"""
     redis = _FakeRedisForDebug()
     memory = FakeHindsightMemory()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    handler = _build_handler(
+        redis=redis,
+        memory=memory,
+        dsh_chat=_FakeDshChat(content="", delta=1, reason="测试"),
     )
-    handler.redis = redis
-    handler.hindsight_memory = memory
-    handler.dsh_chat = _FakeDshChat(content="", delta=1, reason="测试")
-    handler._reaction_tasks = set()
-    handler.query_rewrite = _FakeQueryRewrite()
-
     _patch_both_configs(
         monkeypatch,
         lambda: _chat_memory_stub(
-            proactive_enabled=False,
-            context_messages_limit=10,
-            summary_max_buffer_size=500,
-            memory_search_limit=3,
             bot_nickname="小鞠",
-            memory_agent_lock_timeout_seconds=5,
-            global_interaction_enabled=True,
-            global_interaction_trigger_size=20,
             face_reaction_enabled=True,
             face_reaction_id="76",
             image_understanding_mode="native",
             error_notify_enabled=False,
         ),
     )
-
-    async def _fake_build_prompt(**_kwargs: object) -> list[dict[str, object]]:
-        return [{"role": "user", "content": "test"}]
-
-    async def _fake_generate(**_kwargs: object) -> object:
-        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
-            content="",  # 空回复
-            favorability_delta=1,
-            favorability_reason="测试",
-        )
-
-
-
-    current_message = MessageSchema(
+    event = _FakeEvent(
+        "空",
         user_id="user-empty",
-        user_nickname="空回复用户",
         group_id="group-empty",
-        content="空",
-        timestamp=1.0,
         message_id="msg-empty",
+        nickname="空回复用户",
+        platform_summoned=True,
     )
+    failures = _record_failures(monkeypatch, handler)
 
     async def _dummy_reaction_empty() -> None:
         pass
 
-    _pending, _stored, failure = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=current_message,
-            reply_to_message_id=current_message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
+    result = asyncio.run(
+        _process_message(
+            handler,
+            event,
             on_reply_triggered=_dummy_reaction_empty,
         )
     )
 
-    assert failure is not None
+    assert result is None
+    assert len(failures.failures) == 1
+    failure = failures.failures[0]
     assert failure.error_type == "EmptyReplyError"
     assert failure.reaction_sent is True
 
@@ -1923,76 +1813,49 @@ def test_reaction_sent_then_delta_missing_returns_failure_with_reaction_sent_tru
     """贴表情后好感度delta缺失→ failure.reaction_sent=True。"""
     redis = _FakeRedisForDebug()
     memory = FakeHindsightMemory()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    handler = _build_handler(
+        redis=redis,
+        memory=memory,
+        dsh_chat=_FakeDshChat(
+            content="有回复但无delta",
+            delta=None,
+            reason=None,
+        ),
     )
-    handler.redis = redis
-    handler.hindsight_memory = memory
-    handler.dsh_chat = _FakeDshChat(content="有回复但无delta", delta=None, reason=None)
-    handler._reaction_tasks = set()
-    handler.query_rewrite = _FakeQueryRewrite()
-
     _patch_both_configs(
         monkeypatch,
         lambda: _chat_memory_stub(
-            proactive_enabled=False,
-            context_messages_limit=10,
-            summary_max_buffer_size=500,
-            memory_search_limit=3,
             bot_nickname="小鞠",
-            memory_agent_lock_timeout_seconds=5,
-            global_interaction_enabled=True,
-            global_interaction_trigger_size=20,
             face_reaction_enabled=True,
             face_reaction_id="76",
             image_understanding_mode="native",
             error_notify_enabled=False,
         ),
     )
-
-    async def _fake_build_prompt(**_kwargs: object) -> list[dict[str, object]]:
-        return [{"role": "user", "content": "test"}]
-
-    async def _fake_generate(**_kwargs: object) -> object:
-        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
-            content="有回复但无delta",
-            favorability_delta=None,  # 缺失
-            favorability_reason=None,
-        )
-
-
-
-    current_message = MessageSchema(
+    event = _FakeEvent(
+        "delta",
         user_id="user-delta",
-        user_nickname="delta用户",
         group_id="group-delta",
-        content="delta",
-        timestamp=1.0,
         message_id="msg-delta",
+        nickname="delta用户",
+        platform_summoned=True,
     )
+    failures = _record_failures(monkeypatch, handler)
 
     async def _dummy_reaction_delta() -> None:
         pass
 
-    _pending, _stored, failure = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=current_message,
-            reply_to_message_id=current_message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
+    result = asyncio.run(
+        _process_message(
+            handler,
+            event,
             on_reply_triggered=_dummy_reaction_delta,
         )
     )
 
-    assert failure is not None
+    assert result is None
+    assert len(failures.failures) == 1
+    failure = failures.failures[0]
     assert failure.error_type == "FavorabilityDeltaMissingError"
     assert failure.reaction_sent is True
 
@@ -2002,34 +1865,29 @@ def test_reserve_failure_returns_failure_with_reaction_sent_false(
 ) -> None:
     """reserve阶段Redis异常→ failure.reaction_sent=False（表情尚未派发，不补发群内错误文本）。"""
     redis = _FakeRedisForDebug()
-    reservation_svc = _FakeProactiveReservation()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    reservation_svc = _FakeProactiveReservation(
+        reserve_error=RuntimeError("Redis 连接断开")
     )
-    handler.redis = redis
-    handler.hindsight_memory = FakeHindsightMemory()
-    handler.proactive_reservation = reservation_svc
-
+    handler = _build_handler(
+        result=_decision_result(
+            force_reply=False,
+            memory_candidate=True,
+        ),
+        redis=redis,
+        memory=FakeHindsightMemory(),
+        reservation=reservation_svc,
+    )
     _patch_both_configs(
         monkeypatch,
-        lambda: SimpleNamespace(
+        lambda: _chat_memory_stub(
             proactive_enabled=True,
-            proactive_max_per_hour=3,
-            proactive_reservation_ttl_seconds=360,
             bot_nickname="小鞠",
             face_reaction_enabled=True,
             face_reaction_id="76",
             error_notify_enabled=False,
         ),
     )
-
-    # 注入 reserve 使其抛出异常
-    async def _failing_reserve(*_args: object, **_kwargs: object) -> str:
-        del _args, _kwargs
-        msg = "Redis 连接断开"
-        raise RuntimeError(msg)
-
-    reservation_svc.reserve = _failing_reserve  # type: ignore[method-assign]
+    failures = _record_failures(monkeypatch, handler)
 
     reaction_called = False
 
@@ -2037,34 +1895,22 @@ def test_reserve_failure_returns_failure_with_reaction_sent_false(
         nonlocal reaction_called
         reaction_called = True
 
-    current_message = MessageSchema(
+    event = _FakeEvent(
+        "reserve",
         user_id="user-reserve",
-        user_nickname="reserve用户",
         group_id="group-reserve",
-        content="reserve",
-        timestamp=1.0,
         message_id="msg-reserve",
+        nickname="reserve用户",
+        platform_summoned=False,
     )
 
-    _pending, _stored, failure = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=current_message,
-            reply_to_message_id=current_message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=False,
-            reason="score",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-            on_reply_triggered=_fake_reaction,
-        )
+    result = asyncio.run(
+        _process_message(handler, event, on_reply_triggered=_fake_reaction)
     )
 
-    assert failure is not None
+    assert result is None
+    assert len(failures.failures) == 1
+    failure = failures.failures[0]
     assert failure.stage == "reserve"
     assert failure.error_type == "RuntimeError"
     assert failure.reaction_sent is False
@@ -2077,33 +1923,20 @@ def test_send_failure_releases_proactive_lease_and_reports_deliver_stage(
     """发送失败：租约退出自动释放预占，失败诊断标记 stage="deliver"。"""
     redis = _FakeRedisForDebug()
     reservation_svc = _FakeProactiveReservation()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler._reaction_tasks = set()
-    handler.proactive_reservation = reservation_svc
-    handler._conversation_flush = None
-
-    async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
-        return [], True
-
-    async def _fake_generate_core(**_kwargs: object) -> object:
-        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
+    handler = _build_handler(
+        result=_decision_result(force_reply=False, memory_candidate=True),
+        redis=redis,
+        reservation=reservation_svc,
+        dsh_chat=_FakeDshChat(
             content="生成成功但发送失败",
-            favorability_delta=1,
-            favorability_reason="测试",
-        )
-
-    monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
-    monkeypatch.setattr(handler, "_generate_reply_core", _fake_generate_core)
+            delta=1,
+            reason="测试",
+        ),
+    )
     _patch_both_configs(
         monkeypatch,
-        lambda: SimpleNamespace(
+        lambda: _chat_memory_stub(
             proactive_enabled=True,
-            proactive_max_per_hour=3,
-            proactive_reservation_ttl_seconds=360,
-            proactive_cooldown=300,
             bot_nickname="小鞠",
             face_reaction_enabled=True,
             face_reaction_id="76",
@@ -2115,44 +1948,33 @@ def test_send_failure_releases_proactive_lease_and_reports_deliver_stage(
         error_type="ActionFailed",
         error_summary="两次 ActionFailed",
     )
-    message = MessageSchema(
+    event = _FakeEvent(
+        "发送会失败的消息",
         user_id="user-lost",
-        user_nickname="丢失用户",
         group_id="group-lost",
-        content="发送会失败的消息",
-        timestamp=1.0,
         message_id="message-lost",
+        nickname="丢失用户",
+        platform_summoned=False,
     )
-
-    reaction_called = False
+    failures = _record_failures(monkeypatch, handler)
 
     async def _fake_reaction() -> None:
-        nonlocal reaction_called
-        reaction_called = True
+        return None
 
-    pending_reply, stored, failure = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=message,
-            reply_to_message_id=message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=False,
-            reason="score",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
+    pending_reply = asyncio.run(
+        _process_message(
+            handler,
+            event,
             on_reply_triggered=_fake_reaction,
-            send_reply=send,  # type: ignore[arg-type]
+            send_reply=send,
         )
     )
 
     assert len(send.calls) == 1
     assert pending_reply is None
-    assert stored is True
-    assert failure is not None
+    assert [message.message_id for message in redis.pushed_messages] == ["message-lost"]
+    assert len(failures.failures) == 1
+    failure = failures.failures[0]
     assert failure.stage == "deliver"
     assert failure.error_type == "ActionFailed"
     assert failure.summary == "两次 ActionFailed"
@@ -2171,64 +1993,40 @@ def test_send_failure_skips_favorability_and_reply_history(
     orchestrator = _RecordingOrchestrator()
     user_data = _FakeUserData()
     observed: list[dict[str, object]] = []
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    handler = _build_handler(
+        result=_decision_result(force_reply=True, memory_candidate=False),
+        redis=redis,
+        dsh_chat=_FakeDshChat(
+            content="不会送达的回复",
+            delta=7,
+            reason="测试",
+        ),
+        orchestrator=orchestrator,
     )
-    handler.redis = redis
-    handler._reaction_tasks = set()
-    handler._conversation_flush = orchestrator
     monkeypatch.setattr(message_handler_module, "user_data_plugin", user_data)
     monkeypatch.setattr(
         _decision_module(), "observe_delivered_reply", _recording_observe(observed)
     )
-
-    async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
-        return [], False
-
-    async def _fake_generate_core(**_kwargs: object) -> object:
-        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
-            content="不会送达的回复",
-            favorability_delta=7,
-            favorability_reason="测试",
-        )
-
-    monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
-    monkeypatch.setattr(handler, "_generate_reply_core", _fake_generate_core)
     _patch_both_configs(
         monkeypatch,
-        lambda: SimpleNamespace(bot_nickname="小鞠", proactive_enabled=False),
+        lambda: _chat_memory_stub(bot_nickname="小鞠", proactive_enabled=False),
     )
-    message = MessageSchema(
+    event = _FakeEvent(
+        "消息",
         user_id="user-1",
-        user_nickname="测试用户",
         group_id="group-send-fail",
-        content="消息",
-        timestamp=1.0,
         message_id="msg-send-fail",
+        nickname="测试用户",
+        platform_summoned=True,
     )
     send = _SendRecorder(state="not_delivered", error_type="TimeoutError")
+    failures = _record_failures(monkeypatch, handler)
 
-    pending_reply, _stored, failure = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=message,
-            reply_to_message_id=message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=_attempt_recall_session(handler),
-            store_current=False,
-            send_reply=send,  # type: ignore[arg-type]
-        )
-    )
+    pending_reply = asyncio.run(_process_message(handler, event, send_reply=send))
 
     assert pending_reply is None
-    assert failure is not None
-    assert failure.error_type == "TimeoutError"
+    assert len(failures.failures) == 1
+    assert failures.failures[0].error_type == "TimeoutError"
     assert user_data.calls == []
     assert redis.pushed_messages == []
     assert orchestrator.calls == []
@@ -2244,74 +2042,46 @@ def test_pre_send_admission_denial_quietly_drops_without_actions(
     user_data = _FakeUserData()
     observed: list[dict[str, object]] = []
     reservation_svc = _FakeProactiveReservation()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    handler = _build_handler(
+        result=_decision_result(force_reply=False, memory_candidate=False),
+        redis=redis,
+        reservation=reservation_svc,
+        dsh_chat=_FakeDshChat(
+            content="受限群回复",
+            delta=3,
+            reason="测试",
+        ),
+        orchestrator=orchestrator,
     )
-    handler.redis = redis
-    handler._reaction_tasks = set()
-    handler._conversation_flush = orchestrator
-    handler.proactive_reservation = reservation_svc
     monkeypatch.setattr(message_handler_module, "user_data_plugin", user_data)
     monkeypatch.setattr(
         _decision_module(), "observe_delivered_reply", _recording_observe(observed)
     )
-
-    async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
-        return [], True
-
-    async def _fake_generate_core(**_kwargs: object) -> object:
-        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
-            content="受限群回复",
-            favorability_delta=3,
-            favorability_reason="测试",
-        )
-
-    monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
-    monkeypatch.setattr(handler, "_generate_reply_core", _fake_generate_core)
     _patch_both_configs(
         monkeypatch,
-        lambda: SimpleNamespace(
+        lambda: _chat_memory_stub(
             bot_nickname="小鞠",
             proactive_enabled=True,
-            proactive_max_per_hour=3,
-            proactive_reservation_ttl_seconds=360,
-            proactive_cooldown=300,
             face_reaction_enabled=False,
             face_reaction_id=None,
         ),
     )
-    message = MessageSchema(
+    event = _FakeEvent(
+        "消息",
         user_id="user-1",
-        user_nickname="测试用户",
         group_id="group-restricted",
-        content="消息",
-        timestamp=1.0,
         message_id="msg-restricted",
+        nickname="测试用户",
+        platform_summoned=False,
     )
     send = _SendRecorder(quiet_drop=True)
+    failures = _record_failures(monkeypatch, handler)
 
-    pending_reply, stored, failure = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=message,
-            reply_to_message_id=message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=False,
-            reason="score",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-            send_reply=send,  # type: ignore[arg-type]
-        )
-    )
+    pending_reply = asyncio.run(_process_message(handler, event, send_reply=send))
 
     assert len(send.calls) == 1
     assert pending_reply is None
-    assert stored is True
-    assert failure is None, "准入受限不是发送失败，不得产生失败诊断"
+    assert failures.failures == [], "准入受限不是发送失败，不得产生失败诊断"
     assert user_data.calls == []
     assert redis.pushed_messages == []
     assert orchestrator.calls == []
@@ -2334,16 +2104,31 @@ def test_post_actions_run_in_order_after_successful_send(
         order.append("recent_context")
         await original_push(group_id, message)
 
-    redis.push_message = _tracked_push  # type: ignore[method-assign]
+    monkeypatch.setattr(redis, "push_message", _tracked_push)
 
     orchestrator = _RecordingOrchestrator()
     original_append = orchestrator.append_assistant_reply
 
-    async def _tracked_append(**kwargs: object) -> bool:
+    async def _tracked_append(
+        *,
+        group_id: str,
+        trigger_message_id: str,
+        body: str,
+        timestamp: float,
+        role_name: str | None = None,
+        references: Sequence[str] = (),
+    ) -> bool:
         order.append("segment")
-        return await original_append(**kwargs)
+        return await original_append(
+            group_id=group_id,
+            trigger_message_id=trigger_message_id,
+            body=body,
+            timestamp=timestamp,
+            role_name=role_name,
+            references=references,
+        )
 
-    orchestrator.append_assistant_reply = _tracked_append  # type: ignore[method-assign]
+    monkeypatch.setattr(orchestrator, "append_assistant_reply", _tracked_append)
 
     user_data = _FakeUserData()
     original_adjust = user_data.adjust_user_favorability
@@ -2352,7 +2137,7 @@ def test_post_actions_run_in_order_after_successful_send(
         order.append("favorability")
         await original_adjust(user_id, delta)
 
-    user_data.adjust_user_favorability = _tracked_adjust  # type: ignore[method-assign]
+    monkeypatch.setattr(user_data, "adjust_user_favorability", _tracked_adjust)
 
     observed: list[dict[str, object]] = []
 
@@ -2360,72 +2145,38 @@ def test_post_actions_run_in_order_after_successful_send(
         order.append("decision_observe")
         observed.append(dict(kwargs))
 
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler._reaction_tasks = set()
-    handler._conversation_flush = orchestrator
     reservation_svc = _FakeProactiveReservation()
-    handler.proactive_reservation = reservation_svc
+    handler = _build_handler(
+        result=_decision_result(force_reply=False, memory_candidate=False),
+        redis=redis,
+        reservation=reservation_svc,
+        dsh_chat=_FakeDshChat(
+            content="后置动作回复",
+            delta=5,
+            reason="测试",
+        ),
+        orchestrator=orchestrator,
+    )
     monkeypatch.setattr(message_handler_module, "user_data_plugin", user_data)
     monkeypatch.setattr(_decision_module(), "observe_delivered_reply", _observe)
-
-    async def _fake_read_buffers(**_kwargs: object) -> tuple[list, bool]:
-        return [], True
-
-    async def _fake_generate_core(**_kwargs: object) -> object:
-        return import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
-            content="后置动作回复",
-            favorability_delta=5,
-            favorability_reason="测试",
-        )
-
-    monkeypatch.setattr(handler, "_read_buffers", _fake_read_buffers)
-    monkeypatch.setattr(handler, "_generate_reply_core", _fake_generate_core)
     _patch_both_configs(
         monkeypatch,
-        lambda: SimpleNamespace(
+        lambda: _chat_memory_stub(
             bot_nickname="小鞠",
             proactive_enabled=True,
-            proactive_max_per_hour=3,
-            proactive_reservation_ttl_seconds=360,
-            proactive_cooldown=300,
             face_reaction_enabled=False,
             face_reaction_id=None,
         ),
     )
-    message = MessageSchema(
-        user_id="user-42",
-        user_nickname="测试用户",
-        group_id="group-actions",
-        content="消息",
-        timestamp=1.0,
-        message_id="msg-actions",
-    )
     send = _SendRecorder(platform_message_id="platform-42")
+    failures = _record_failures(monkeypatch, handler)
 
-    pending_reply, stored, failure = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=message,
-            reply_to_message_id="quoted-9",
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=False,
-            reason="score",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-            send_reply=send,  # type: ignore[arg-type]
-        )
+    pending_reply = asyncio.run(
+        _process_message(handler, _post_action_event(), send_reply=send)
     )
 
-    assert failure is None
+    assert failures.failures == []
     assert pending_reply is not None
-    assert stored is True
     assert order == [
         "favorability",
         "recent_context",
@@ -2456,7 +2207,7 @@ def test_post_actions_run_in_order_after_successful_send(
             "body": "后置动作回复",
             "timestamp": pending_reply.reply_timestamp,
             "role_name": "小鞠",
-            "references": ("quoted-9",),
+            "references": ("msg-actions",),
         }
     ]
 
@@ -2499,7 +2250,7 @@ def test_post_action_failure_in_one_step_does_not_block_the_rest(
         msg = "近期上下文写入失败"
         raise RuntimeError(msg)
 
-    redis.push_message = _failing_push  # type: ignore[method-assign]
+    monkeypatch.setattr(redis, "push_message", _failing_push)
     orchestrator = _RecordingOrchestrator()
     observed: list[dict[str, object]] = []
     handler = _make_post_action_handler(
@@ -2507,14 +2258,10 @@ def test_post_action_failure_in_one_step_does_not_block_the_rest(
     )
     send = _SendRecorder(platform_message_id="platform-7")
 
-    pending_reply, _stored, failure = asyncio.run(
-        _run_post_action_attempt(handler, send=send)
-    )
+    pending_reply = asyncio.run(_run_post_action_attempt(handler, send=send))
 
-    assert failure is None, "后置动作失败不得转成发送失败"
-    assert pending_reply is not None
+    assert pending_reply is not None, "后置动作失败不得转成发送失败"
     # 近期上下文失败后，好感度、片段与判定观测仍然完成
-    assert handler._conversation_flush is orchestrator
     assert len(orchestrator.calls) == 1
     assert len(observed) == 1
 
@@ -2533,16 +2280,11 @@ def test_post_action_segment_and_observe_failures_are_isolated(
         msg = "判定观测失败"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(
-        _decision_module(), "observe_delivered_reply", _failing_observe
-    )
+    monkeypatch.setattr(_decision_module(), "observe_delivered_reply", _failing_observe)
     send = _SendRecorder(platform_message_id="platform-8")
 
-    pending_reply, _stored, failure = asyncio.run(
-        _run_post_action_attempt(handler, send=send)
-    )
+    pending_reply = asyncio.run(_run_post_action_attempt(handler, send=send))
 
-    assert failure is None
     assert pending_reply is not None
     assert len(redis.pushed_messages) == 1
     assert len(orchestrator.calls) == 1
@@ -2554,9 +2296,7 @@ def test_proactive_confirm_failure_does_not_block_other_post_actions(
     """预占确认失败只记日志：好感度与回复历史仍然尽力完成。"""
     redis = _FakeRedisForDebug()
     orchestrator = _RecordingOrchestrator()
-    reservation_svc = _FakeProactiveReservation(
-        confirm_error=RuntimeError("确认失败")
-    )
+    reservation_svc = _FakeProactiveReservation(confirm_error=RuntimeError("确认失败"))
     handler = _make_post_action_handler(
         monkeypatch,
         redis=redis,
@@ -2565,11 +2305,8 @@ def test_proactive_confirm_failure_does_not_block_other_post_actions(
     )
     send = _SendRecorder(platform_message_id="platform-9")
 
-    pending_reply, _stored, failure = asyncio.run(
-        _run_post_action_attempt(handler, send=send)
-    )
+    pending_reply = asyncio.run(_run_post_action_attempt(handler, send=send))
 
-    assert failure is None
     assert pending_reply is not None
     assert len(redis.pushed_messages) == 1
     assert len(orchestrator.calls) == 1
@@ -2587,7 +2324,7 @@ def test_cancelled_error_during_post_action_propagates(
     async def _cancelled_push(_group_id: str, _message: MessageSchema) -> None:
         raise asyncio.CancelledError
 
-    redis.push_message = _cancelled_push  # type: ignore[method-assign]
+    monkeypatch.setattr(redis, "push_message", _cancelled_push)
     handler = _make_post_action_handler(
         monkeypatch, redis=redis, orchestrator=_RecordingOrchestrator()
     )
@@ -2601,59 +2338,35 @@ def test_read_buffers_failure_returns_failure_with_reaction_sent_false(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """read_buffers阶段异常→ failure.reaction_sent=False。"""
-    redis = _FakeRedisForDebug()
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
-    )
-    handler.redis = redis
-    handler.hindsight_memory = FakeHindsightMemory()
-
+    redis = _FakeRedisForDebug(get_buffer_error=RuntimeError("Redis 读缓冲失败"))
+    handler = _build_handler(redis=redis, memory=FakeHindsightMemory())
     _patch_both_configs(
         monkeypatch,
-        lambda: SimpleNamespace(
+        lambda: _chat_memory_stub(
             proactive_enabled=False,
-            context_messages_limit=10,
             bot_nickname="小鞠",
             face_reaction_enabled=True,
             face_reaction_id="76",
             error_notify_enabled=False,
         ),
     )
-
-    async def _failing_read_buffers(**_kwargs: object) -> tuple[list, bool]:
-        msg = "Redis 读缓冲失败"
-        raise RuntimeError(msg)
-
-    monkeypatch.setattr(handler, "_read_buffers", _failing_read_buffers)
-
-    current_message = MessageSchema(
+    event = _FakeEvent(
+        "read测试",
         user_id="user-read",
-        user_nickname="read用户",
         group_id="group-read",
-        content="read测试",
-        timestamp=1.0,
         message_id="msg-read",
+        nickname="read用户",
+        platform_summoned=True,
     )
+    failures = _record_failures(monkeypatch, handler)
 
-    _pending, _stored, failure = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=current_message,
-            reply_to_message_id=current_message.message_id,
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=True,
-            reason="platform_summon",
-            recall_session=_attempt_recall_session(handler),
-            store_current=True,
-        )
-    )
+    result = asyncio.run(_process_message(handler, event))
 
-    assert failure is not None
+    assert result is None
+    assert len(failures.failures) == 1
+    failure = failures.failures[0]
     assert failure.stage == "read_buffers"
+    assert failure.error_type == "RuntimeError"
     assert failure.reaction_sent is False
 
 
@@ -2661,7 +2374,7 @@ def test_pending_reply_freezes_bot_nickname_from_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """TSK-192 phase B: PendingReply freezes identity from context ownership."""
-    handler, message = _wire_reaction_sent_case(
+    handler, _redis, event = _wire_reaction_sent_case(
         monkeypatch,
         face_reaction_enabled=False,
     )
@@ -2671,8 +2384,61 @@ def test_pending_reply_freezes_bot_nickname_from_context(
         lambda: SimpleNamespace(bot_nickname="冻结昵称"),
     )
 
-    pending_reply, _stored, failure = _run_reaction_sent_attempt(handler, message)
+    pending_reply = _run_reaction_sent_attempt(handler, event)
 
-    assert failure is None
     assert pending_reply is not None
     assert pending_reply.bot_nickname == "冻结昵称"
+
+
+def _pending_reply_with_payload(
+    decision_payload: dict[str, object] | None,
+) -> PendingReply:
+    return PendingReply(
+        reply="回复",
+        reply_to_message_id="msg-1",
+        message=MessageSchema(
+            user_id="user-1",
+            user_nickname="测试用户",
+            group_id="group-1",
+            content="你好",
+            timestamp=1.0,
+            message_id="msg-1",
+        ),
+        reply_result=ReplyResult(
+            content="回复",
+            favorability_delta=1,
+            favorability_reason="测试",
+        ),
+        force_reply=True,
+        bot_nickname="小鞠",
+        bot_self_id="bot-1",
+        adapter_name="OneBot V11",
+        reason="platform_summon",
+        request_trace_id="chat-msg-1",
+        reply_timestamp=2.0,
+        decision_payload=decision_payload,
+    )
+
+
+def test_log_delivered_decision_forwards_pending_reply_payload() -> None:
+    """入口送达后的显式公共方法输出随回复返回的判定载荷。"""
+    handler = _build_handler()
+    logged: list[dict[str, object]] = []
+    handler._log_decision = logged.append  # type: ignore[method-assign]
+
+    handler.log_delivered_decision(
+        _pending_reply_with_payload({"reply_action": "replied"})
+    )
+
+    assert logged == [{"reply_action": "replied"}]
+
+
+def test_log_delivered_decision_skips_when_payload_is_absent() -> None:
+    """判定载荷缺失时显式方法静默跳过，不写空日志。"""
+    handler = _build_handler()
+    logged: list[dict[str, object]] = []
+    handler._log_decision = logged.append  # type: ignore[method-assign]
+
+    handler.log_delivered_decision(_pending_reply_with_payload(None))
+
+    assert logged == []

@@ -205,8 +205,8 @@ class _Lease:
     async def __aexit__(self, *_exc: object) -> bool:
         return False
 
-    async def handoff(self) -> object:
-        return object()
+    async def confirm(self) -> None:
+        return None
 
 
 class _Reservation:
@@ -317,13 +317,18 @@ def _admit_asset(**_kwargs: object) -> bool:
 
 
 class _ConversationBuffer:
-    """记忆对话片段缓冲最小替身：仅记录群消息入队。"""
+    """记忆对话片段缓冲最小替身：记录群消息与角色回复入队。"""
 
     def __init__(self) -> None:
         self.appends: list[dict[str, object]] = []
+        self.assistant_appends: list[dict[str, object]] = []
 
     async def append_group_message(self, **kwargs: object) -> bool:
         self.appends.append(dict(kwargs))
+        return True
+
+    async def append_assistant_reply(self, **kwargs: object) -> bool:
+        self.assistant_appends.append(dict(kwargs))
         return True
 
 
@@ -447,21 +452,24 @@ async def _world(
         monkeypatch.setattr(runtime, "_closed", False)
 
         entry = world.entry
+
+        class _RecordingDshChat:
+            async def generate(self, **kwargs: object) -> ReplyResult:
+                world.generation_kwargs.append(dict(kwargs))
+                return ReplyResult(
+                    content="回复正文",
+                    favorability_delta=0,
+                    favorability_reason="测试",
+                )
+
         handler = MessageHandler(
             redis=cast("Any", world.redis),
             hindsight_memory=cast("Any", world.memory),
             proactive_reservation=cast("Any", world.reservation),
             decision_engine=harness.decision,
-            conversation_flush=cast("Any", world.conversation_buffer),
+            dsh_chat=cast("Any", _RecordingDshChat()),
+            conversation_flush_getter=lambda: cast("Any", world.conversation_buffer),
         )
-
-        async def _generate(**kwargs: object) -> ReplyResult:
-            world.generation_kwargs.append(dict(kwargs))
-            return ReplyResult(
-                content="回复正文",
-                favorability_delta=0,
-                favorability_reason="测试",
-            )
 
         memory_config = SimpleNamespace(
             chat_enabled=True,
@@ -490,12 +498,9 @@ async def _world(
         async def _not_superuser(_bot: object, _event: object) -> bool:
             return False
 
-        monkeypatch.setattr(handler, "_generate_reply_core", _generate)
         monkeypatch.setattr(handler_module, "SUPERUSER", _not_superuser)
         monkeypatch.setattr(entry, "_get_or_build_handler", lambda: handler)
-        monkeypatch.setattr(
-            entry, "_build_send_reply", _recording_send_factory(world)
-        )
+        monkeypatch.setattr(entry, "_build_send_reply", _recording_send_factory(world))
         monkeypatch.setattr(entry, "user_ban_plugin", _BanPlugin(ban))
         monkeypatch.setattr(entry, "adjudicate", _admit_all)
         monkeypatch.setattr(entry, "get_config", lambda: chat_config)
@@ -660,11 +665,13 @@ async def test_summary_hit_executes_only_summary_after_one_claim(
     ):
         handler = world.entry._get_or_build_handler()
 
-        async def _never(**_kwargs: object) -> None:
-            msg = "总结命中后不得进入普通聊天生成"
-            raise AssertionError(msg)
+        class _NeverDshChat:
+            async def generate(self, **kwargs: object) -> ReplyResult:
+                world.generation_kwargs.append(dict(kwargs))
+                msg = "总结命中后不得进入普通聊天生成"
+                raise AssertionError(msg)
 
-        monkeypatch.setattr(handler, "_attempt_reply", _never)
+        monkeypatch.setattr(handler, "dsh_chat", _NeverDshChat())
         event = world.event(text=_SUMMARY_TEXT, to_me=True)
 
         await _dispatch(world, event)
@@ -672,6 +679,7 @@ async def test_summary_hit_executes_only_summary_after_one_claim(
         assert len(world.summary_executions) == 1
         assert world.fulfillment.pending == []
         assert world.redis.pushed == []
+        assert world.generation_kwargs == []
         row = await _dispatch_row(harness, world, event)
         assert row is not None
         assert row["business_route"] == "summary"
@@ -1030,7 +1038,6 @@ async def test_group_revocation_prevents_late_handoff(
         assert await first.claim_handoff("chat") is False
 
 
-
 async def test_dispatch_carrier_is_unavailable_without_framework_state(
     decision_database: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -1119,8 +1126,7 @@ async def test_successful_first_delivery_resolves_reply_context_after_claim(
         assert len(world.fulfillment.pending) == 1
         assert len(world.generation_kwargs) == 1
         generation = world.generation_kwargs[0]
-        assert generation["reply_context_requested"] is True
-        assert generation["reply_context_refetched"] is True
+        assert world.get_msg_calls == [{"message_id": reply_id}]
         context = generation["reply_context"]
         assert context is not None
         assert context.text == "补取到的引用原文"

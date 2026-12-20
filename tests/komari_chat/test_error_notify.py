@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 from importlib import import_module
 from types import SimpleNamespace
-from typing import ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
-from komari_bot.context.redis_store import MessageSchema
+from komari_bot.decision.jev import DecisionResult
 from komari_bot.onebot import (
     GroupTaskFailureNotification,
     ImageFailureDiagnostic,
@@ -18,10 +18,21 @@ from komari_bot.onebot import (
 from komari_bot.plugins.komari_chat.services.image_failure import (
     ImageFailureSummary,
 )
-from tests.komari_chat.hindsight_recall_support import (
-    FakeHindsightMemory,
-    fake_recall_session,
+from tests.komari_chat.handler_test_support import (
+    build_handler,
+    chat_result,
+    scripted_dispatch,
 )
+from tests.komari_chat.hindsight_recall_support import FakeHindsightMemory
+
+if TYPE_CHECKING:
+    from komari_bot.context.redis_store import MessageSchema
+    from komari_bot.decision.engine_protocol import DecisionEngineProtocol
+    from komari_bot.plugins.komari_chat.handlers.message_handler import (
+        ConversationFlushGetter,
+        DshChatServiceProtocol,
+        ProactiveReservationProtocol,
+    )
 
 message_handler_module = import_module(
     "komari_bot.plugins.komari_chat.handlers.message_handler"
@@ -106,13 +117,33 @@ class _FakeRedis:
 class _FakeRedisManager:
     def __init__(self, redis: _FakeRedis) -> None:
         self.redis = redis
+        self.pushed: list[MessageSchema] = []
+
+    async def get_buffer(self, group_id: str, limit: int = 10) -> list[MessageSchema]:
+        del group_id, limit
+        return []
+
+    async def push_message(self, group_id: str, message: MessageSchema) -> None:
+        del group_id
+        self.pushed.append(message)
 
 
-def _build_handler(redis: _FakeRedis | None = None) -> MessageHandler:
-    handler = MessageHandler.__new__(MessageHandler)
-    handler.redis = _FakeRedisManager(redis or _FakeRedis())
-    handler.hindsight_memory = FakeHindsightMemory()
-    return handler
+def _build_handler(
+    redis: _FakeRedis | None = None,
+    *,
+    proactive_reservation: ProactiveReservationProtocol | None = None,
+    decision_engine: DecisionEngineProtocol | None = None,
+    dsh_chat: DshChatServiceProtocol | None = None,
+    conversation_flush_getter: ConversationFlushGetter | None = None,
+) -> MessageHandler:
+    return build_handler(
+        redis=_FakeRedisManager(redis or _FakeRedis()),
+        hindsight_memory=FakeHindsightMemory(),
+        proactive_reservation=proactive_reservation,
+        decision_engine=decision_engine,
+        dsh_chat=dsh_chat,
+        conversation_flush_getter=conversation_flush_getter,
+    )
 
 
 def _failure(
@@ -154,8 +185,21 @@ def _configure_runtime(
         error_notify_enabled=enabled,
         bot_nickname="小鞠",
         bot_aliases=[],
+        chat_enabled=True,
+        proactive_enabled=True,
+        face_reaction_enabled=False,
+        face_reaction_id=None,
+        context_messages_limit=10,
+        context_max_utf8_bytes=24_000,
+        context_max_estimated_tokens=6_000,
     )
     monkeypatch.setattr(message_handler_module, "get_context_config", lambda: config)
+    monkeypatch.setattr(message_handler_module, "get_config", lambda: config)
+
+    async def _not_superuser(_bot: object, _event: object) -> bool:
+        return False
+
+    monkeypatch.setattr(message_handler_module, "SUPERUSER", _not_superuser)
     driver = SimpleNamespace(config=SimpleNamespace(superusers=superusers or {"10001"}))
     monkeypatch.setattr(shared_notify_module, "get_driver", lambda: driver)
     return config
@@ -613,9 +657,6 @@ async def test_process_message_success_with_image_failures_notifies_once(
     """成功任务带图片失败摘要：process_message 经共享 notifier 提交一次
     group_text=None 的 SUPERUSER 汇总（debug 路径绝不真实通知）。"""
     _configure_runtime(monkeypatch)
-    handler = _build_handler()
-    handler.memory = SimpleNamespace()
-    handler.decision_engine = SimpleNamespace()
     appended: list[dict[str, object]] = []
 
     class _Orchestrator:
@@ -623,7 +664,9 @@ async def test_process_message_success_with_image_failures_notifies_once(
             appended.append(kwargs)
             return True
 
-    handler._conversation_flush = _Orchestrator()  # type: ignore[assignment]
+        async def append_assistant_reply(self, **_kwargs: object) -> bool:
+            msg = "未送达的回复不得写入角色历史"
+            raise AssertionError(msg)
 
     notifications: list[GroupTaskFailureNotification] = []
 
@@ -650,43 +693,29 @@ async def test_process_message_success_with_image_failures_notifies_once(
     )
 
     summary = _image_summary()
-    reply_result = import_module("komari_bot.plugins.komari_chat.services.chat_result").ReplyResult(
-        content="回复内容",
-        favorability_delta=0,
-        favorability_reason="无变化",
-        image_failure_summary=summary,
-    )
-    pending = message_handler_module.PendingReply(
-        reply="回复内容",
-        reply_to_message_id="99999",
-        message=SimpleNamespace(
-            user_id="user-1",
-            group_id="12345",
-            content="看图",
-            message_id="99999",
-        ),
-        reply_result=reply_result,
-        force_reply=True,
-        bot_nickname="小鞠",
-        bot_self_id="bot-1",
-        adapter_name="OneBot V11",
-        reason="platform_summon",
-        request_trace_id="trace-img",
-        reply_timestamp=1.0,
-    )
 
-    async def _fake_attempt_reply(**kwargs: object) -> tuple[object, bool, None]:
-        del kwargs
-        return pending, False, None
+    class _StaticDshChat:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
 
-    monkeypatch.setattr(handler, "_attempt_reply", _fake_attempt_reply)
+        async def generate(self, **kwargs: object) -> Any:
+            self.calls.append(kwargs)
+            return chat_result("回复内容", image_failure_summary=summary)
+
+    wired = _forced_dispatch()
+    service = _StaticDshChat()
+    handler = _build_handler(
+        decision_engine=wired.engine,
+        dsh_chat=service,
+        conversation_flush_getter=lambda: _Orchestrator(),
+    )
 
     bot = _FakeBot()
     event = _ProcessEvent()
     result = await handler.process_message(
         bot=bot,
         event=event,
-        decision_dispatch=_forced_dispatch().dispatch,
+        decision_dispatch=wired.dispatch,
         reply_allowed=True,
     )
 
@@ -728,81 +757,34 @@ class _ProcessEvent:
 
 
 def _forced_dispatch() -> SimpleNamespace:
-    """本次分发的共享载体替身：强制回复、已领取一次聊天交接。"""
-    from datetime import UTC, datetime, timedelta
-
-    from komari_bot.decision.jev import (
-        DecisionMessage,
-        DecisionRequest,
-        DecisionResult,
-        EventIdentity,
+    """本次分发的真实载体：强制回复、已领取一次聊天交接。"""
+    result = DecisionResult(
+        decision_id="decision-img",
+        status="success",
+        reason_code="classified",
+        route="chat",
+        force_reply=True,
+        effective_reply="required",
+        retain_recent=True,
+        memory_candidate=True,
     )
-
-    platform_time = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
-    identity = EventIdentity(
-        protocol="onebot_v11",
-        account_id="bot-1",
+    dispatch, engine = scripted_dispatch(
+        result=result,
         group_id="12345",
         message_id="99999",
+        user_id="10000",
+        text="看图",
     )
-    reference = DecisionMessage(
-        message_id="88888",
-        group_id="12345",
-        sender_id="20000",
-        text="被引用的原文",
-        timestamp=platform_time,
-    )
-
-    class _Dispatch:
-        def __init__(self) -> None:
-            self.request = DecisionRequest(
-                event=identity,
-                target=DecisionMessage(
-                    message_id="99999",
-                    group_id="12345",
-                    sender_id="10000",
-                    text="看图",
-                    timestamp=platform_time,
-                    reference_ids=("88888",),
-                ),
-                received_at=platform_time + timedelta(seconds=1),
-                dispatch_id="dispatch-image",
-                known_references=(reference,),
-            )
-            self.result = DecisionResult(
-                decision_id="decision-img",
-                status="success",
-                reason_code="classified",
-                route="chat",
-                force_reply=True,
-                effective_reply="required",
-                retain_recent=True,
-                memory_candidate=True,
-            )
-            self.claim_routes: list[str] = []
-
-        async def evaluate(
-            self,
-            _engine: object,
-            *,
-            summary_candidate: bool,
-        ) -> object:
-            assert summary_candidate is False
-            return self.result
-
-        async def claim_handoff(self, route: str) -> bool:
-            self.claim_routes.append(route)
-            return True
-
-    return SimpleNamespace(dispatch=_Dispatch())
+    return SimpleNamespace(dispatch=dispatch, engine=engine)
 
 
 @pytest.mark.parametrize("status", ["cooldown", "rate_limited", "duplicate"])
-def test_normal_reservation_control_flow_is_not_a_failure(
+async def test_normal_reservation_control_flow_is_not_a_failure(
     monkeypatch: pytest.MonkeyPatch,
     status: ReservationDeniedReason,
 ) -> None:
     """主动回复正常控制状态不产生失败诊断。"""
+    _configure_runtime(monkeypatch, enabled=True)
 
     class _ReservationService:
         """租约形态 fake：正常频控拒绝返回真实 ReservationDenied 对象。"""
@@ -815,42 +797,48 @@ def test_normal_reservation_control_flow_is_not_a_failure(
                 reason=status,
             )
 
-    handler = MessageHandler.__new__(MessageHandler)
-    handler.proactive_reservation = _ReservationService()
-    monkeypatch.setattr(
-        message_handler_module,
-        "get_config",
-        lambda: SimpleNamespace(proactive_enabled=True),
+    class _NeverDshChat:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        async def generate(self, **kwargs: object) -> Any:
+            self.calls.append(kwargs)
+            msg = "频控拒绝不得进入生成"
+            raise AssertionError(msg)
+
+    result = DecisionResult(
+        decision_id="decision-reserve",
+        status="success",
+        reason_code="classified",
+        route="chat",
+        force_reply=False,
+        effective_reply="optional",
+        retain_recent=True,
+        memory_candidate=True,
     )
-    monkeypatch.setattr(
-        message_handler_module,
-        "get_context_config",
-        lambda: SimpleNamespace(),
-    )
-    message = MessageSchema(
-        user_id="10000",
-        user_nickname="测试用户",
+    dispatch, engine = scripted_dispatch(
+        result=result,
         group_id="12345",
-        content="测试消息",
-        timestamp=1.0,
         message_id="99999",
+        user_id="10000",
+        text="测试消息",
+    )
+    service = _NeverDshChat()
+    handler = _build_handler(
+        proactive_reservation=_ReservationService(),
+        decision_engine=engine,
+        dsh_chat=service,
+    )
+    bot = _FakeBot()
+
+    pending = await handler.process_message(
+        bot=bot,
+        event=_ProcessEvent(),
+        decision_dispatch=dispatch,
+        reply_allowed=True,
     )
 
-    pending, stored, failure = asyncio.run(
-        handler._attempt_reply(
-            bot_self_id="bot-1",
-            adapter_name="OneBot V11",
-            message=message,
-            reply_to_message_id="99999",
-            image_urls=None,
-            reply_context=None,
-            reply_context_requested=False,
-            reply_context_refetched=False,
-            force_reply=False,
-            reason="score",
-            recall_session=fake_recall_session(FakeHindsightMemory()),
-            store_current=False,
-        )
-    )
-
-    assert (pending, stored, failure) == (None, False, None)
+    assert pending is None
+    assert service.calls == []
+    assert bot.call_api_calls == []
+    assert bot.send_private_msg_calls == []

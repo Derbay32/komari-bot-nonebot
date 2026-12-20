@@ -16,13 +16,22 @@ ADR-0026：送达事实只有两态——``delivered``（已送达，平台消�
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal
 
 from nonebot import logger
 from nonebot.adapters.onebot.v11 import ActionFailed, MessageSegment
 
 if TYPE_CHECKING:
     from nonebot.internal.adapter import Bot
+
+
+@dataclass(frozen=True)
+class ReplyDeliveryRequest:
+    """发送边界消费的具体回复载荷（冻结的群、正文与引用目标）。"""
+
+    group_id: str | int
+    reply: str
+    reply_to_message_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,19 +70,6 @@ class ReplyDeliveryResult:
         )
 
 
-class DeliveryRequest(Protocol):
-    """发送边界消费的回复载荷最小接口。"""
-
-    @property
-    def group_id(self) -> str | int: ...
-
-    @property
-    def reply(self) -> str: ...
-
-    @property
-    def reply_to_message_id(self) -> str | None: ...
-
-
 def _send_failure(error: BaseException) -> ReplyDeliveryResult:
     """把发送边界捕获的异常翻译为失败事实（类型 + 一行摘要）。"""
     return ReplyDeliveryResult.not_delivered(
@@ -94,7 +90,7 @@ class OneBotReplySender:
         self.bot = bot
 
     @staticmethod
-    def _rich_message(request: DeliveryRequest) -> list[dict[str, object]]:
+    def _rich_message(request: ReplyDeliveryRequest) -> list[dict[str, object]]:
         """富文本消息：OneBot 段数组（引用 + 文本）。"""
         segments: list[dict[str, object]] = []
         if request.reply_to_message_id:
@@ -105,7 +101,7 @@ class OneBotReplySender:
         return segments
 
     @staticmethod
-    def _plain_message(request: DeliveryRequest) -> list[MessageSegment]:
+    def _plain_message(request: ReplyDeliveryRequest) -> list[MessageSegment]:
         """纯文本消息：单一文本段，禁止再次解析 CQ 码。"""
         return [MessageSegment.text(request.reply)]
 
@@ -121,7 +117,7 @@ class OneBotReplySender:
             return message_id
         return getattr(response, "message_id", None)
 
-    async def __call__(self, request: DeliveryRequest) -> ReplyDeliveryResult:
+    async def __call__(self, request: ReplyDeliveryRequest) -> ReplyDeliveryResult:
         """发送一次回复并把平台结果翻译成两态送达事实。
 
         消息组装在调用平台前完成，组装 / 转换等调用前编程错误直接
@@ -158,4 +154,8 @@ class OneBotReplySender:
         return ReplyDeliveryResult.delivered(self._platform_message_id(response))
 
 
-__all__ = ["DeliveryRequest", "OneBotReplySender", "ReplyDeliveryResult"]
+__all__ = [
+    "OneBotReplySender",
+    "ReplyDeliveryRequest",
+    "ReplyDeliveryResult",
+]

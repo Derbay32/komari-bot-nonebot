@@ -19,9 +19,16 @@ from tests.group_admission.chat_admission_support import (
     ScriptedAdjudicate,
     install_scripted_adjudicate,
 )
+from tests.komari_chat.handler_test_support import (
+    NullRecentContext,
+    build_handler,
+)
+from tests.komari_chat.hindsight_recall_support import FakeHindsightMemory
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
+
+    from komari_bot.context.redis_store import MessageSchema
 
 pytestmark = pytest.mark.group_admission_acceptance
 GROUP_ID = 100
@@ -180,7 +187,7 @@ async def test_reply_send_restricted_blocks_outbound(
         async def report_reply_failure(self, **kw: object) -> None:
             del kw
 
-        def _log_decision(self, _obj: object = None) -> None:
+        def log_delivered_decision(self, _pending_reply: object) -> None:
             return None
 
     monkeypatch.setattr(mod, "_get_or_build_handler", lambda: _Handler(), raising=False)
@@ -283,18 +290,12 @@ async def test_concurrent_sibling_admitted_completes_restricted_not_started(
 # ---------------------------------------------------------------------------
 
 
-def _recall_handler(memory: Any) -> Any:
-    handler = mh.MessageHandler.__new__(mh.MessageHandler)
-    handler.hindsight_memory = memory
-    handler.redis = SimpleNamespace()
-    handler.query_rewrite = SimpleNamespace(
-        rewrite_query=lambda current_query, **_kw: _return_value(current_query)
+def _recall_handler(memory: Any, *, dsh_chat: Any | None = None) -> Any:
+    return build_handler(
+        redis=NullRecentContext(),
+        hindsight_memory=memory,
+        dsh_chat=dsh_chat or mh.DshChatService(),
     )
-    return handler
-
-
-async def _return_value(value: Any) -> Any:
-    return value
 
 
 async def _run_recall_core(handler: Any) -> Any:
@@ -323,16 +324,20 @@ class _BlockingContextRedis:
     def __init__(self) -> None:
         self.read_started = asyncio.Event()
         self.read_release = asyncio.Event()
-        self.pushed: list[Any] = []
-        self.buffer: list[Any] = []
+        self.pushed: list[MessageSchema] = []
+        self.buffer: list[MessageSchema] = []
+        self.redis = object()
 
-    async def get_buffer(self, _group_id: str, *, limit: int = 10) -> list[Any]:
-        del limit
+    async def get_buffer(
+        self, group_id: str, limit: int = 10
+    ) -> list[MessageSchema]:
+        del group_id, limit
         self.read_started.set()
         await self.read_release.wait()
         return list(self.buffer)
 
-    async def push_message(self, _group_id: str, message: Any) -> None:
+    async def push_message(self, group_id: str, message: MessageSchema) -> None:
+        del group_id
         self.pushed.append(message)
         self.buffer.append(message)
 
@@ -348,8 +353,10 @@ async def test_context_push_rechecks_live_admission_after_buffer_await(
     scripted = ScriptedAdjudicate("admitted")
     install_scripted_adjudicate(monkeypatch, scripted)
     redis = _BlockingContextRedis()
-    handler = mh.MessageHandler.__new__(mh.MessageHandler)
-    handler.redis = redis
+    handler = build_handler(
+        redis=redis,
+        hindsight_memory=FakeHindsightMemory(),
+    )
     monkeypatch.setattr(
         mh,
         "get_config",
@@ -433,7 +440,7 @@ def _patch_recall_core(
     prompt_calls: list[dict[str, Any]] | None = None,
     generate_calls: list[Any] | None = None,
     knowledge_search: Any | None = None,
-) -> None:
+) -> Any:
     del prompt_calls
     service_module = importlib.import_module(
         "komari_bot.plugins.komari_chat.services.dsh_chat_service"
@@ -486,6 +493,7 @@ def _patch_recall_core(
         "_user_data_config",
         lambda: SimpleNamespace(max_favorability_delta_per_reply=5),
     )
+    return service
 
 
 
@@ -502,9 +510,9 @@ async def test_recall_restricted_blocks_recall(monkeypatch: pytest.MonkeyPatch) 
     scripted = ScriptedAdjudicate("restricted")
     install_scripted_adjudicate(monkeypatch, scripted)
     memory = FakeHindsightMemory()
-    _patch_recall_core(monkeypatch)
+    service = _patch_recall_core(monkeypatch)
 
-    result = await _run_recall_core(_recall_handler(memory))
+    result = await _run_recall_core(_recall_handler(memory, dsh_chat=service))
 
     assert scripted.calls != [], "chat.recall 会话打开前未调用 adjudicate"
     assert memory.open_calls == 0
@@ -517,9 +525,9 @@ async def test_recall_restricted_blocks_recall(monkeypatch: pytest.MonkeyPatch) 
     install_scripted_adjudicate(monkeypatch, scripted)
     memory = FakeHindsightMemory()
     generate_calls: list[Any] = []
-    _patch_recall_core(monkeypatch, generate_calls=generate_calls)
+    service = _patch_recall_core(monkeypatch, generate_calls=generate_calls)
 
-    result = await _run_recall_core(_recall_handler(memory))
+    result = await _run_recall_core(_recall_handler(memory, dsh_chat=service))
 
     assert len(scripted.calls) >= 1, "自动召回外呼前未再次裁决"
     assert memory.open_calls == 1
@@ -557,9 +565,9 @@ async def test_recalled_memory_from_restricted_source_usable_in_admitted_group(
     )
     memory = FakeHindsightMemory(response=response)
     generate_calls: list[Any] = []
-    _patch_recall_core(monkeypatch, generate_calls=generate_calls)
+    service = _patch_recall_core(monkeypatch, generate_calls=generate_calls)
 
-    result = await _run_recall_core(_recall_handler(memory))
+    result = await _run_recall_core(_recall_handler(memory, dsh_chat=service))
 
     assert result.content == "ok"
     assert len(memory.recall_calls) == 1

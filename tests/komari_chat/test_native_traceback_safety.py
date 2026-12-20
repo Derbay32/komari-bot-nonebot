@@ -14,6 +14,10 @@ import pytest
 
 from komari_bot.agent import AgentTaskError
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
+from tests.komari_chat.handler_test_support import (
+    NullRecentContext,
+    build_handler,
+)
 from tests.komari_chat.hindsight_recall_support import (
     FakeHindsightMemory,
     FakeRecallSession,
@@ -145,15 +149,6 @@ def _assert_frames_safe(exc: BaseException) -> list[types.FrameType]:
     return frames
 
 
-class _DebugRedis:
-    async def get_buffer(self, _group_id: str, limit: int = 100) -> list[object]:
-        del limit
-        return []
-
-    async def push_message(self, _group_id: str, _message: object) -> None:
-        return None
-
-
 def _patch_no_store_recall(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _recall(_self: FakeRecallSession, _query: str) -> object:
         return recall_response()
@@ -162,14 +157,11 @@ def _patch_no_store_recall(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _debug_handler(host: _ImageHost) -> Any:
-    handler = message_handler_module.MessageHandler.__new__(
-        message_handler_module.MessageHandler
+    return build_handler(
+        redis=NullRecentContext(),
+        hindsight_memory=FakeHindsightMemory(response=recall_response()),
+        dsh_chat=_service(host),
     )
-    handler.redis = _DebugRedis()
-    handler.hindsight_memory = FakeHindsightMemory(response=recall_response())
-    handler._reaction_tasks = set()
-    handler.dsh_chat = _service(host)
-    return handler
 
 
 def _quote() -> ReplyContext:

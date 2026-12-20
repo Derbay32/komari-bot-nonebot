@@ -4,17 +4,22 @@ from __future__ import annotations
 
 from importlib import import_module
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
+from komari_bot.decision.jev import DecisionResult
 from komari_bot.plugins.komari_memory.services.hindsight_service import (
     HindsightUnavailableError,
 )
-from tests.komari_chat.hindsight_recall_support import (
-    FakeHindsightMemory,
-    fake_recall_session,
+from tests.komari_chat.handler_test_support import (
+    build_handler,
+    scripted_dispatch,
 )
+from tests.komari_chat.hindsight_recall_support import FakeHindsightMemory
+
+if TYPE_CHECKING:
+    from komari_bot.context.redis_store import MessageSchema
 
 pytestmark = pytest.mark.asyncio
 
@@ -35,6 +40,9 @@ def _config(**overrides: Any) -> SimpleNamespace:
         "memory_search_limit": 3,
         "bot_nickname": "小鞠",
         "error_notify_enabled": False,
+        "chat_enabled": True,
+        "face_reaction_enabled": False,
+        "face_reaction_id": None,
         "agent_max_rounds": 10,
         "agent_max_tool_calls_per_round": 4,
         "agent_max_total_tool_calls": 20,
@@ -96,39 +104,47 @@ class _FakeDshGeneration:
 
 
 class _Redis:
-    async def get_buffer(self, _group_id: str, limit: int = 100) -> list[object]:
-        del limit
-        return []
+    def __init__(self) -> None:
+        self.redis = object()
+        self.buffer: list[MessageSchema] = []
+        self.pushed: list[MessageSchema] = []
 
-    async def push_message(self, _group_id: str, _message: object) -> None:
-        return None
+    async def get_buffer(
+        self, group_id: str, limit: int = 100
+    ) -> list[MessageSchema]:
+        del group_id, limit
+        return list(self.buffer)
 
-    async def get_global_interaction_buffer(
-        self,
-        _user_id: str,
-        limit: int = 10,
-    ) -> list[dict[str, object]]:
-        del limit
-        return []
+    async def push_message(self, group_id: str, message: MessageSchema) -> None:
+        del group_id
+        self.pushed.append(message)
 
 
-def _handler(memory: FakeHindsightMemory) -> Any:
-    handler = MessageHandler.__new__(MessageHandler)
-    handler.redis = _Redis()
-    handler.hindsight_memory = memory
-    return handler
+def _handler(
+    memory: FakeHindsightMemory,
+    *,
+    dsh_chat: Any | None = None,
+) -> Any:
+    return build_handler(
+        redis=_Redis(),
+        hindsight_memory=memory,
+        dsh_chat=dsh_chat,
+    )
 
 
 def _wire_core(
     monkeypatch: pytest.MonkeyPatch,
-    handler: Any,
     *,
     generate_calls: list[dict[str, Any]],
 ) -> _FakeDshGeneration:
     service = _FakeDshGeneration(generate_calls)
-    handler.dsh_chat = service
     monkeypatch.setattr(message_handler_module, "get_config", lambda: _config())
     monkeypatch.setattr(message_handler_module, "get_context_config", lambda: _config())
+
+    async def _not_superuser(_bot: object, _event: object) -> bool:
+        return False
+
+    monkeypatch.setattr(message_handler_module, "SUPERUSER", _not_superuser)
     return service
 
 
@@ -148,9 +164,9 @@ async def test_generation_uses_the_supplied_agent_session_and_returns_host_resul
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     memory = FakeHindsightMemory()
-    handler = _handler(memory)
     generate_calls: list[dict[str, Any]] = []
-    service = _wire_core(monkeypatch, handler, generate_calls=generate_calls)
+    service = _wire_core(monkeypatch, generate_calls=generate_calls)
+    handler = _handler(memory, dsh_chat=service)
 
     result = await _run_core(handler)
 
@@ -174,9 +190,9 @@ async def test_unavailable_session_stops_before_generation(
     expected: str,
 ) -> None:
     memory = FakeHindsightMemory(open_error=HindsightUnavailableError(open_error))
-    handler = _handler(memory)
     generate_calls: list[dict[str, Any]] = []
-    _wire_core(monkeypatch, handler, generate_calls=generate_calls)
+    service = _wire_core(monkeypatch, generate_calls=generate_calls)
+    handler = _handler(memory, dsh_chat=service)
 
     with pytest.raises(HindsightUnavailableError) as captured:
         await _run_core(handler)
@@ -191,9 +207,9 @@ async def test_service_recall_failure_is_terminal_before_host_generation(
     recall_error: str,
 ) -> None:
     memory = FakeHindsightMemory()
-    handler = _handler(memory)
     generate_calls: list[dict[str, Any]] = []
-    service = _wire_core(monkeypatch, handler, generate_calls=generate_calls)
+    service = _wire_core(monkeypatch, generate_calls=generate_calls)
+    handler = _handler(memory, dsh_chat=service)
     service.error = HindsightUnavailableError(recall_error)
 
     with pytest.raises(HindsightUnavailableError) as captured:
@@ -204,32 +220,79 @@ async def test_service_recall_failure_is_terminal_before_host_generation(
     assert memory.sessions[0].closed is True
 
 
-async def test_attempt_reply_reports_dsh_generation_failure_as_generation_failure(
+class _Event:
+    user_id = 10000
+    group_id = 123
+    message_id = 99999
+    self_id = 12345
+    to_me = False
+    reply = None
+    message: ClassVar[list[object]] = []
+    sender = SimpleNamespace(user_id=10000, nickname="测试用户", card="")
+
+    def get_plaintext(self) -> str:
+        return "你好"
+
+
+class _Bot:
+    self_id = "bot-1"
+    type = "OneBot V11"
+
+
+async def test_process_message_reports_dsh_generation_failure_as_generation_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     memory = FakeHindsightMemory()
-    handler = _handler(memory)
     generate_calls: list[dict[str, Any]] = []
-    service = _wire_core(monkeypatch, handler, generate_calls=generate_calls)
+    service = _wire_core(monkeypatch, generate_calls=generate_calls)
     service.error = HindsightUnavailableError("bank_identity_mismatch")
-
-    pending, _stored, failure = await handler._attempt_reply(
-        bot_self_id="bot-1",
-        adapter_name="OneBot V11",
-        message=_message(),
-        reply_to_message_id="msg-1",
-        image_urls=None,
-        reply_context=None,
-        reply_context_requested=False,
-        reply_context_refetched=False,
+    result = DecisionResult(
+        decision_id="decision-1",
+        status="success",
+        reason_code="classified",
+        route="chat",
         force_reply=True,
-        reason="platform_summon",
-        recall_session=fake_recall_session(memory),
-        store_current=False,
+        effective_reply="required",
+        retain_recent=False,
+        memory_candidate=False,
+    )
+    dispatch, engine = scripted_dispatch(
+        result=result,
+        group_id="123",
+        message_id="99999",
+        user_id="10000",
+        text="你好",
+    )
+    handler = build_handler(
+        redis=_Redis(),
+        hindsight_memory=memory,
+        decision_engine=engine,
+        dsh_chat=service,
+    )
+    reported: list[Any] = []
+
+    async def _record_failure(
+        *,
+        bot: object,
+        event: object,
+        failure: object,
+        reason: object,
+    ) -> None:
+        del bot, event, reason
+        reported.append(failure)
+
+    monkeypatch.setattr(handler, "report_reply_failure", _record_failure)
+
+    pending = await handler.process_message(
+        _Bot(),  # type: ignore[arg-type]
+        _Event(),  # type: ignore[arg-type]
+        decision_dispatch=dispatch,
+        reply_allowed=True,
     )
 
     assert pending is None
-    assert failure is not None
+    assert len(reported) == 1
+    failure = reported[0]
     assert failure.stage == "generate"
     assert failure.error_type == "HindsightUnavailableError"
     assert "bank_identity_mismatch" in (failure.summary or "")
@@ -249,9 +312,9 @@ async def test_session_opens_before_generation(
         return original_open_session()
 
     memory.open_session = _open_session  # type: ignore[method-assign]
-    handler = _handler(memory)
     generate_calls: list[dict[str, Any]] = []
-    service = _wire_core(monkeypatch, handler, generate_calls=generate_calls)
+    service = _wire_core(monkeypatch, generate_calls=generate_calls)
+    handler = _handler(memory, dsh_chat=service)
     original_generate = service.generate
 
     async def _generate(**kwargs: Any) -> Any:
@@ -268,9 +331,9 @@ async def test_admission_denied_before_session_and_generation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     memory = FakeHindsightMemory()
-    handler = _handler(memory)
     generate_calls: list[dict[str, Any]] = []
-    _wire_core(monkeypatch, handler, generate_calls=generate_calls)
+    service = _wire_core(monkeypatch, generate_calls=generate_calls)
+    handler = _handler(memory, dsh_chat=service)
     monkeypatch.setattr(
         message_handler_module, "effect_business_admitted", lambda **_kw: False
     )
