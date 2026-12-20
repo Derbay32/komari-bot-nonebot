@@ -777,6 +777,7 @@ async def test_postgres_insert_if_absent_upsert_and_fetch() -> None:
     finally:
         await storage.close_async()
         await _reset_user_data_table()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(
@@ -840,6 +841,7 @@ async def test_postgres_cas_updates_by_updated_at_and_revision() -> None:
     finally:
         await storage.close_async()
         await _reset_user_data_table()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(
@@ -918,3 +920,4 @@ async def test_postgres_replace_if_revision_and_transactional_row_lock() -> None
     finally:
         await storage.close_async()
         await _reset_user_data_table()
+        await reset_shared_orm_engine()
