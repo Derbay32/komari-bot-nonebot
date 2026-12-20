@@ -149,7 +149,17 @@ class ConfigStorage:
         return self._table.closed
 
     def _start_watch_task(self, loop: asyncio.AbstractEventLoop) -> None:
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not loop and loop.is_running():
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._start_watch_task, loop)
+            return
         with self._watcher_lock:
+            if self._table.closed:
+                return
             self._watch_loop = loop
             if self._watch_task is not None and not self._watch_task.done():
                 return
