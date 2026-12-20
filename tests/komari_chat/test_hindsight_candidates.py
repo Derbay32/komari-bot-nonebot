@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import import_module
 from types import SimpleNamespace
-from typing import Any, Self, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 
 import pytest
 from nonebot.adapters.onebot.v11 import Message
@@ -56,7 +56,14 @@ from tests.komari_chat.conversation_segment_support import (
     RetainBackend,
     build_hindsight_service,
 )
+from tests.komari_chat.handler_test_support import (
+    NoopDecisionEngine,
+    build_handler,
+)
 from tests.komari_chat.hindsight_recall_support import FakeHindsightMemory
+
+if TYPE_CHECKING:
+    from komari_bot.context.redis_store import MessageSchema
 
 GROUP_ID = "700100"
 USER_ID = "67890"
@@ -73,17 +80,20 @@ FROZEN_EPOCH = NOW.timestamp()
 
 
 class _Redis:
-    def __init__(self, buffer: list[Any] | None = None) -> None:
+    def __init__(self, buffer: list[MessageSchema] | None = None) -> None:
         self.buffer = list(buffer or [])
-        self.pushed: list[Any] = []
+        self.pushed: list[MessageSchema] = []
         self.redis = _CooldownRedis()
 
-    async def push_message(self, _group_id: str, message: Any) -> None:
+    async def push_message(self, group_id: str, message: MessageSchema) -> None:
+        del group_id
         self.pushed.append(message)
         self.buffer.append(message)
 
-    async def get_buffer(self, _group_id: str, *, limit: int = 10) -> list[Any]:
-        del limit
+    async def get_buffer(
+        self, group_id: str, limit: int = 10
+    ) -> list[MessageSchema]:
+        del group_id, limit
         return list(self.buffer)
 
     async def get_global_interaction_buffer(
@@ -105,8 +115,8 @@ class _Lease:
     async def __aexit__(self, *_exc: object) -> bool:
         return False
 
-    async def handoff(self) -> object:
-        return object()
+    async def confirm(self) -> None:
+        return None
 
 
 class _Reservation:
@@ -239,7 +249,6 @@ def _wire_entry(
     monkeypatch.setattr(mh, "get_context_config", lambda: chat_config)
     monkeypatch.setattr(mh, "DshChatService", _service_factory)
     monkeypatch.setattr(mh, "SUPERUSER", _not_superuser)
-    monkeypatch.setattr(mh, "get_conversation_flush_orchestrator", lambda: None)
     # 入口时间戳冻结，使入缓冲与封口刷盘的时间断言确定可比。
     monkeypatch.setattr(mh.time, "time", lambda: FROZEN_EPOCH)
     return SimpleNamespace(
@@ -260,6 +269,10 @@ class _RecordingOrchestrator:
         self.calls.append(kwargs)
         if self.error is not None:
             raise self.error
+        return True
+
+    async def append_assistant_reply(self, **kwargs: Any) -> bool:
+        del kwargs
         return True
 
 
@@ -310,15 +323,17 @@ def _handler(
     *,
     redis: _Redis | None = None,
     orchestrator: Any | None = None,
+    decision_engine: Any | None = None,
+    dsh_chat: Any | None = None,
 ) -> Any:
-    handler = mh.MessageHandler.__new__(mh.MessageHandler)
-    handler.redis = redis or _Redis()  # type: ignore[assignment]
-    handler.hindsight_memory = memory
-    handler.proactive_reservation = _Reservation()  # type: ignore[assignment]
-    handler.decision_engine = SimpleNamespace()  # type: ignore[assignment]
-    handler._reaction_tasks = set()
-    handler._conversation_flush = orchestrator
-    return handler
+    return build_handler(
+        redis=redis or _Redis(),
+        hindsight_memory=memory,
+        proactive_reservation=_Reservation(),
+        decision_engine=decision_engine or NoopDecisionEngine(),
+        dsh_chat=dsh_chat or mh.DshChatService(),
+        conversation_flush=orchestrator,
+    )
 
 
 class _ScriptedDispatch:
@@ -1405,10 +1420,19 @@ async def _no_reference(
     return None
 
 
-def _real_handler(engine: Any, memory: Any, *, orchestrator: Any = None) -> Any:
-    handler = _handler(memory, orchestrator=orchestrator)
-    handler.decision_engine = engine
-    return handler
+def _real_handler(
+    engine: Any,
+    memory: Any,
+    *,
+    orchestrator: Any = None,
+    redis: _Redis | None = None,
+) -> Any:
+    return _handler(
+        memory,
+        redis=redis,
+        orchestrator=orchestrator,
+        decision_engine=engine,
+    )
 
 
 async def test_real_engine_retention_matrix_drives_buffer_ingestion(
@@ -1440,8 +1464,9 @@ async def test_real_engine_retention_matrix_drives_buffer_ingestion(
         memory = FakeHindsightMemory()
         redis = _Redis()
         orchestrator = _RecordingOrchestrator()
-        handler = _real_handler(engine, memory, orchestrator=orchestrator)
-        handler.redis = redis  # type: ignore[assignment]
+        handler = _real_handler(
+            engine, memory, orchestrator=orchestrator, redis=redis
+        )
         request = _request(message_id=f"matrix-{reply}-{retention}-{random_value}")
         dispatch = DecisionDispatch(request)
 
@@ -1475,8 +1500,9 @@ async def test_real_engine_duplicate_event_has_no_second_buffer_entry(
     memory = FakeHindsightMemory()
     redacted = _Redis()
     orchestrator = _RecordingOrchestrator()
-    handler = _real_handler(engine, memory, orchestrator=orchestrator)
-    handler.redis = redacted  # type: ignore[assignment]
+    handler = _real_handler(
+        engine, memory, orchestrator=orchestrator, redis=redacted
+    )
     event = _Event(message_id="dup-1")
     first = DecisionDispatch(_request(message_id="dup-1"))
     await handler.process_message(
@@ -1512,8 +1538,7 @@ async def test_real_engine_ban_buffers_but_never_hands_off_or_generates(
     memory = FakeHindsightMemory()
     redis = _Redis()
     orchestrator = _RecordingOrchestrator()
-    handler = _real_handler(engine, memory, orchestrator=orchestrator)
-    handler.redis = redis  # type: ignore[assignment]
+    handler = _real_handler(engine, memory, orchestrator=orchestrator, redis=redis)
     dispatch = DecisionDispatch(_request(message_id="ban-1"))
 
     pending = await handler.process_message(
@@ -1539,8 +1564,7 @@ async def test_real_engine_refused_handoff_stops_before_buffer_and_generation(
     memory = FakeHindsightMemory()
     redis = _Redis()
     orchestrator = _RecordingOrchestrator()
-    handler = _real_handler(engine, memory, orchestrator=orchestrator)
-    handler.redis = redis  # type: ignore[assignment]
+    handler = _real_handler(engine, memory, orchestrator=orchestrator, redis=redis)
     dispatch = DecisionDispatch(_request(message_id="refused-handoff"))
 
     pending = await handler.process_message(
@@ -1572,8 +1596,7 @@ async def test_real_engine_decision_failure_stores_once_without_buffer(
     memory = FakeHindsightMemory()
     redis = _Redis()
     orchestrator = _RecordingOrchestrator()
-    handler = _real_handler(engine, memory, orchestrator=orchestrator)
-    handler.redis = redis  # type: ignore[assignment]
+    handler = _real_handler(engine, memory, orchestrator=orchestrator, redis=redis)
     dispatch = DecisionDispatch(_request(message_id="failed-decision"))
 
     pending = await handler.process_message(

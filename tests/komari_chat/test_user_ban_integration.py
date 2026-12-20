@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from importlib import import_module
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from nonebot.adapters.onebot.v11 import Message
@@ -17,8 +17,15 @@ from komari_bot.decision.jev import (
     DecisionResult,
     EventIdentity,
 )
-from komari_bot.plugins.komari_chat.handlers.message_handler import MessageHandler
+from tests.komari_chat.handler_test_support import (
+    NoopDecisionEngine,
+    NoopProactiveReservation,
+    build_handler,
+)
 from tests.komari_chat.hindsight_recall_support import FakeHindsightMemory
+
+if TYPE_CHECKING:
+    from komari_bot.context.redis_store import MessageSchema
 
 message_handler_module = import_module(
     "komari_bot.plugins.komari_chat.handlers.message_handler"
@@ -30,9 +37,15 @@ _BAN_HANDOFF_FORBIDDEN_MESSAGE = "封禁时不得领取回复交接"
 
 class _Redis:
     def __init__(self) -> None:
-        self.pushed_messages: list[Any] = []
+        self.pushed_messages: list[MessageSchema] = []
+        self.redis = object()
 
-    async def push_message(self, _group_id: str, message: object) -> None:
+    async def get_buffer(self, group_id: str, limit: int = 10) -> list[MessageSchema]:
+        del group_id, limit
+        return []
+
+    async def push_message(self, group_id: str, message: MessageSchema) -> None:
+        del group_id
         self.pushed_messages.append(message)
 
 
@@ -100,12 +113,8 @@ class _Event:
 async def test_chat_ban_stores_message_without_attempting_reply(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    handler = MessageHandler.__new__(MessageHandler)
     redis = _Redis()
-    handler.redis = redis  # type: ignore[assignment]
     memory = FakeHindsightMemory()
-    handler.hindsight_memory = memory  # type: ignore[assignment]
-    handler.decision_engine = SimpleNamespace()  # type: ignore[assignment]
     appended: list[dict[str, Any]] = []
 
     class _Orchestrator:
@@ -113,11 +122,24 @@ async def test_chat_ban_stores_message_without_attempting_reply(
             appended.append(kwargs)
             return True
 
-    handler._conversation_flush = _Orchestrator()  # type: ignore[assignment]
-    decisions: list[dict[str, object]] = []
+        async def append_assistant_reply(self, **_kwargs: Any) -> bool:
+            msg = "封禁时不得写入角色回复"
+            raise AssertionError(msg)
 
-    async def fail_attempt_reply(**_kwargs: object) -> Any:
-        raise AssertionError
+    class _NeverDshChat:
+        async def generate(self, **_kwargs: Any) -> Any:
+            msg = "封禁时不得进入回复生成"
+            raise AssertionError(msg)
+
+    handler = build_handler(
+        redis=redis,
+        hindsight_memory=memory,
+        proactive_reservation=NoopProactiveReservation(),
+        decision_engine=NoopDecisionEngine(),
+        dsh_chat=_NeverDshChat(),
+        conversation_flush=_Orchestrator(),
+    )
+    decisions: list[dict[str, object]] = []
 
     async def fail_reaction() -> None:
         raise AssertionError
@@ -127,7 +149,9 @@ async def test_chat_ban_stores_message_without_attempting_reply(
         "get_context_config",
         lambda: SimpleNamespace(bot_nickname="小鞠", bot_aliases=[]),
     )
-    monkeypatch.setattr(handler, "_attempt_reply", fail_attempt_reply)
+    monkeypatch.setattr(
+        message_handler_module, "get_config", lambda: SimpleNamespace()
+    )
     monkeypatch.setattr(handler, "_log_decision", decisions.append)
 
     dispatch = _Dispatch()
