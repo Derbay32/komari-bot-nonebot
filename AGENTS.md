@@ -53,8 +53,7 @@ komari-bot/
 │   │   ├── orm_config.py                 #   SQLALCHEMY_DATABASE_URL 解析
 │   │   ├── orm_connection.py             #   共享引擎的 asyncpg 兼容 raw 连接适配
 │   │   ├── pgvector_schema.py            #   向量列维度校验等辅助
-│   │   ├── vector_storage_schema.py      #   pgvector DDL 离线渲染（运行时不执行 DDL）
-│   │   ├── vector_sync.py                #   托管向量表（knowledge/help）启动前自动同步与 CLI
+│   │   ├── vector_sync.py                #   托管向量表（knowledge/help）向量列/索引同步与 CLI
 │   │   ├── sql_like_utils.py             #   LIKE 模式转义等 SQL 工具
 │   │   └── versioned_keyword_index.py    #   版本化关键词索引
 │   ├── decision/                         # 判定纯契约（无 NoneBot / SDK 依赖）

@@ -35,16 +35,12 @@ from komari_bot.config.embedding_config import (
 from komari_bot.db.pgvector_schema import (
     get_vector_column_dimension_from_connection,
 )
-from komari_bot.db.vector_storage_schema import (
-    PGVECTOR_VECTOR_HNSW_MAX_DIMENSIONS,
-    build_hnsw_index_statement,
-)
 from komari_bot.llm.embedding_service import EmbeddingService
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-PGVECTOR_HNSW_MAX_DIMENSIONS = PGVECTOR_VECTOR_HNSW_MAX_DIMENSIONS
+PGVECTOR_VECTOR_HNSW_MAX_DIMENSIONS = 2000
 DEFAULT_EMBED_BATCH_SIZE = 32
 VECTOR_SYNC_ADVISORY_LOCK_KEY = 0x4B4F4D4152495653
 PROBE_INPUT_TEXT = "komari_vector_sync_probe"
@@ -153,7 +149,7 @@ def resolve_target_index_kind(
     if dimension < EMBEDDING_DIMENSION_MIN or dimension > EMBEDDING_DIMENSION_MAX:
         msg = f"非法 embedding 维度: {dimension}"
         raise ValueError(msg)
-    if dimension <= PGVECTOR_HNSW_MAX_DIMENSIONS:
+    if dimension <= PGVECTOR_VECTOR_HNSW_MAX_DIMENSIONS:
         return "hnsw"
     if vectorscale_available:
         return "diskann"
@@ -168,11 +164,10 @@ def build_vector_index_statements(
     match index_kind:
         case "hnsw":
             return (
-                build_hnsw_index_statement(
-                    table_name=spec.table_name,
-                    index_name=spec.index_name,
-                    if_not_exists=False,
-                ).strip(),
+                f"CREATE INDEX {spec.index_name} "
+                f"ON {spec.table_name} "
+                "USING hnsw (embedding vector_cosine_ops) "
+                "WITH (m = 16, ef_construction = 64)",
             )
         case "diskann":
             return (
@@ -411,7 +406,7 @@ async def _apply_table_plan(
             "跳过向量索引创建并退回顺序扫描",
             spec.table_name,
             plan.target_dimension,
-            PGVECTOR_HNSW_MAX_DIMENSIONS,
+            PGVECTOR_VECTOR_HNSW_MAX_DIMENSIONS,
         )
     else:
         for statement in build_vector_index_statements(spec, plan.target_index_kind):

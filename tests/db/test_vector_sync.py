@@ -23,6 +23,7 @@ from komari_bot.config.embedding_config import (
 )
 from komari_bot.db.vector_sync import (
     MANAGED_VECTOR_TABLES,
+    PGVECTOR_VECTOR_HNSW_MAX_DIMENSIONS,
     ManagedVectorTableSpec,
     TableVectorInspection,
     VectorIndexStateSnapshot,
@@ -384,6 +385,10 @@ def test_resolve_target_index_kind_rejects_out_of_bounds(bad_dimension: int) -> 
         resolve_target_index_kind(bad_dimension, vectorscale_available=True)
 
 
+def test_hnsw_max_dimensions_matches_pgvector_limit() -> None:
+    assert PGVECTOR_VECTOR_HNSW_MAX_DIMENSIONS == 2000
+
+
 def test_build_vector_index_statements_for_all_kinds() -> None:
     spec = ManagedVectorTableSpec(
         table_name="komari_knowledge",
@@ -392,8 +397,12 @@ def test_build_vector_index_statements_for_all_kinds() -> None:
     )
 
     hnsw_sql = build_vector_index_statements(spec, "hnsw")
-    assert len(hnsw_sql) == 1
-    assert "USING hnsw (embedding vector_cosine_ops)" in hnsw_sql[0]
+    assert hnsw_sql == (
+        "CREATE INDEX idx_komari_knowledge_embedding "
+        "ON komari_knowledge "
+        "USING hnsw (embedding vector_cosine_ops) "
+        "WITH (m = 16, ef_construction = 64)",
+    )
 
     diskann_sql = build_vector_index_statements(spec, "diskann")
     assert diskann_sql[0] == "CREATE EXTENSION IF NOT EXISTS vectorscale CASCADE"
