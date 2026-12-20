@@ -22,8 +22,6 @@ TSK-191 新契约（本文件测试输入的唯一形态）：
 from __future__ import annotations
 
 import asyncio
-import sys
-import types
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -44,6 +42,11 @@ from tests.config.prompt_field_contract import (
     prompt_display_name,
     prompt_marker_values,
     prompt_resource_field_names,
+)
+from tests.config.storage_test_support import (
+    FakeResult,
+    FakeSession,
+    patch_get_session,
 )
 
 
@@ -127,69 +130,6 @@ class _ScriptedStorage:
         if isinstance(step, BaseException):
             raise step
         return step
-
-
-class _Scalars:
-    def __init__(self, item: Any) -> None:
-        self._item = item
-
-    def first(self) -> Any:
-        return self._item
-
-
-class _Result:
-    def __init__(self, item: Any) -> None:
-        self._item = item
-
-    def scalars(self) -> _Scalars:
-        return _Scalars(self._item)
-
-
-class _FakeSession:
-    """最小 AsyncSession 替身，用于公开 PromptStorage 异步入口的校验测试。"""
-
-    def __init__(self, *, execute_result: Any = None) -> None:
-        self._execute_result = execute_result
-        self.executed: list[Any] = []
-        self.commits = 0
-        self.rollbacks = 0
-        self.closes = 0
-
-    async def get(self, model_cls: Any, pk: Any) -> Any:
-        del model_cls, pk
-        return None
-
-    async def execute(self, statement: Any) -> Any:
-        self.executed.append(statement)
-        return self._execute_result
-
-    async def commit(self) -> None:
-        self.commits += 1
-
-    async def rollback(self) -> None:
-        self.rollbacks += 1
-
-    async def close(self) -> None:
-        self.closes += 1
-
-
-def _patch_get_session(
-    monkeypatch: pytest.MonkeyPatch,
-    session: _FakeSession,
-) -> None:
-    try:
-        import nonebot_plugin_orm
-    except Exception:
-        module: Any = types.ModuleType("nonebot_plugin_orm")
-        monkeypatch.setitem(sys.modules, "nonebot_plugin_orm", module)
-    else:
-        module = nonebot_plugin_orm
-    monkeypatch.setattr(
-        module,
-        "get_session",
-        lambda *_args, **_kwargs: session,
-        raising=False,
-    )
 
 
 def _schema_entity(**overrides: str) -> Any:
@@ -378,14 +318,10 @@ async def test_async_prompt_loader_does_not_block_event_loop(
             self.started = asyncio.Event()
             self.release = asyncio.Event()
 
-        def register_invalidator(
-            self, _resource_id: str, _callback: object
-        ) -> None:
+        def register_invalidator(self, _resource_id: str, _callback: object) -> None:
             return
 
-        async def fetch_async(
-            self, resource_id: str
-        ) -> StoredPrompt | None:
+        async def fetch_async(self, resource_id: str) -> StoredPrompt | None:
             del resource_id
             self.started.set()
             await self.release.wait()
@@ -477,8 +413,8 @@ def test_closed_storage_rejects_new_operations_with_exact_message() -> None:
 async def test_unregistered_prompt_resource_uses_exact_error_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session = _FakeSession()
-    _patch_get_session(monkeypatch, session)
+    session = FakeSession()
+    patch_get_session(monkeypatch, lambda: session)
     storage = PromptStorage()
     try:
         with pytest.raises(RuntimeError) as exc_info:
@@ -497,8 +433,8 @@ async def test_unregistered_prompt_resource_uses_exact_error_message(
 async def test_prompt_write_rejects_unknown_and_missing_fields_exactly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session = _FakeSession()
-    _patch_get_session(monkeypatch, session)
+    session = FakeSession()
+    patch_get_session(monkeypatch, lambda: session)
     storage = PromptStorage()
     notified: list[str] = []
     storage.register_invalidator("komari_decision", lambda: notified.append("x"))
@@ -542,13 +478,11 @@ async def test_prompt_write_rejects_unknown_and_missing_fields_exactly(
 async def test_invalidators_fire_only_on_successful_writes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session = _FakeSession(execute_result=_Result(_schema_entity()))
-    _patch_get_session(monkeypatch, session)
+    session = FakeSession(execute_result=FakeResult(_schema_entity()))
+    patch_get_session(monkeypatch, lambda: session)
     storage = PromptStorage()
     notified: list[str] = []
-    storage.register_invalidator(
-        "komari_decision", lambda: notified.append("callback")
-    )
+    storage.register_invalidator("komari_decision", lambda: notified.append("callback"))
     values = prompt_marker_values("komari_decision")
     try:
         assert await storage.fetch_async("komari_decision") is None
@@ -572,8 +506,8 @@ async def test_invalidators_fire_only_on_successful_writes(
         assert notified == ["callback"]
 
         notified.clear()
-        update_session = _FakeSession(execute_result=_Result(None))
-        _patch_get_session(monkeypatch, update_session)
+        update_session = FakeSession(execute_result=FakeResult(None))
+        patch_get_session(monkeypatch, lambda: update_session)
         assert (
             await storage.update_field_if_revision_async(
                 resource_id="komari_decision",
@@ -586,8 +520,8 @@ async def test_invalidators_fire_only_on_successful_writes(
         assert notified == []
         assert update_session.commits == 1
 
-        replace_session = _FakeSession(execute_result=_Result(None))
-        _patch_get_session(monkeypatch, replace_session)
+        replace_session = FakeSession(execute_result=FakeResult(None))
+        patch_get_session(monkeypatch, lambda: replace_session)
         assert (
             await storage.replace_if_revision_async(
                 resource_id="komari_decision",
@@ -606,8 +540,8 @@ async def test_invalidators_fire_only_on_successful_writes(
 async def test_invalidator_exceptions_are_isolated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session = _FakeSession(execute_result=_Result(_schema_entity()))
-    _patch_get_session(monkeypatch, session)
+    session = FakeSession(execute_result=FakeResult(_schema_entity()))
+    patch_get_session(monkeypatch, lambda: session)
     storage = PromptStorage()
     notified: list[str] = []
 
@@ -616,9 +550,7 @@ async def test_invalidator_exceptions_are_isolated(
         raise RuntimeError(msg)
 
     storage.register_invalidator("komari_decision", _boom)
-    storage.register_invalidator(
-        "komari_decision", lambda: notified.append("after")
-    )
+    storage.register_invalidator("komari_decision", lambda: notified.append("after"))
     try:
         stored = await storage.upsert_async(
             resource_id="komari_decision",

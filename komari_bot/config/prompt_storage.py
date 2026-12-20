@@ -136,7 +136,7 @@ def _resolve_prompt_model(resource_id: str) -> type[TypedConfigModel]:
     """返回 Prompt 资源的强类型表模型；缺失时明确失败。"""
     model_cls = ensure_typed_prompt_model(resource_id)
     if model_cls is None:
-        msg = f"Prompt 资源 {resource_id} 未注册强类型 Prompt 表"
+        msg = _PROMPT_STORAGE_MESSAGES.unregistered_model_error(resource_id)
         raise RuntimeError(msg)
     return model_cls
 
@@ -259,9 +259,7 @@ class PromptStorage:
         prompt_data: dict[str, str],
     ) -> StoredPrompt:
         """异步完整写入 Prompt 配置。"""
-        stored = await self._table.upsert_async(
-            key=resource_id, payload=prompt_data
-        )
+        stored = await self._table.upsert_async(key=resource_id, payload=prompt_data)
         self._notify_invalidators(resource_id)
         return stored
 

@@ -44,6 +44,12 @@ type _PayloadWriter = Callable[
     [type[TypedConfigModel], Any, set[str] | None], dict[str, Any]
 ]
 type _WriteValidator[SnapshotT] = Callable[[SnapshotT], Any]
+type _AppLoopCallback = Callable[[asyncio.AbstractEventLoop], None]
+type _ClosedSyncCallback = Callable[[asyncio.AbstractEventLoop | None], None]
+type _ClosedAsyncCallback = Callable[[], Coroutine[Any, Any, None]]
+
+DEFAULT_STORAGE_TIMEOUT_SECONDS = 5.0
+"""同步桥等待跨线程操作完成的默认超时秒数。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +80,43 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+async def _run_session_operation[T](
+    session: AsyncSession,
+    operation: _SessionOperation[T],
+) -> T:
+    """在单个会话上执行操作，异常回滚，结束始终关闭会话。"""
+    try:
+        return await operation(session)
+    except BaseException:
+        with suppress(Exception):
+            await session.rollback()
+        raise
+    finally:
+        await session.close()
+
+
+def _build_revision_update_statement(
+    model_cls: type[TypedConfigModel],
+    expected_revision: int,
+    values: dict[str, Any],
+) -> Any:
+    """构造按修订号 CAS 更新整行并返回新行的 UPDATE 语句。"""
+    table = model_cls.__table__
+    return (
+        update(model_cls)
+        .where(
+            table.c.id == 1,
+            table.c.revision == expected_revision,
+        )
+        .values(
+            revision=table.c.revision + 1,
+            updated_at=_utcnow(),
+            **values,
+        )
+        .returning(model_cls)
+    )
+
+
 class SingleRowTypedTableStorage[SnapshotT]:
     """单行修订强类型表的共享持久化深模块。"""
 
@@ -84,15 +127,24 @@ class SingleRowTypedTableStorage[SnapshotT]:
         model_resolver: _ModelResolver,
         snapshot_from_entity: _SnapshotBuilder[SnapshotT],
         write_values: _PayloadWriter,
-        timeout_seconds: float = 5.0,
+        timeout_seconds: float | None = None,
+        on_app_loop_bound: _AppLoopCallback | None = None,
+        on_closed_sync: _ClosedSyncCallback | None = None,
+        on_closed_async: _ClosedAsyncCallback | None = None,
     ) -> None:
         self._messages = messages
         self._model_resolver = model_resolver
         self._snapshot_from_entity = snapshot_from_entity
         self._write_values = write_values
-        self._timeout_seconds = timeout_seconds
+        self._timeout_seconds = (
+            DEFAULT_STORAGE_TIMEOUT_SECONDS
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+        self._on_app_loop_bound = on_app_loop_bound
+        self._on_closed_sync = on_closed_sync
+        self._on_closed_async = on_closed_async
         self._state_lock = threading.RLock()
-        self._closing = False
         self._closed = False
         self._app_loop: asyncio.AbstractEventLoop | None = None
 
@@ -101,45 +153,32 @@ class SingleRowTypedTableStorage[SnapshotT]:
     def bind_app_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """绑定应用事件循环，供同步桥跨线程提交使用。"""
         with self._state_lock:
-            if self._closing or self._loop_is_stale(loop):
+            if self._closed or (self._app_loop is loop and loop.is_closed()):
                 return
             self._app_loop = loop
-            self._on_app_loop_bound(loop)
-
-    def _loop_is_stale(self, loop: asyncio.AbstractEventLoop) -> bool:
-        """子类可覆写以拒绝陈旧（已关闭）的事件循环绑定。"""
-        del loop
-        return False
-
-    def _on_app_loop_bound(self, loop: asyncio.AbstractEventLoop) -> None:
-        """绑定循环后的可选钩子（配置存储用于启动 revision 轮询任务）。"""
-        del loop
+            if self._on_app_loop_bound is not None:
+                self._on_app_loop_bound(loop)
 
     def close(self) -> None:
-        """同步关闭存储并拒绝后续操作。"""
+        """同步关闭存储并拒绝后续操作；首个关闭者独占收束回调。"""
         with self._state_lock:
-            self._closing = True
+            if self._closed:
+                return
             self._closed = True
             loop = self._app_loop
             self._app_loop = None
-        self._on_closed_sync(loop)
-
-    def _on_closed_sync(self, loop: asyncio.AbstractEventLoop | None) -> None:
-        """同步关闭后的可选清理钩子。"""
-        del loop
+        if self._on_closed_sync is not None:
+            self._on_closed_sync(loop)
 
     async def close_async(self) -> None:
-        """异步关闭存储并等待可选后台任务收束。"""
+        """异步关闭存储并等待可选后台任务收束；首个关闭者独占收束回调。"""
         with self._state_lock:
-            if self._closing:
+            if self._closed:
                 return
-            self._closing = True
             self._closed = True
             self._app_loop = None
-        await self._on_closed_async()
-
-    async def _on_closed_async(self) -> None:
-        """异步关闭后的可选清理钩子。"""
+        if self._on_closed_async is not None:
+            await self._on_closed_async()
 
     @property
     def closed(self) -> bool:
@@ -148,7 +187,7 @@ class SingleRowTypedTableStorage[SnapshotT]:
 
     def _require_open(self) -> None:
         with self._state_lock:
-            if self._closing or self._closed:
+            if self._closed:
                 msg = self._messages.closed
                 raise RuntimeError(msg)
 
@@ -173,14 +212,7 @@ class SingleRowTypedTableStorage[SnapshotT]:
 
     async def _run_on_app_session[T](self, operation: _SessionOperation[T]) -> T:
         session = self.open_app_session()
-        try:
-            return await operation(session)
-        except BaseException:
-            with suppress(Exception):
-                await session.rollback()
-            raise
-        finally:
-            await session.close()
+        return await _run_session_operation(session, operation)
 
     async def _run_on_private_engine[T](self, operation: _SessionOperation[T]) -> T:
         """在一次性事件循环上用一次性引擎执行单步操作。
@@ -191,13 +223,8 @@ class SingleRowTypedTableStorage[SnapshotT]:
         factory = async_sessionmaker(engine, expire_on_commit=False)
         session = factory()
         try:
-            return await operation(session)
-        except BaseException:
-            with suppress(Exception):
-                await session.rollback()
-            raise
+            return await _run_session_operation(session, operation)
         finally:
-            await session.close()
             await engine.dispose()
 
     def _run_sync[T](self, operation: _SessionOperation[T]) -> T:
@@ -224,6 +251,22 @@ class SingleRowTypedTableStorage[SnapshotT]:
         return asyncio.run(self._run_on_private_engine(operation))
 
     # ------------------------------ 单行 SQL 操作 ------------------------------
+
+    async def _execute_returning_snapshot(
+        self,
+        session: AsyncSession,
+        key: str,
+        statement: Any,
+    ) -> SnapshotT | None:
+        """执行 RETURNING 语句并返回提交后的快照；无行时提交并返回 ``None``。"""
+        result = await session.execute(statement)
+        entity = result.scalars().first()
+        if entity is None:
+            await session.commit()
+            return None
+        stored = self._snapshot_from_entity(key, entity)
+        await session.commit()
+        return stored
 
     def _fetch_op(self, key: str) -> _SessionOperation[SnapshotT | None]:
         async def operation(session: AsyncSession) -> SnapshotT | None:
@@ -316,14 +359,7 @@ class SingleRowTypedTableStorage[SnapshotT]:
                 )
                 .returning(model_cls)
             )
-            result = await session.execute(statement)
-            entity = result.scalars().first()
-            if entity is None:
-                await session.commit()
-                return None
-            stored = self._snapshot_from_entity(key, entity)
-            await session.commit()
-            return stored
+            return await self._execute_returning_snapshot(session, key, statement)
 
         return operation
 
@@ -337,28 +373,12 @@ class SingleRowTypedTableStorage[SnapshotT]:
     ) -> _SessionOperation[SnapshotT | None]:
         async def operation(session: AsyncSession) -> SnapshotT | None:
             model_cls = self.resolve_model(key)
-            table = model_cls.__table__
-            statement = (
-                update(model_cls)
-                .where(
-                    table.c.id == 1,
-                    table.c.revision == expected_revision,
-                )
-                .values(
-                    revision=table.c.revision + 1,
-                    updated_at=_utcnow(),
-                    **self._write_values(model_cls, payload, field_names),
-                )
-                .returning(model_cls)
+            statement = _build_revision_update_statement(
+                model_cls,
+                expected_revision,
+                self._write_values(model_cls, payload, field_names),
             )
-            result = await session.execute(statement)
-            entity = result.scalars().first()
-            if entity is None:
-                await session.commit()
-                return None
-            stored = self._snapshot_from_entity(key, entity)
-            await session.commit()
-            return stored
+            return await self._execute_returning_snapshot(session, key, statement)
 
         return operation
 
@@ -371,7 +391,6 @@ class SingleRowTypedTableStorage[SnapshotT]:
     ) -> _SessionOperation[SnapshotT | None]:
         async def operation(session: AsyncSession) -> SnapshotT | None:
             model_cls = self.resolve_model(key)
-            table = model_cls.__table__
             values = self._write_values(model_cls, payload, None)
             if expected_revision == 0:
                 statement = (
@@ -381,27 +400,10 @@ class SingleRowTypedTableStorage[SnapshotT]:
                     .returning(model_cls)
                 )
             else:
-                statement = (
-                    update(model_cls)
-                    .where(
-                        table.c.id == 1,
-                        table.c.revision == expected_revision,
-                    )
-                    .values(
-                        revision=table.c.revision + 1,
-                        updated_at=_utcnow(),
-                        **values,
-                    )
-                    .returning(model_cls)
+                statement = _build_revision_update_statement(
+                    model_cls, expected_revision, values
                 )
-            result = await session.execute(statement)
-            entity = result.scalars().first()
-            if entity is None:
-                await session.commit()
-                return None
-            stored = self._snapshot_from_entity(key, entity)
-            await session.commit()
-            return stored
+            return await self._execute_returning_snapshot(session, key, statement)
 
         return operation
 
@@ -465,16 +467,12 @@ class SingleRowTypedTableStorage[SnapshotT]:
         self._require_open()
         return await self._run_on_app_session(self._fetch_op(key))
 
-    def insert_if_absent(
-        self, *, key: str, payload: Any
-    ) -> SnapshotT:
+    def insert_if_absent(self, *, key: str, payload: Any) -> SnapshotT:
         """仅在记录不存在时初始化；已存在时返回既有快照且不提交。"""
         self._require_open()
         return self._run_sync(self._insert_if_absent_op(key=key, payload=payload))
 
-    async def insert_if_absent_async(
-        self, *, key: str, payload: Any
-    ) -> SnapshotT:
+    async def insert_if_absent_async(self, *, key: str, payload: Any) -> SnapshotT:
         """异步执行只插入不覆盖的单行初始化。"""
         self._require_open()
         return await self._run_on_app_session(
@@ -489,9 +487,7 @@ class SingleRowTypedTableStorage[SnapshotT]:
     async def upsert_async(self, *, key: str, payload: Any) -> SnapshotT:
         """异步写入单行；已存在时整行覆盖并递增修订号。"""
         self._require_open()
-        return await self._run_on_app_session(
-            self._upsert_op(key=key, payload=payload)
-        )
+        return await self._run_on_app_session(self._upsert_op(key=key, payload=payload))
 
     def update_if_unchanged(
         self,

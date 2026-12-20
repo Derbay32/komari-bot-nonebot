@@ -10,11 +10,10 @@
 from __future__ import annotations
 
 import asyncio
-import sys
+import inspect
 import threading
-import types
 from importlib import import_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -27,106 +26,19 @@ from komari_bot.plugins.config_manager.storage import (
 from komari_bot.plugins.user_data.config_schema import (
     DynamicConfigSchema as UserDataConfigSchema,
 )
+from tests.config.storage_test_support import (
+    FakeSession,
+    LoopThread,
+    patch_get_session,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 @pytest.fixture
 def storage_module() -> Any:
     return import_module("komari_bot.plugins.config_manager.storage")
-
-
-class _LoopThread:
-    """后台承载事件循环的线程，模拟应用事件循环。"""
-
-    def __init__(self) -> None:
-        self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self.thread.start()
-        loop_started = threading.Event()
-        self.loop.call_soon_threadsafe(loop_started.set)
-        if not loop_started.wait(timeout=1.0):
-            msg = "测试事件循环未能及时启动"
-            raise RuntimeError(msg)
-
-    def stop(self) -> None:
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(timeout=2)
-        self.loop.close()
-
-
-class _NoopSession:
-    async def get(self, model_cls: Any, pk: Any) -> Any:
-        del model_cls, pk
-        return None
-
-    async def execute(self, statement: Any) -> Any:
-        del statement
-        return None
-
-    async def commit(self) -> None:
-        return None
-
-    async def rollback(self) -> None:
-        return None
-
-    async def close(self) -> None:
-        return None
-
-
-class _EntitySession:
-    def __init__(self, entity: Any) -> None:
-        self._entity = entity
-
-    async def get(self, model_cls: Any, pk: Any) -> Any:
-        del model_cls, pk
-        return self._entity
-
-    async def execute(self, statement: Any) -> Any:
-        del statement
-        return None
-
-    async def commit(self) -> None:
-        return None
-
-    async def rollback(self) -> None:
-        return None
-
-    async def close(self) -> None:
-        return None
-
-
-class _HangingSession:
-    def __init__(
-        self,
-        *,
-        started: threading.Event,
-        cancelled: threading.Event,
-    ) -> None:
-        self._started = started
-        self._cancelled = cancelled
-
-    async def get(self, model_cls: Any, pk: Any) -> Any:
-        del model_cls, pk
-        self._started.set()
-        try:
-            await asyncio.sleep(60)
-            msg = "不应完成"
-            raise AssertionError(msg)
-        except asyncio.CancelledError:
-            self._cancelled.set()
-            raise
-
-    async def execute(self, statement: Any) -> Any:
-        del statement
-        return None
-
-    async def commit(self) -> None:
-        return None
-
-    async def rollback(self) -> None:
-        return None
-
-    async def close(self) -> None:
-        return None
 
 
 class _RowsResult:
@@ -143,46 +55,33 @@ class _Row:
         self.revision = revision
 
 
-class _WatcherSession:
-    def __init__(self, state: dict[str, Any]) -> None:
-        self._state = state
+def _watcher_session_factory(
+    state: dict[str, Any],
+    *,
+    on_execute: Callable[[], None] | None = None,
+) -> Callable[[], FakeSession]:
+    async def _get() -> Any:
+        return state["entity"]
 
-    async def get(self, model_cls: Any, pk: Any) -> Any:
-        del model_cls, pk
-        return self._state["entity"]
-
-    async def execute(self, statement: Any) -> Any:
+    async def _execute(statement: Any) -> Any:
         del statement
-        entity = self._state["entity"]
+        if on_execute is not None:
+            on_execute()
+        entity = state["entity"]
         return _RowsResult([_Row("user_data", int(entity.revision))])
 
-    async def commit(self) -> None:
-        return None
+    def _close() -> None:
+        state["closes"] += 1
 
-    async def rollback(self) -> None:
-        return None
+    def _factory() -> FakeSession:
+        state["opens"] += 1
+        return FakeSession(
+            get_hook=_get,
+            execute_hook=_execute,
+            close_hook=_close,
+        )
 
-    async def close(self) -> None:
-        self._state["closes"] += 1
-
-
-def _patch_get_session(
-    monkeypatch: pytest.MonkeyPatch,
-    factory: Any,
-) -> None:
-    try:
-        import nonebot_plugin_orm
-    except Exception:
-        module: Any = types.ModuleType("nonebot_plugin_orm")
-        monkeypatch.setitem(sys.modules, "nonebot_plugin_orm", module)
-    else:
-        module = nonebot_plugin_orm
-
-    def _get_session(*args: Any, **kwargs: Any) -> Any:
-        del args, kwargs
-        return factory()
-
-    monkeypatch.setattr(module, "get_session", _get_session, raising=False)
+    return _factory
 
 
 def _entity(favorability: int, *, revision: int) -> UserDataConfigSchema:
@@ -230,20 +129,35 @@ async def test_close_async_rejects_async_operations_and_is_idempotent() -> None:
         await storage.fetch_async("user_data")
 
 
+def test_config_storage_constructor_is_parameterless() -> None:
+    signature = inspect.signature(ConfigStorage)
+    assert "timeout_seconds" not in signature.parameters
+
+
 def test_sync_bridge_timeout_cancels_in_flight_operation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     operation_started = threading.Event()
     cancelled = threading.Event()
-    _patch_get_session(
-        monkeypatch,
-        lambda: _HangingSession(
-            started=operation_started,
-            cancelled=cancelled,
-        ),
+
+    async def _hang() -> Any:
+        operation_started.set()
+        try:
+            await asyncio.sleep(60)
+            msg = "不应完成"
+            raise AssertionError(msg)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    patch_get_session(monkeypatch, lambda: FakeSession(get_hook=_hang))
+    monkeypatch.setattr(
+        import_module("komari_bot.config.single_row_storage"),
+        "DEFAULT_STORAGE_TIMEOUT_SECONDS",
+        0.2,
     )
-    storage = ConfigStorage(timeout_seconds=0.2)
-    runner = _LoopThread()
+    storage = ConfigStorage()
+    runner = LoopThread()
     storage.bind_app_loop(runner.loop)
 
     try:
@@ -252,9 +166,9 @@ def test_sync_bridge_timeout_cancels_in_flight_operation(
         assert operation_started.is_set() is True
         assert cancelled.wait(timeout=1.0) is True
     finally:
-        asyncio.run_coroutine_threadsafe(
-            storage.close_async(), runner.loop
-        ).result(timeout=2)
+        asyncio.run_coroutine_threadsafe(storage.close_async(), runner.loop).result(
+            timeout=2
+        )
         runner.stop()
         storage.close()
 
@@ -267,19 +181,19 @@ def test_sync_bridge_uses_bound_app_loop(
 
     def _factory() -> Any:
         opened_on.append(threading.get_ident())
-        return _EntitySession(entity)
+        return FakeSession(get_results=[entity])
 
-    _patch_get_session(monkeypatch, _factory)
+    patch_get_session(monkeypatch, _factory)
     storage = ConfigStorage()
-    runner = _LoopThread()
+    runner = LoopThread()
     storage.bind_app_loop(runner.loop)
 
     try:
         stored = storage.fetch("user_data")
     finally:
-        asyncio.run_coroutine_threadsafe(
-            storage.close_async(), runner.loop
-        ).result(timeout=2)
+        asyncio.run_coroutine_threadsafe(storage.close_async(), runner.loop).result(
+            timeout=2
+        )
         runner.stop()
         storage.close()
 
@@ -289,6 +203,62 @@ def test_sync_bridge_uses_bound_app_loop(
     assert stored.config_data["initial_favorability"] == 7
     assert opened_on
     assert set(opened_on) == {runner.thread.ident}
+
+
+def test_close_then_close_async_and_repeated_close_cancel_watcher_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state: dict[str, Any] = {
+        "entity": _entity(7, revision=1),
+        "opens": 0,
+        "closes": 0,
+        "watcher_started": threading.Event(),
+        "task": None,
+    }
+
+    def _capture_task() -> None:
+        state["task"] = asyncio.current_task()
+        state["watcher_started"].set()
+
+    patch_get_session(
+        monkeypatch,
+        _watcher_session_factory(state, on_execute=_capture_task),
+    )
+    storage = ConfigStorage()
+    storage.register_watcher(
+        "user_data",
+        lambda _snapshot: None,
+        max_staleness_seconds=0.1,
+    )
+    runner = LoopThread()
+    storage.bind_app_loop(runner.loop)
+    try:
+        assert state["watcher_started"].wait(timeout=2.0) is True
+        watcher_task = state["task"]
+        assert isinstance(watcher_task, asyncio.Task)
+        assert watcher_task.done() is False
+
+        storage.close()
+        storage.close()
+        asyncio.run_coroutine_threadsafe(storage.close_async(), runner.loop).result(
+            timeout=2
+        )
+
+        async def _await_watcher() -> str:
+            try:
+                await watcher_task
+            except asyncio.CancelledError:
+                return "cancelled"
+            return "completed"
+
+        outcome = asyncio.run_coroutine_threadsafe(
+            _await_watcher(), runner.loop
+        ).result(timeout=2)
+        assert outcome == "cancelled"
+        assert storage.closed is True
+    finally:
+        runner.stop()
+        storage.close()
 
 
 @pytest.mark.asyncio
@@ -301,11 +271,7 @@ async def test_watcher_polls_changes_and_close_async_stops_polling(
         "closes": 0,
     }
 
-    def _factory() -> Any:
-        state["opens"] += 1
-        return _WatcherSession(state)
-
-    _patch_get_session(monkeypatch, _factory)
+    patch_get_session(monkeypatch, _watcher_session_factory(state))
     storage = ConfigStorage()
     observed: list[StoredConfig] = []
     changed = asyncio.Event()
@@ -346,7 +312,7 @@ async def test_watcher_polls_changes_and_close_async_stops_polling(
 async def test_unregistered_model_raises_exact_config_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_get_session(monkeypatch, lambda: _NoopSession())
+    patch_get_session(monkeypatch, FakeSession)
     storage = ConfigStorage()
     try:
         with pytest.raises(

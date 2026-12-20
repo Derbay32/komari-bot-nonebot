@@ -106,43 +106,10 @@ def _write_values(
     return values
 
 
-class _ConfigTableStorage(SingleRowTypedTableStorage[StoredConfig]):
-    """把共享存储的生命周期钩子桥接到配置轮询任务。"""
-
-    def __init__(self, owner: ConfigStorage, *, timeout_seconds: float) -> None:
-        super().__init__(
-            messages=_CONFIG_STORAGE_MESSAGES,
-            model_resolver=ensure_typed_config_model,
-            snapshot_from_entity=_stored_config_from_model,
-            write_values=_write_values,
-            timeout_seconds=timeout_seconds,
-        )
-        self._owner = owner
-
-    def _loop_is_stale(self, loop: asyncio.AbstractEventLoop) -> bool:
-        """拒绝把已关闭的同一事件循环再次绑定为应用循环。"""
-        return self._app_loop is loop and loop.is_closed()
-
-    def _on_app_loop_bound(self, loop: asyncio.AbstractEventLoop) -> None:
-        """绑定应用事件循环后启动 revision 轮询任务。"""
-        self._owner._start_watch_task(loop)
-
-    def _on_closed_sync(self, loop: asyncio.AbstractEventLoop | None) -> None:
-        """同步关闭时丢弃 watcher 引用，并向已绑定循环调度任务取消。"""
-        self._owner._handle_storage_closed_sync(loop)
-
-    async def _on_closed_async(self) -> None:
-        """异步关闭时取消并等待轮询任务退出。"""
-        await self._owner._handle_storage_closed_async()
-
-
 class ConfigStorage:
     """PostgreSQL 强类型配置存储门面。"""
 
-    def __init__(self, *, timeout_seconds: float = 5.0) -> None:
-        self._table = _ConfigTableStorage(
-            self, timeout_seconds=timeout_seconds
-        )
+    def __init__(self) -> None:
         self._watcher_lock = threading.RLock()
         self._watch_loop: asyncio.AbstractEventLoop | None = None
         self._watchers: dict[str, list[_ConfigWatcher]] = {}
@@ -150,6 +117,17 @@ class ConfigStorage:
         self._last_known_revisions: dict[str, int] = {}
         self._watch_event: asyncio.Event | None = None
         self._watch_task: asyncio.Task[None] | None = None
+        self._table: SingleRowTypedTableStorage[StoredConfig] = (
+            SingleRowTypedTableStorage(
+                messages=_CONFIG_STORAGE_MESSAGES,
+                model_resolver=ensure_typed_config_model,
+                snapshot_from_entity=_stored_config_from_model,
+                write_values=_write_values,
+                on_app_loop_bound=self._start_watch_task,
+                on_closed_sync=self._handle_storage_closed_sync,
+                on_closed_async=self._handle_storage_closed_async,
+            )
+        )
 
     # ------------------------------ 生命周期 ------------------------------
 
@@ -185,13 +163,14 @@ class ConfigStorage:
         self, loop: asyncio.AbstractEventLoop | None
     ) -> None:
         with self._watcher_lock:
+            effective_loop = loop or self._watch_loop
             task = self._watch_task
             self._watch_task = None
             self._watch_event = None
             self._watch_loop = None
-        if task is not None and loop is not None:
+        if task is not None and effective_loop is not None:
             with suppress(RuntimeError):
-                loop.call_soon_threadsafe(task.cancel)
+                effective_loop.call_soon_threadsafe(task.cancel)
 
     async def _handle_storage_closed_async(self) -> None:
         with self._watcher_lock:
@@ -233,8 +212,7 @@ class ConfigStorage:
             self._pending_watch_names.clear()
             for plugin_name, watchers in self._watchers.items():
                 if any(
-                    now - watcher.last_checked_at
-                    >= watcher.max_staleness_seconds
+                    now - watcher.last_checked_at >= watcher.max_staleness_seconds
                     for watcher in watchers
                 ):
                     names.add(plugin_name)
@@ -296,9 +274,7 @@ class ConfigStorage:
             entity = await session.get(model_cls, 1)
             if entity is None:
                 continue
-            snapshots[plugin_name] = _stored_config_from_model(
-                plugin_name, entity
-            )
+            snapshots[plugin_name] = _stored_config_from_model(plugin_name, entity)
         checked_at = monotonic()
         with self._watcher_lock:
             watcher_snapshots = {
@@ -386,9 +362,7 @@ class ConfigStorage:
         config: BaseModel,
     ) -> StoredConfig:
         """异步执行只插入不覆盖的配置初始化。"""
-        return await self._table.insert_if_absent_async(
-            key=plugin_name, payload=config
-        )
+        return await self._table.insert_if_absent_async(key=plugin_name, payload=config)
 
     def update_if_unchanged(
         self,

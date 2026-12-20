@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 import threading
-import types
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -30,6 +28,12 @@ from komari_bot.config.typed_config import (
 )
 from komari_bot.plugins.user_data.config_schema import (
     DynamicConfigSchema as UserDataConfigSchema,
+)
+from tests.config.storage_test_support import (
+    FakeResult,
+    FakeSession,
+    LoopThread,
+    patch_get_session,
 )
 from tests.pg_support import reset_shared_orm_engine
 
@@ -74,7 +78,9 @@ def _write_values(
     return {name: data[name] for name in sorted(names)}
 
 
-def _new_storage(*, timeout_seconds: float = 5.0) -> SingleRowTypedTableStorage[_Snapshot]:
+def _new_storage(
+    *, timeout_seconds: float = 5.0
+) -> SingleRowTypedTableStorage[_Snapshot]:
     return SingleRowTypedTableStorage(
         messages=_MESSAGES,
         model_resolver=ensure_typed_config_model,
@@ -98,106 +104,6 @@ def _entity(
 
 def _payload(favorability: int = 11) -> UserDataConfigSchema:
     return UserDataConfigSchema(initial_favorability=favorability)
-
-
-class _Scalars:
-    def __init__(self, item: Any) -> None:
-        self._item = item
-
-    def first(self) -> Any:
-        return self._item
-
-
-class _Result:
-    def __init__(self, item: Any) -> None:
-        self._item = item
-
-    def scalars(self) -> _Scalars:
-        return _Scalars(self._item)
-
-
-class _FakeSession:
-    def __init__(
-        self,
-        *,
-        get_results: list[Any] | None = None,
-        execute_results: list[Any] | None = None,
-        get_hook: Any = None,
-    ) -> None:
-        self._get_results = list(get_results or [])
-        self._execute_results = list(execute_results or [])
-        self._get_hook = get_hook
-        self.get_calls: list[tuple[Any, Any]] = []
-        self.executed: list[Any] = []
-        self.commits = 0
-        self.rollbacks = 0
-        self.closes = 0
-        self.expired: list[Any] = []
-
-    async def get(self, model_cls: Any, pk: Any) -> Any:
-        self.get_calls.append((model_cls, pk))
-        if self._get_hook is not None:
-            return await self._get_hook()
-        if self._get_results:
-            return self._get_results.pop(0)
-        return None
-
-    async def execute(self, statement: Any) -> Any:
-        self.executed.append(statement)
-        if self._execute_results:
-            return self._execute_results.pop(0)
-        return _Result(None)
-
-    async def commit(self) -> None:
-        self.commits += 1
-
-    async def rollback(self) -> None:
-        self.rollbacks += 1
-
-    async def close(self) -> None:
-        self.closes += 1
-
-    def expire(self, instance: Any) -> None:
-        self.expired.append(instance)
-
-
-def _patch_get_session(
-    monkeypatch: pytest.MonkeyPatch,
-    factory: Any,
-) -> list[dict[str, Any]]:
-    calls: list[dict[str, Any]] = []
-
-    try:
-        import nonebot_plugin_orm
-    except Exception:
-        module: Any = types.ModuleType("nonebot_plugin_orm")
-        monkeypatch.setitem(sys.modules, "nonebot_plugin_orm", module)
-    else:
-        module = nonebot_plugin_orm
-
-    def _get_session(*args: Any, **kwargs: Any) -> Any:
-        calls.append({"args": args, "kwargs": kwargs})
-        return factory()
-
-    monkeypatch.setattr(module, "get_session", _get_session, raising=False)
-    return calls
-
-
-class _LoopThread:
-    def __init__(self) -> None:
-        self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self.thread.start()
-        loop_started = threading.Event()
-        self.loop.call_soon_threadsafe(loop_started.set)
-        if not loop_started.wait(timeout=1.0):
-            msg = "测试事件循环未能及时启动"
-            raise RuntimeError(msg)
-
-    def stop(self) -> None:
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(timeout=2)
-        self.loop.close()
 
 
 def _configured_database_url() -> str:
@@ -237,8 +143,8 @@ async def test_fetch_async_opens_app_session_and_closes_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     entity = _entity(7, revision=3)
-    session = _FakeSession(get_results=[entity])
-    calls = _patch_get_session(monkeypatch, lambda: session)
+    session = FakeSession(get_results=[entity])
+    calls = patch_get_session(monkeypatch, lambda: session)
     storage = _new_storage()
     try:
         stored = await storage.fetch_async(KEY)
@@ -261,8 +167,8 @@ async def test_app_session_rolls_back_and_closes_on_operation_error(
         msg = "模拟数据库故障"
         raise RuntimeError(msg)
 
-    session = _FakeSession(get_hook=_boom)
-    _patch_get_session(monkeypatch, lambda: session)
+    session = FakeSession(get_hook=_boom)
+    patch_get_session(monkeypatch, lambda: session)
     storage = _new_storage()
     try:
         with pytest.raises(RuntimeError, match="模拟数据库故障"):
@@ -286,7 +192,7 @@ def test_private_engine_fallback_uses_sqlalchemy_database_url_and_disposes_engin
     )
     created_urls: list[str] = []
     disposed: list[object] = []
-    sessions: list[_FakeSession] = []
+    sessions: list[FakeSession] = []
 
     class _FakeEngine:
         def __init__(self, url: str) -> None:
@@ -303,8 +209,8 @@ def test_private_engine_fallback_uses_sqlalchemy_database_url_and_disposes_engin
         assert isinstance(engine, _FakeEngine)
         assert expire_on_commit is False
 
-        def _factory() -> _FakeSession:
-            session = _FakeSession()
+        def _factory() -> FakeSession:
+            session = FakeSession()
             sessions.append(session)
             return session
 
@@ -347,8 +253,8 @@ def test_private_engine_fallback_when_bound_loop_not_running(
     def _sessionmaker(engine: Any, *, expire_on_commit: bool = True) -> Any:
         del engine, expire_on_commit
 
-        def _factory() -> _FakeSession:
-            return _FakeSession()
+        def _factory() -> FakeSession:
+            return FakeSession()
 
         return _factory
 
@@ -387,20 +293,20 @@ def test_sync_bridge_dispatches_to_bound_app_loop(
     entity = _entity(7, revision=2)
     opened_on: list[int] = []
 
-    def _factory() -> _FakeSession:
+    def _factory() -> FakeSession:
         opened_on.append(threading.get_ident())
-        return _FakeSession(get_results=[entity])
+        return FakeSession(get_results=[entity])
 
-    _patch_get_session(monkeypatch, _factory)
-    runner = _LoopThread()
+    patch_get_session(monkeypatch, _factory)
+    runner = LoopThread()
     storage = _new_storage()
     storage.bind_app_loop(runner.loop)
     try:
         stored = storage.fetch(KEY)
     finally:
-        asyncio.run_coroutine_threadsafe(
-            storage.close_async(), runner.loop
-        ).result(timeout=2)
+        asyncio.run_coroutine_threadsafe(storage.close_async(), runner.loop).result(
+            timeout=2
+        )
         runner.stop()
         storage.close()
 
@@ -424,11 +330,11 @@ def test_sync_bridge_timeout_cancels_operation_and_raises_exact_message(
             cancelled.set()
             raise
 
-    def _factory() -> _FakeSession:
-        return _FakeSession(get_hook=_never_finishes)
+    def _factory() -> FakeSession:
+        return FakeSession(get_hook=_never_finishes)
 
-    _patch_get_session(monkeypatch, _factory)
-    runner = _LoopThread()
+    patch_get_session(monkeypatch, _factory)
+    runner = LoopThread()
     storage = _new_storage(timeout_seconds=0.2)
     storage.bind_app_loop(runner.loop)
     try:
@@ -438,9 +344,9 @@ def test_sync_bridge_timeout_cancels_operation_and_raises_exact_message(
         assert operation_started.is_set() is True
         assert cancelled.wait(timeout=1.0) is True
     finally:
-        asyncio.run_coroutine_threadsafe(
-            storage.close_async(), runner.loop
-        ).result(timeout=2)
+        asyncio.run_coroutine_threadsafe(storage.close_async(), runner.loop).result(
+            timeout=2
+        )
         runner.stop()
         storage.close()
 
@@ -480,8 +386,8 @@ def test_resolve_model_raises_configured_unregistered_message() -> None:
 async def test_unregistered_model_error_propagates_through_fetch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session = _FakeSession()
-    _patch_get_session(monkeypatch, lambda: session)
+    session = FakeSession()
+    patch_get_session(monkeypatch, lambda: session)
     storage = _new_storage()
     try:
         with pytest.raises(RuntimeError) as exc_info:
@@ -501,8 +407,8 @@ async def test_insert_if_absent_returns_existing_row_without_commit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     entity = _entity(7, revision=4)
-    session = _FakeSession(get_results=[entity])
-    _patch_get_session(monkeypatch, lambda: session)
+    session = FakeSession(get_results=[entity])
+    patch_get_session(monkeypatch, lambda: session)
     storage = _new_storage()
     try:
         stored = await storage.insert_if_absent_async(key=KEY, payload=_payload(99))
@@ -519,8 +425,8 @@ async def test_insert_if_absent_returns_existing_row_without_commit(
 async def test_insert_if_absent_missing_row_raises_configured_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session = _FakeSession(get_results=[None, None])
-    _patch_get_session(monkeypatch, lambda: session)
+    session = FakeSession(get_results=[None, None])
+    patch_get_session(monkeypatch, lambda: session)
     storage = _new_storage()
     try:
         with pytest.raises(RuntimeError) as exc_info:
@@ -539,8 +445,8 @@ async def test_insert_if_absent_missing_row_raises_configured_message(
 async def test_upsert_missing_row_raises_configured_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session = _FakeSession(execute_results=[_Result(None)])
-    _patch_get_session(monkeypatch, lambda: session)
+    session = FakeSession(execute_results=[FakeResult(None)])
+    patch_get_session(monkeypatch, lambda: session)
     storage = _new_storage()
     try:
         with pytest.raises(RuntimeError) as exc_info:
@@ -558,15 +464,15 @@ async def test_upsert_missing_row_raises_configured_message(
 async def test_cas_update_misses_commit_and_return_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session = _FakeSession(
+    session = FakeSession(
         execute_results=[
-            _Result(None),
-            _Result(None),
-            _Result(None),
-            _Result(None),
+            FakeResult(None),
+            FakeResult(None),
+            FakeResult(None),
+            FakeResult(None),
         ]
     )
-    _patch_get_session(monkeypatch, lambda: session)
+    patch_get_session(monkeypatch, lambda: session)
     storage = _new_storage()
     payload = _payload()
     try:
@@ -617,8 +523,8 @@ async def test_transactional_update_conflict_rolls_back_without_validator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     locked = _entity(7, revision=1)
-    session = _FakeSession(execute_results=[_Result(locked)])
-    _patch_get_session(monkeypatch, lambda: session)
+    session = FakeSession(execute_results=[FakeResult(locked)])
+    patch_get_session(monkeypatch, lambda: session)
     storage = _new_storage()
     validator_calls: list[_Snapshot] = []
 
@@ -647,8 +553,8 @@ async def test_transactional_update_conflict_rolls_back_without_validator(
 async def test_transactional_update_missing_row_rolls_back_without_validator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    session = _FakeSession(execute_results=[_Result(None)])
-    _patch_get_session(monkeypatch, lambda: session)
+    session = FakeSession(execute_results=[FakeResult(None)])
+    patch_get_session(monkeypatch, lambda: session)
     storage = _new_storage()
     validator_calls: list[_Snapshot] = []
 
@@ -678,8 +584,8 @@ async def test_transactional_update_commits_committed_snapshot(
 ) -> None:
     locked = _entity(7, revision=1)
     updated = _entity(8, revision=2)
-    session = _FakeSession(execute_results=[_Result(locked), _Result(updated)])
-    _patch_get_session(monkeypatch, lambda: session)
+    session = FakeSession(execute_results=[FakeResult(locked), FakeResult(updated)])
+    patch_get_session(monkeypatch, lambda: session)
     storage = _new_storage()
     validator_calls: list[_Snapshot] = []
 
@@ -710,8 +616,8 @@ async def test_transactional_update_validator_failure_rolls_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     locked = _entity(7, revision=1)
-    session = _FakeSession(execute_results=[_Result(locked)])
-    _patch_get_session(monkeypatch, lambda: session)
+    session = FakeSession(execute_results=[FakeResult(locked)])
+    patch_get_session(monkeypatch, lambda: session)
     storage = _new_storage()
 
     def _validator(snapshot: _Snapshot) -> Any:
@@ -745,23 +651,21 @@ async def test_transactional_update_validator_failure_rolls_back(
 @pytest.mark.asyncio
 async def test_postgres_insert_if_absent_upsert_and_fetch() -> None:
     if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
+        pytest.skip(
+            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
+        )
     await reset_shared_orm_engine()
     await _reset_user_data_table()
     storage = _new_storage()
     try:
         assert await storage.fetch_async(KEY) is None
 
-        created = await storage.insert_if_absent_async(
-            key=KEY, payload=_payload(11)
-        )
+        created = await storage.insert_if_absent_async(key=KEY, payload=_payload(11))
         assert created.revision == 1
         assert created.data["initial_favorability"] == 11
         assert created.updated_at.tzinfo is not None
 
-        existing = await storage.insert_if_absent_async(
-            key=KEY, payload=_payload(99)
-        )
+        existing = await storage.insert_if_absent_async(key=KEY, payload=_payload(99))
         assert existing.revision == 1
         assert existing.data["initial_favorability"] == 11
 
@@ -786,14 +690,14 @@ async def test_postgres_insert_if_absent_upsert_and_fetch() -> None:
 @pytest.mark.asyncio
 async def test_postgres_cas_updates_by_updated_at_and_revision() -> None:
     if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
+        pytest.skip(
+            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
+        )
     await reset_shared_orm_engine()
     await _reset_user_data_table()
     storage = _new_storage()
     try:
-        created = await storage.insert_if_absent_async(
-            key=KEY, payload=_payload(5)
-        )
+        created = await storage.insert_if_absent_async(key=KEY, payload=_payload(5))
         stale = created.updated_at - timedelta(seconds=1)
 
         assert (
@@ -850,7 +754,9 @@ async def test_postgres_cas_updates_by_updated_at_and_revision() -> None:
 @pytest.mark.asyncio
 async def test_postgres_replace_if_revision_and_transactional_row_lock() -> None:
     if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
+        pytest.skip(
+            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
+        )
     await reset_shared_orm_engine()
     await _reset_user_data_table()
     storage = _new_storage()
