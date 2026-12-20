@@ -187,7 +187,7 @@ async def test_reply_send_restricted_blocks_outbound(
         async def report_reply_failure(self, **kw: object) -> None:
             del kw
 
-        def _log_decision(self, _obj: object = None) -> None:
+        def log_delivered_decision(self, _pending_reply: object) -> None:
             return None
 
     monkeypatch.setattr(mod, "_get_or_build_handler", lambda: _Handler(), raising=False)

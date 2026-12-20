@@ -2471,3 +2471,57 @@ def test_pending_reply_freezes_bot_nickname_from_context(
 
     assert pending_reply is not None
     assert pending_reply.bot_nickname == "冻结昵称"
+
+
+def _pending_reply_with_payload(
+    decision_payload: dict[str, object] | None,
+) -> PendingReply:
+    return PendingReply(
+        reply="回复",
+        reply_to_message_id="msg-1",
+        message=MessageSchema(
+            user_id="user-1",
+            user_nickname="测试用户",
+            group_id="group-1",
+            content="你好",
+            timestamp=1.0,
+            message_id="msg-1",
+        ),
+        reply_result=ReplyResult(
+            content="回复",
+            favorability_delta=1,
+            favorability_reason="测试",
+        ),
+        force_reply=True,
+        bot_nickname="小鞠",
+        bot_self_id="bot-1",
+        adapter_name="OneBot V11",
+        reason="platform_summon",
+        request_trace_id="chat-msg-1",
+        reply_timestamp=2.0,
+        decision_payload=decision_payload,
+    )
+
+
+def test_log_delivered_decision_forwards_pending_reply_payload() -> None:
+    """入口送达后的显式公共方法输出随回复返回的判定载荷。"""
+    handler = _build_handler()
+    logged: list[dict[str, object]] = []
+    handler._log_decision = logged.append  # type: ignore[method-assign]
+
+    handler.log_delivered_decision(
+        _pending_reply_with_payload({"reply_action": "replied"})
+    )
+
+    assert logged == [{"reply_action": "replied"}]
+
+
+def test_log_delivered_decision_skips_when_payload_is_absent() -> None:
+    """判定载荷缺失时显式方法静默跳过，不写空日志。"""
+    handler = _build_handler()
+    logged: list[dict[str, object]] = []
+    handler._log_decision = logged.append  # type: ignore[method-assign]
+
+    handler.log_delivered_decision(_pending_reply_with_payload(None))
+
+    assert logged == []

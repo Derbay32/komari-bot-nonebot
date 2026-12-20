@@ -178,3 +178,21 @@ async def test_cancelled_error_during_plain_retry_propagates() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await module.OneBotReplySender(bot)(_request())
+
+
+def test_reply_delivery_request_is_frozen_concrete_payload() -> None:
+    """发送请求是具体不可变数据类，不再是匿名鸭子类型对象。"""
+    from dataclasses import FrozenInstanceError
+
+    module = _onebot_module()
+    request = module.ReplyDeliveryRequest(
+        group_id="114514",
+        reply="回复正文",
+        reply_to_message_id="message-1",
+    )
+
+    assert request.group_id == "114514"
+    assert request.reply == "回复正文"
+    assert request.reply_to_message_id == "message-1"
+    with pytest.raises(FrozenInstanceError):
+        request.reply = "other"

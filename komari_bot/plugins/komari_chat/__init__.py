@@ -3,8 +3,7 @@
 import asyncio
 import uuid
 from collections.abc import Callable, Coroutine
-from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 from nonebot import get_driver, logger, on_message
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
@@ -54,8 +53,8 @@ from .services.conversation_flush import (
 )
 from .services.proactive_reservation import ProactiveReservationService
 from .services.reply_delivery_onebot import (
-    DeliveryRequest,
     OneBotReplySender,
+    ReplyDeliveryRequest,
     ReplyDeliveryResult,
 )
 
@@ -229,13 +228,10 @@ def _build_send_reply(
         # TSK-225：chat.reply_send——群回复送达前按该群裁决；受限时安静丢弃。
         if not effect_business_admitted(group_id=group_id):
             return None
-        request = cast(
-            "DeliveryRequest",
-            SimpleNamespace(
-                group_id=group_id,
-                reply=pending_reply.reply,
-                reply_to_message_id=pending_reply.reply_to_message_id,
-            ),
+        request = ReplyDeliveryRequest(
+            group_id=group_id,
+            reply=pending_reply.reply,
+            reply_to_message_id=pending_reply.reply_to_message_id,
         )
         return await OneBotReplySender(bot)(request)
 
@@ -293,12 +289,8 @@ def _log_delivered_decision(
     返回；此后的判定日志失败只记安全诊断，绝不调用
     ``report_reply_failure``（那会把已送达误报为发送失败并二次发群）。
     """
-    decision_payload = pending_reply.decision_payload
-    log_decision = getattr(handler, "_log_decision", None)
-    if decision_payload is None or not callable(log_decision):
-        return
     try:
-        log_decision(decision_payload)
+        handler.log_delivered_decision(pending_reply)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
