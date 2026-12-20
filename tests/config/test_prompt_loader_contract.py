@@ -92,10 +92,6 @@ class _ScriptedStorage:
             raise step
         return step
 
-    async def update_if_unchanged_async(self, **_kwargs: object) -> None:
-        # 自动同步视为冲突：不写库，由调用方重读
-        return None
-
 
 def _install_storage(
     monkeypatch: pytest.MonkeyPatch,

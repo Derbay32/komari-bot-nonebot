@@ -22,6 +22,8 @@ TSK-191 新契约（本文件测试输入的唯一形态）：
 from __future__ import annotations
 
 import asyncio
+import sys
+import types
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -126,20 +128,81 @@ class _ScriptedStorage:
             raise step
         return step
 
-    async def update_if_unchanged_async(self, **_kwargs: object) -> None:
-        # 自动同步在替身上视为冲突：不写库，由调用方重读
+
+class _Scalars:
+    def __init__(self, item: Any) -> None:
+        self._item = item
+
+    def first(self) -> Any:
+        return self._item
+
+
+class _Result:
+    def __init__(self, item: Any) -> None:
+        self._item = item
+
+    def scalars(self) -> _Scalars:
+        return _Scalars(self._item)
+
+
+class _FakeSession:
+    """最小 AsyncSession 替身，用于公开 PromptStorage 异步入口的校验测试。"""
+
+    def __init__(self, *, execute_result: Any = None) -> None:
+        self._execute_result = execute_result
+        self.executed: list[Any] = []
+        self.commits = 0
+        self.rollbacks = 0
+        self.closes = 0
+
+    async def get(self, model_cls: Any, pk: Any) -> Any:
+        del model_cls, pk
         return None
 
-    def update_if_unchanged(self, **_kwargs: object) -> None:
-        return None
+    async def execute(self, statement: Any) -> Any:
+        self.executed.append(statement)
+        return self._execute_result
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+    async def rollback(self) -> None:
+        self.rollbacks += 1
+
+    async def close(self) -> None:
+        self.closes += 1
 
 
-class _ClosablePromptStorage:
-    def __init__(self) -> None:
-        self.closed = False
+def _patch_get_session(
+    monkeypatch: pytest.MonkeyPatch,
+    session: _FakeSession,
+) -> None:
+    try:
+        import nonebot_plugin_orm
+    except Exception:
+        module: Any = types.ModuleType("nonebot_plugin_orm")
+        monkeypatch.setitem(sys.modules, "nonebot_plugin_orm", module)
+    else:
+        module = nonebot_plugin_orm
+    monkeypatch.setattr(
+        module,
+        "get_session",
+        lambda *_args, **_kwargs: session,
+        raising=False,
+    )
 
-    def close(self) -> None:
-        self.closed = True
+
+def _schema_entity(**overrides: str) -> Any:
+    from komari_bot.plugins.komari_decision.prompt_schema import (
+        KomariDecisionPromptSchema,
+    )
+
+    values = prompt_marker_values("komari_decision")
+    values.update(overrides)
+    entity = KomariDecisionPromptSchema(**values)
+    entity.revision = 2
+    entity.updated_at = datetime.now(UTC)
+    return entity
 
 
 def _stored(
@@ -328,9 +391,6 @@ async def test_async_prompt_loader_does_not_block_event_loop(
             await self.release.wait()
             return _stored(_complete_row())
 
-        async def update_if_unchanged_async(self, **_kwargs: object) -> None:
-            return None
-
     storage = _SlowStorage()
     monkeypatch.setattr(prompt_storage, "get_prompt_storage", lambda: storage)
     loader = _loader()
@@ -382,12 +442,21 @@ def test_prompt_loader_refetches_after_staleness_ceiling(
     assert storage.calls == 2
 
 
-def test_sync_operations_inside_event_loop_raise() -> None:
+def test_prompt_storage_has_no_legacy_unchanged_mutation_entrypoints() -> None:
+    dead_suffix = "if_unchanged"
+    assert not hasattr(PromptStorage, f"update_{dead_suffix}")
+    assert not hasattr(PromptStorage, f"update_{dead_suffix}_async")
+
+
+def test_sync_operations_inside_event_loop_raise_exact_message() -> None:
     storage = PromptStorage()
 
     async def _caller() -> None:
-        with pytest.raises(RuntimeError, match="请改用对应的 _async"):
+        with pytest.raises(RuntimeError) as exc_info:
             storage.fetch("komari_decision")
+        assert str(exc_info.value) == (
+            "事件循环内禁止阻塞等待 Prompt 存储，请改用对应的 _async 方法"
+        )
 
     try:
         asyncio.run(_caller())
@@ -395,64 +464,204 @@ def test_sync_operations_inside_event_loop_raise() -> None:
         storage.close()
 
 
-def test_closed_storage_rejects_new_operations() -> None:
+def test_closed_storage_rejects_new_operations_with_exact_message() -> None:
     storage = PromptStorage()
     storage.close()
 
-    with pytest.raises(RuntimeError, match="Prompt 存储已关闭"):
+    with pytest.raises(RuntimeError) as exc_info:
         storage.fetch("komari_decision")
+    assert str(exc_info.value) == "Prompt 存储已关闭"
 
 
-def test_close_prompt_storage_if_created_does_not_create_storage() -> None:
-    prompt_storage._StorageState.storage = None
+@pytest.mark.asyncio
+async def test_unregistered_prompt_resource_uses_exact_error_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _FakeSession()
+    _patch_get_session(monkeypatch, session)
+    storage = PromptStorage()
+    try:
+        with pytest.raises(RuntimeError) as exc_info:
+            await storage.fetch_async("tsk246_missing_prompt")
+    finally:
+        storage.close()
+
+    assert str(exc_info.value) == (
+        "Prompt 资源 tsk246_missing_prompt 未注册强类型 Prompt 表"
+    )
+    assert session.rollbacks == 1
+    assert session.closes == 1
+
+
+@pytest.mark.asyncio
+async def test_prompt_write_rejects_unknown_and_missing_fields_exactly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _FakeSession()
+    _patch_get_session(monkeypatch, session)
+    storage = PromptStorage()
+    notified: list[str] = []
+    storage.register_invalidator("komari_decision", lambda: notified.append("x"))
+    values = prompt_marker_values("komari_decision")
+    missing_fields = sorted(prompt_resource_field_names("komari_decision"))
+    try:
+        with pytest.raises(ValueError) as unknown_exc:
+            await storage.upsert_async(
+                resource_id="komari_decision",
+                prompt_data={**values, "unknown_field": "x"},
+            )
+        assert str(unknown_exc.value) == "存在未知提示词字段: unknown_field"
+
+        partial = dict(values)
+        removed = missing_fields[-1]
+        del partial[removed]
+        with pytest.raises(ValueError) as missing_exc:
+            await storage.upsert_async(
+                resource_id="komari_decision",
+                prompt_data=partial,
+            )
+        assert str(missing_exc.value) == f"提示词写入缺少字段: {removed}"
+
+        with pytest.raises(ValueError) as update_exc:
+            await storage.update_field_if_revision_async(
+                resource_id="komari_decision",
+                field_name="unknown_field",
+                value="x",
+                expected_revision=1,
+            )
+        assert str(update_exc.value) == "存在未知提示词字段: unknown_field"
+    finally:
+        storage.close()
+
+    assert session.executed == []
+    assert session.commits == 0
+    assert notified == []
+
+
+@pytest.mark.asyncio
+async def test_invalidators_fire_only_on_successful_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _FakeSession(execute_result=_Result(_schema_entity()))
+    _patch_get_session(monkeypatch, session)
+    storage = PromptStorage()
+    notified: list[str] = []
+    storage.register_invalidator(
+        "komari_decision", lambda: notified.append("callback")
+    )
+    values = prompt_marker_values("komari_decision")
+    try:
+        assert await storage.fetch_async("komari_decision") is None
+        assert notified == []
+
+        stored = await storage.upsert_async(
+            resource_id="komari_decision",
+            prompt_data=values,
+        )
+        assert stored.revision == 2
+        assert notified == ["callback"]
+
+        notified.clear()
+        missed = await storage.update_field_if_revision_async(
+            resource_id="komari_decision",
+            field_name="role_description",
+            value="新值",
+            expected_revision=1,
+        )
+        assert missed is not None
+        assert notified == ["callback"]
+
+        notified.clear()
+        update_session = _FakeSession(execute_result=_Result(None))
+        _patch_get_session(monkeypatch, update_session)
+        assert (
+            await storage.update_field_if_revision_async(
+                resource_id="komari_decision",
+                field_name="role_description",
+                value="新值",
+                expected_revision=99,
+            )
+            is None
+        )
+        assert notified == []
+        assert update_session.commits == 1
+
+        replace_session = _FakeSession(execute_result=_Result(None))
+        _patch_get_session(monkeypatch, replace_session)
+        assert (
+            await storage.replace_if_revision_async(
+                resource_id="komari_decision",
+                prompt_data=values,
+                expected_revision=99,
+            )
+            is None
+        )
+        assert notified == []
+        assert replace_session.commits == 1
+    finally:
+        storage.close()
+
+
+@pytest.mark.asyncio
+async def test_invalidator_exceptions_are_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _FakeSession(execute_result=_Result(_schema_entity()))
+    _patch_get_session(monkeypatch, session)
+    storage = PromptStorage()
+    notified: list[str] = []
+
+    def _boom() -> None:
+        msg = "回调故障"
+        raise RuntimeError(msg)
+
+    storage.register_invalidator("komari_decision", _boom)
+    storage.register_invalidator(
+        "komari_decision", lambda: notified.append("after")
+    )
+    try:
+        stored = await storage.upsert_async(
+            resource_id="komari_decision",
+            prompt_data=prompt_marker_values("komari_decision"),
+        )
+        assert stored.revision == 2
+    finally:
+        storage.close()
+    assert notified == ["after"]
+
+
+def test_close_prompt_storage_if_created_does_not_create_storage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompt_storage.close_prompt_storage_if_created()
+    created: list[PromptStorage] = []
+
+    class _TrackingStorage(PromptStorage):
+        def __init__(self) -> None:
+            super().__init__()
+            created.append(self)
+
+    monkeypatch.setattr(prompt_storage, "PromptStorage", _TrackingStorage)
 
     prompt_storage.close_prompt_storage_if_created()
+    prompt_storage.close_prompt_storage_if_created()
 
-    assert prompt_storage._StorageState.storage is None
+    assert created == []
 
 
 def test_close_prompt_storage_if_created_closes_and_clears_storage() -> None:
-    storage = _ClosablePromptStorage()
-    cast("Any", prompt_storage._StorageState).storage = storage
-
     prompt_storage.close_prompt_storage_if_created()
-
-    assert storage.closed is True
-    assert prompt_storage._StorageState.storage is None
-
-
-def test_private_engine_uses_orm_database_url(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    created_urls: list[str] = []
-
-    class _FakeEngine:
-        def __init__(self, url: str) -> None:
-            created_urls.append(url)
-            self.sync_engine = object()
-
-        async def dispose(self) -> None:
-            return None
-
-    async def _simple_op(session: object) -> str:
-        del session
-        return "ok"
-
-    monkeypatch.setattr(
-        prompt_storage,
-        "create_async_engine",
-        lambda url: _FakeEngine(url),
-    )
-    monkeypatch.setattr(
-        prompt_storage,
-        "get_orm_database_url",
-        lambda: "postgresql+asyncpg://u:p@h:5432/db",
-    )
-
-    storage = PromptStorage()
+    storage = prompt_storage.get_prompt_storage()
     try:
-        result = asyncio.run(storage._run_on_private_engine(_simple_op))
-        assert result == "ok"
-        assert created_urls == ["postgresql+asyncpg://u:p@h:5432/db"]
+        assert storage.closed is False
+        prompt_storage.close_prompt_storage_if_created()
+
+        assert storage.closed is True
+        fresh = prompt_storage.get_prompt_storage()
+        try:
+            assert fresh is not storage
+            assert fresh.closed is False
+        finally:
+            prompt_storage.close_prompt_storage_if_created()
     finally:
-        storage.close()
+        prompt_storage.close_prompt_storage_if_created()

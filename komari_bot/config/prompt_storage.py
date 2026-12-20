@@ -12,48 +12,51 @@ CAS 修订号 ``revision``、写入时间 ``updated_at``），由 Alembic 迁移
 - 跨进程 Prompt 变更传播不再使用 asyncpg LISTEN/NOTIFY：
   ``PromptTemplateLoader`` 缓存本身有 1 秒陈限上限，传播延迟 ≤1 秒级；
   本进程写入通过 ``register_invalidator`` 回调立即失效本地缓存。
+
+会话桥接、生命周期关闭态门禁、模型解析与单行 CAS SQL 统一由共享深模块
+``komari_bot.config.single_row_storage`` 提供，本门面只保留 Prompt 字段校验、
+缓存失效与加载器领域职责。
 """
 
 from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Callable, Coroutine, Mapping
-from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic
-from typing import Any, ClassVar, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from nonebot import logger
-from sqlalchemy import update
-from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.ext.asyncio import (
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
 
+from komari_bot.config.single_row_storage import (
+    SingleRowStorageMessages,
+    SingleRowTypedTableStorage,
+)
 from komari_bot.config.typed_config import (
     TypedConfigModel,
     ensure_typed_prompt_model,
 )
-from komari_bot.db.orm_config import get_orm_database_url
 from komari_bot.llm.content_budget import (
     ContentValidationError,
     validate_utf8_text,
 )
 
-T = TypeVar("T")
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
 
-_PROMPT_STORAGE_TIMEOUT_SECONDS = 5.0
 _PROMPT_CACHE_MAX_STALENESS_SECONDS = 1.0
+
+_PROMPT_STORAGE_MESSAGES = SingleRowStorageMessages(
+    closed="Prompt 存储已关闭",
+    loop_guard="事件循环内禁止阻塞等待 Prompt 存储，请改用对应的 _async 方法",
+    timeout="Prompt 存储操作超时",
+    unregistered_model="Prompt 资源 {key} 未注册强类型 Prompt 表",
+    missing_row="Prompt 写入后未返回记录: {key}",
+)
 
 _INTERNAL_STORAGE_FIELDS = frozenset({"id", "revision", "updated_at"})
 """继承自 TypedConfigModel 的存储专用字段，不属于 Prompt 正文。"""
-
-_PromptOperation = Callable[[AsyncSession], Coroutine[Any, Any, T]]
 
 
 class PromptResourceProtocol(Protocol):
@@ -138,6 +141,22 @@ def _resolve_prompt_model(resource_id: str) -> type[TypedConfigModel]:
     return model_cls
 
 
+def _write_values(
+    model_cls: type[TypedConfigModel],
+    payload: Any,
+    field_names: set[str] | None,
+) -> dict[str, str]:
+    """按 Prompt 表正文白名单校验并序列化写入值。"""
+    if field_names is None:
+        return _validated_write_values(model_cls, payload)
+    allowed = _public_field_names(model_cls)
+    unknown_fields = sorted(set(field_names) - allowed)
+    if unknown_fields:
+        msg = f"存在未知提示词字段: {', '.join(unknown_fields)}"
+        raise ValueError(msg)
+    return {name: payload[name] for name in sorted(field_names)}
+
+
 def prompt_resource_field_names(resource_id: str) -> set[str]:
     """返回 Prompt 资源的正文字段名集合（不含存储专用字段）。
 
@@ -152,10 +171,14 @@ class PromptStorage:
     """PostgreSQL 强类型 Prompt 存储门面。"""
 
     def __init__(self) -> None:
-        self._state_lock = threading.RLock()
-        self._closing = False
-        self._closed = False
-        self._app_loop: asyncio.AbstractEventLoop | None = None
+        self._table: SingleRowTypedTableStorage[StoredPrompt] = (
+            SingleRowTypedTableStorage(
+                messages=_PROMPT_STORAGE_MESSAGES,
+                model_resolver=ensure_typed_prompt_model,
+                snapshot_from_entity=_stored_prompt_from_entity,
+                write_values=_write_values,
+            )
+        )
         self._invalidators: dict[str, list[Callable[[], None]]] = {}
         self._invalidators_lock = threading.RLock()
 
@@ -163,10 +186,7 @@ class PromptStorage:
 
     def bind_app_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """绑定应用事件循环，供同步桥跨线程提交使用。"""
-        with self._state_lock:
-            if self._closing:
-                return
-            self._app_loop = loop
+        self._table.bind_app_loop(loop)
 
     def close(self) -> None:
         """关闭存储并拒绝后续操作。
@@ -174,91 +194,12 @@ class PromptStorage:
         存储不再持有连接池或后台任务，同步桥的会话/引擎均为一次性资源，
         关闭只需标记状态。
         """
-        with self._state_lock:
-            self._closing = True
-            self._closed = True
-            self._app_loop = None
+        self._table.close()
 
     @property
     def closed(self) -> bool:
         """是否已关闭。"""
-        return self._closed
-
-    # ------------------------------ 会话桥接 ------------------------------
-
-    @staticmethod
-    def _open_app_session() -> AsyncSession:
-        from nonebot_plugin_orm import get_session
-
-        return get_session(expire_on_commit=False)
-
-    async def _run_on_app_session(self, operation: _PromptOperation[T]) -> T:
-        session = self._open_app_session()
-        try:
-            return await operation(session)
-        except BaseException:
-            with suppress(Exception):
-                await session.rollback()
-            raise
-        finally:
-            await session.close()
-
-    async def _run_on_private_engine(self, operation: _PromptOperation[T]) -> T:
-        """在一次性事件循环上用一次性引擎执行单步操作。
-
-        URL 统一读取 nonebot-plugin-orm 权威的 ``SQLALCHEMY_DATABASE_URL``，
-        不再消费已退役的 PG 连接配置。
-        """
-        engine = create_async_engine(get_orm_database_url())
-        factory = async_sessionmaker(engine, expire_on_commit=False)
-        session = factory()
-        try:
-            return await operation(session)
-        except BaseException:
-            with suppress(Exception):
-                await session.rollback()
-            raise
-        finally:
-            await session.close()
-            await engine.dispose()
-
-    def _run_sync(self, operation: _PromptOperation[T]) -> T:
-        """同步入口：线程上桥接异步实现，事件循环内禁用。"""
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            msg = (
-                "事件循环内禁止阻塞等待 Prompt 存储，请改用对应的 _async 方法"
-            )
-            raise RuntimeError(msg)
-
-        app_loop = self._app_loop
-        if app_loop is not None and app_loop.is_running():
-            future = asyncio.run_coroutine_threadsafe(
-                self._run_on_app_session(operation), app_loop
-            )
-            try:
-                return future.result(timeout=_PROMPT_STORAGE_TIMEOUT_SECONDS)
-            except FutureTimeoutError as exc:
-                future.cancel()
-                msg = "Prompt 存储操作超时"
-                raise RuntimeError(msg) from exc
-        return asyncio.run(self._run_on_private_engine(operation))
-
-    def _require_open(self) -> None:
-        with self._state_lock:
-            if self._closing or self._closed:
-                msg = "Prompt 存储已关闭"
-                raise RuntimeError(msg)
-
-    def _resolve_model(self, resource_id: str) -> type[TypedConfigModel]:
-        model_cls = ensure_typed_prompt_model(resource_id)
-        if model_cls is None:
-            msg = f"Prompt 资源 {resource_id} 未注册强类型 Prompt 表"
-            raise RuntimeError(msg)
-        return model_cls
+        return self._table.closed
 
     # ------------------------------ 本地失效 ------------------------------
 
@@ -290,181 +231,15 @@ class PromptStorage:
                     type(exc).__name__,
                 )
 
-    # ------------------------------ 存储操作 ------------------------------
-
-    def _fetch_op(
-        self, resource_id: str
-    ) -> _PromptOperation[StoredPrompt | None]:
-        async def operation(session: AsyncSession) -> StoredPrompt | None:
-            model_cls = self._resolve_model(resource_id)
-            entity = await session.get(model_cls, 1)
-            if entity is None:
-                return None
-            return _stored_prompt_from_entity(resource_id, entity)
-
-        return operation
-
-    def _upsert_op(
-        self,
-        *,
-        resource_id: str,
-        prompt_data: dict[str, str],
-    ) -> _PromptOperation[StoredPrompt]:
-        async def operation(session: AsyncSession) -> StoredPrompt:
-            model_cls = self._resolve_model(resource_id)
-            table = model_cls.__table__
-            values = _validated_write_values(model_cls, prompt_data)
-            statement = (
-                postgres_insert(model_cls)
-                .values(id=1, revision=1, updated_at=_utcnow(), **values)
-                .on_conflict_do_update(
-                    index_elements=["id"],
-                    set_={
-                        **values,
-                        "revision": table.c.revision + 1,
-                        "updated_at": _utcnow(),
-                    },
-                )
-                .returning(model_cls)
-            )
-            result = await session.execute(statement)
-            entity = result.scalars().first()
-            if entity is None:
-                msg = f"Prompt 写入后未返回记录: {resource_id}"
-                raise RuntimeError(msg)
-            stored = _stored_prompt_from_entity(resource_id, entity)
-            await session.commit()
-            return stored
-
-        return operation
-
-    def _update_if_unchanged_op(
-        self,
-        *,
-        resource_id: str,
-        prompt_data: dict[str, str],
-        expected_updated_at: datetime,
-    ) -> _PromptOperation[StoredPrompt | None]:
-        async def operation(session: AsyncSession) -> StoredPrompt | None:
-            model_cls = self._resolve_model(resource_id)
-            table = model_cls.__table__
-            values = _validated_write_values(model_cls, prompt_data)
-            statement = (
-                update(model_cls)
-                .where(
-                    table.c.id == 1,
-                    table.c.updated_at == expected_updated_at,
-                )
-                .values(
-                    revision=table.c.revision + 1,
-                    updated_at=_utcnow(),
-                    **values,
-                )
-                .returning(model_cls)
-            )
-            result = await session.execute(statement)
-            entity = result.scalars().first()
-            if entity is None:
-                await session.commit()
-                return None
-            stored = _stored_prompt_from_entity(resource_id, entity)
-            await session.commit()
-            return stored
-
-        return operation
-
-    def _replace_if_revision_op(
-        self,
-        *,
-        resource_id: str,
-        prompt_data: dict[str, str],
-        expected_revision: int,
-    ) -> _PromptOperation[StoredPrompt | None]:
-        async def operation(session: AsyncSession) -> StoredPrompt | None:
-            model_cls = self._resolve_model(resource_id)
-            table = model_cls.__table__
-            values = _validated_write_values(model_cls, prompt_data)
-            if expected_revision == 0:
-                statement = (
-                    postgres_insert(model_cls)
-                    .values(id=1, revision=1, updated_at=_utcnow(), **values)
-                    .on_conflict_do_nothing(index_elements=["id"])
-                    .returning(model_cls)
-                )
-            else:
-                statement = (
-                    update(model_cls)
-                    .where(
-                        table.c.id == 1,
-                        table.c.revision == expected_revision,
-                    )
-                    .values(
-                        revision=table.c.revision + 1,
-                        updated_at=_utcnow(),
-                        **values,
-                    )
-                    .returning(model_cls)
-                )
-            result = await session.execute(statement)
-            entity = result.scalars().first()
-            if entity is None:
-                await session.commit()
-                return None
-            stored = _stored_prompt_from_entity(resource_id, entity)
-            await session.commit()
-            return stored
-
-        return operation
-
-    def _update_field_if_revision_op(
-        self,
-        *,
-        resource_id: str,
-        field_name: str,
-        value: str,
-        expected_revision: int,
-    ) -> _PromptOperation[StoredPrompt | None]:
-        async def operation(session: AsyncSession) -> StoredPrompt | None:
-            model_cls = self._resolve_model(resource_id)
-            if field_name not in _public_field_names(model_cls):
-                msg = f"存在未知提示词字段: {field_name}"
-                raise ValueError(msg)
-            table = model_cls.__table__
-            statement = (
-                update(model_cls)
-                .where(
-                    table.c.id == 1,
-                    table.c.revision == expected_revision,
-                )
-                .values(
-                    revision=table.c.revision + 1,
-                    updated_at=_utcnow(),
-                    **{field_name: value},
-                )
-                .returning(model_cls)
-            )
-            result = await session.execute(statement)
-            entity = result.scalars().first()
-            if entity is None:
-                await session.commit()
-                return None
-            stored = _stored_prompt_from_entity(resource_id, entity)
-            await session.commit()
-            return stored
-
-        return operation
-
     # ------------------------------ 公共 API ------------------------------
 
     def fetch(self, resource_id: str) -> StoredPrompt | None:
         """按资源 ID 读取 prompt 配置。"""
-        self._require_open()
-        return self._run_sync(self._fetch_op(resource_id))
+        return self._table.fetch(resource_id)
 
     async def fetch_async(self, resource_id: str) -> StoredPrompt | None:
         """异步读取 Prompt 配置，不阻塞调用方事件循环。"""
-        self._require_open()
-        return await self._run_on_app_session(self._fetch_op(resource_id))
+        return await self._table.fetch_async(resource_id)
 
     def upsert(
         self,
@@ -473,10 +248,7 @@ class PromptStorage:
         prompt_data: dict[str, str],
     ) -> StoredPrompt:
         """写入或更新 prompt 配置。"""
-        self._require_open()
-        stored = self._run_sync(
-            self._upsert_op(resource_id=resource_id, prompt_data=prompt_data)
-        )
+        stored = self._table.upsert(key=resource_id, payload=prompt_data)
         self._notify_invalidators(resource_id)
         return stored
 
@@ -487,51 +259,10 @@ class PromptStorage:
         prompt_data: dict[str, str],
     ) -> StoredPrompt:
         """异步完整写入 Prompt 配置。"""
-        self._require_open()
-        stored = await self._run_on_app_session(
-            self._upsert_op(resource_id=resource_id, prompt_data=prompt_data)
+        stored = await self._table.upsert_async(
+            key=resource_id, payload=prompt_data
         )
         self._notify_invalidators(resource_id)
-        return stored
-
-    def update_if_unchanged(
-        self,
-        *,
-        resource_id: str,
-        prompt_data: dict[str, str],
-        expected_updated_at: datetime,
-    ) -> StoredPrompt | None:
-        """仅在记录未被其他写入修改时更新 prompt 配置。"""
-        self._require_open()
-        stored = self._run_sync(
-            self._update_if_unchanged_op(
-                resource_id=resource_id,
-                prompt_data=prompt_data,
-                expected_updated_at=expected_updated_at,
-            )
-        )
-        if stored is not None:
-            self._notify_invalidators(resource_id)
-        return stored
-
-    async def update_if_unchanged_async(
-        self,
-        *,
-        resource_id: str,
-        prompt_data: dict[str, str],
-        expected_updated_at: datetime,
-    ) -> StoredPrompt | None:
-        """记录未变化时异步更新完整 Prompt。"""
-        self._require_open()
-        stored = await self._run_on_app_session(
-            self._update_if_unchanged_op(
-                resource_id=resource_id,
-                prompt_data=prompt_data,
-                expected_updated_at=expected_updated_at,
-            )
-        )
-        if stored is not None:
-            self._notify_invalidators(resource_id)
         return stored
 
     async def replace_if_revision_async(
@@ -542,13 +273,10 @@ class PromptStorage:
         expected_revision: int,
     ) -> StoredPrompt | None:
         """仅在 revision 匹配时替换完整 Prompt；0 表示仅允许首次创建。"""
-        self._require_open()
-        stored = await self._run_on_app_session(
-            self._replace_if_revision_op(
-                resource_id=resource_id,
-                prompt_data=prompt_data,
-                expected_revision=expected_revision,
-            )
+        stored = await self._table.replace_if_revision_async(
+            key=resource_id,
+            payload=prompt_data,
+            expected_revision=expected_revision,
         )
         if stored is not None:
             self._notify_invalidators(resource_id)
@@ -563,14 +291,11 @@ class PromptStorage:
         expected_revision: int,
     ) -> StoredPrompt | None:
         """按 revision 原子更新一个 Prompt 正文字段。"""
-        self._require_open()
-        stored = await self._run_on_app_session(
-            self._update_field_if_revision_op(
-                resource_id=resource_id,
-                field_name=field_name,
-                value=value,
-                expected_revision=expected_revision,
-            )
+        stored = await self._table.update_fields_if_revision_async(
+            key=resource_id,
+            payload={field_name: value},
+            field_names={field_name},
+            expected_revision=expected_revision,
         )
         if stored is not None:
             self._notify_invalidators(resource_id)
