@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from komari_bot.context.redis_store import MessageSchema
     from komari_bot.plugins.komari_memory import HindsightRecallSession
 
+    from .native_image import ImageDownloader
     from .reply_context import ReplyContext
 
 class ChatConfigLike(Protocol):
@@ -189,6 +190,9 @@ class DshChatService:
         fetch_available_getter: AvailabilityGetter | None = None,
         search_web: SearchWebCall | None = None,
         fetch_page: FetchPageCall | None = None,
+        image_downloader_factory: (
+            Callable[[ImageDownloadPolicy], ImageDownloader] | None
+        ) = None,
     ) -> None:
         self._host_getter = host_getter or _default_host_getter
         self._knowledge_search = knowledge_search or _default_knowledge_search
@@ -203,6 +207,7 @@ class DshChatService:
         )
         self._search_web = search_web or _default_search_web
         self._fetch_page = fetch_page or _default_fetch_page
+        self._image_downloader_factory = image_downloader_factory
 
     async def generate(
         self,
@@ -253,8 +258,12 @@ class DshChatService:
             admission_guard=lambda: effect_business_admitted(
                 group_id=message.group_id
             ),
-            group_id=message.group_id,
             request_trace_id=request_trace_id,
+            downloader=(
+                self._image_downloader_factory(frozen.image_policy)
+                if self._image_downloader_factory is not None
+                else None
+            ),
         )
         failure_summary: ImageFailureSummary | None = None
         transport_error_code: str | None = None

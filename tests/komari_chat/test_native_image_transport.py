@@ -18,6 +18,7 @@ from komari_bot.context.redis_store import MessageSchema
 from komari_bot.plugins.komari_chat.config_schema import KomariChatConfigSchema
 from komari_bot.plugins.komari_chat.services.image_downloader import (
     ImageDownloadPolicy,
+    ImageMediaType,
 )
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
 from komari_bot.plugins.komari_context import KomariContextConfigSchema
@@ -51,8 +52,12 @@ def _png(color: tuple[int, int, int] = (10, 20, 30), size: tuple[int, int] = (2,
     return buffer.getvalue()
 
 
-def _data_uri(data: bytes, media_type: str = "image/png") -> str:
-    return f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
+def _image(
+    data: bytes,
+    media_type: ImageMediaType = "image/png",
+) -> tuple[ImageMediaType, bytes]:
+    """Trusted raw-byte pair a safe downloader adapter hands to the transport."""
+    return media_type, data
 
 
 def _config(**overrides: Any) -> KomariChatConfigSchema:
@@ -91,50 +96,35 @@ def _message(index: int = 0, content: str = "看看图片") -> MessageSchema:
 
 
 class _FakeDownloader:
-    def __init__(self, responses: dict[str, str | None]) -> None:
+    def __init__(
+        self,
+        responses: dict[str, tuple[ImageMediaType, bytes] | None],
+    ) -> None:
         self.responses = responses
         self.calls: list[str] = []
         self.close_calls = 0
-        self.downloaded_bytes = 0
 
-    async def download(self, url: str) -> str | None:
+    async def download(self, url: str) -> tuple[ImageMediaType, bytes] | None:
         self.calls.append(url)
-        result = self.responses.get(url)
-        if result is not None:
-            self.downloaded_bytes += len(result)
-        return result
+        return self.responses.get(url)
 
     async def close(self) -> None:
         self.close_calls += 1
 
 
-def _wire_downloader(
-    monkeypatch: pytest.MonkeyPatch,
-    downloader: _FakeDownloader,
-) -> None:
-    monkeypatch.setattr(
-        native_module,
-        "ImageDownloadSession",
-        lambda _policy: downloader,
-    )
-
-
-def test_descriptors_preserve_stable_quoted_first_order_after_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_descriptors_preserve_stable_quoted_first_order_after_failure() -> None:
     downloader = _FakeDownloader(
         {
-            _RAW_QUOTED: _data_uri(_png()),
-            _RAW_CURRENT: _data_uri(_png((99, 1, 2))),
+            _RAW_QUOTED: _image(_png()),
+            _RAW_CURRENT: _image(_png((99, 1, 2))),
         }
     )
-    _wire_downloader(monkeypatch, downloader)
     image_input = native_module.NativeImageInput(
         quoted_sources=[_RAW_QUOTED, "https://example.invalid/missing.png"],
         current_sources=[_RAW_CURRENT],
         policy=ImageDownloadPolicy(),
         admission_guard=lambda: True,
-        group_id="g-1",
+        downloader=downloader,
         request_trace_id="trace-native-1",
     )
 
@@ -168,18 +158,101 @@ def test_descriptors_preserve_stable_quoted_first_order_after_failure(
     assert downloader.close_calls == 1
 
 
-def test_chunk_reader_is_bounded_and_rejects_malformed_offsets(
+class _RawAdapter:
+    """Adapter returning one arbitrary (possibly invalid) payload for the seam."""
+
+    def __init__(self, payload: object) -> None:
+        self.payload = payload
+        self.calls = 0
+        self.close_calls = 0
+
+    async def download(self, _url: str) -> Any:
+        self.calls += 1
+        return self.payload
+
+    async def close(self) -> None:
+        self.close_calls += 1
+
+
+def _prepare_with(
+    adapter: _RawAdapter,
+    trace_id: str,
+) -> Any:
+    image_input = native_module.NativeImageInput(
+        quoted_sources=[],
+        current_sources=[_RAW_CURRENT],
+        policy=ImageDownloadPolicy(),
+        admission_guard=lambda: True,
+        downloader=adapter,
+        request_trace_id=trace_id,
+    )
+    descriptors = asyncio.run(image_input.prepare())
+    asyncio.run(image_input.aclose())
+    return descriptors, image_input.download_failures
+
+
+@pytest.mark.parametrize(
+    ("payload", "trace_id"),
+    [
+        (("image/bmp", b"\x89BM\x00\x00"), "trace-native-adapter-bmp"),
+        (("image/png", b""), "trace-native-adapter-empty"),
+        (("image/png", "not-bytes"), "trace-native-adapter-str"),
+        (("image/png", bytearray(b"1234")), "trace-native-adapter-bytearray"),
+        (b"\x89PNG\r\n\x1a\n", "trace-native-adapter-bare-bytes"),
+    ],
+)
+def test_injected_adapter_invalid_payload_is_a_clean_download_failure(
+    payload: object,
+    trace_id: str,
+) -> None:
+    """A non-conforming adapter can never produce an invalid descriptor."""
+    adapter = _RawAdapter(payload)
+
+    descriptors, failures = _prepare_with(adapter, trace_id)
+
+    assert descriptors == ()
+    assert failures == 1
+    assert adapter.calls == 1
+    assert adapter.close_calls == 1
+
+
+def test_injected_adapter_payload_over_source_ceiling_is_a_download_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(native_module, "MAX_TRUSTED_IMAGE_BYTES", 4)
+    adapter = _RawAdapter(("image/png", b"12345"))
+
+    descriptors, failures = _prepare_with(adapter, "trace-native-adapter-oversize")
+
+    assert descriptors == ()
+    assert failures == 1
+    assert adapter.close_calls == 1
+
+
+def test_injected_adapter_accepts_exact_source_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(native_module, "MAX_TRUSTED_IMAGE_BYTES", 4)
+    adapter = _RawAdapter(("image/png", b"1234"))
+
+    descriptors, failures = _prepare_with(adapter, "trace-native-adapter-ceiling")
+
+    assert failures == 0
+    assert len(descriptors) == 1
+    assert descriptors[0].media_type == "image/png"
+    assert descriptors[0].byte_count == 4
+    assert descriptors[0].sha256 == hashlib.sha256(b"1234").hexdigest()
+
+
+def test_chunk_reader_is_bounded_and_rejects_malformed_offsets() -> None:
     data = _png() * 1
-    downloader = _FakeDownloader({_RAW_CURRENT: _data_uri(data)})
-    _wire_downloader(monkeypatch, downloader)
+    downloader = _FakeDownloader({_RAW_CURRENT: _image(data)})
     image_input = native_module.NativeImageInput(
         quoted_sources=[],
         current_sources=[_RAW_CURRENT],
         policy=ImageDownloadPolicy(max_image_bytes=16 * 1024 * 1024),
         admission_guard=lambda: True,
-        group_id="g-1",
+        downloader=downloader,
         request_trace_id="trace-native-2",
     )
     descriptor = asyncio.run(image_input.prepare())[0]
@@ -212,18 +285,15 @@ def test_chunk_reader_is_bounded_and_rejects_malformed_offsets(
     asyncio.run(image_input.aclose())
 
 
-def test_admission_is_checked_at_each_download_and_chunk_boundary(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    downloader = _FakeDownloader({_RAW_CURRENT: _data_uri(_png())})
-    _wire_downloader(monkeypatch, downloader)
+def test_admission_is_checked_at_each_download_and_chunk_boundary() -> None:
+    downloader = _FakeDownloader({_RAW_CURRENT: _image(_png())})
     allowed = True
     image_input = native_module.NativeImageInput(
         quoted_sources=[],
         current_sources=[_RAW_CURRENT],
         policy=ImageDownloadPolicy(),
         admission_guard=lambda: allowed,
-        group_id="g-1",
+        downloader=downloader,
         request_trace_id="trace-native-3",
     )
     allowed = False
@@ -233,22 +303,19 @@ def test_admission_is_checked_at_each_download_and_chunk_boundary(
     asyncio.run(image_input.aclose())
 
 
-def test_native_failure_summary_distinguishes_download_and_model_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_native_failure_summary_distinguishes_download_and_model_failure() -> None:
     downloader = _FakeDownloader(
         {
-            _RAW_QUOTED: _data_uri(_png()),
+            _RAW_QUOTED: _image(_png()),
             _RAW_CURRENT: None,
         }
     )
-    _wire_downloader(monkeypatch, downloader)
     image_input = native_module.NativeImageInput(
         quoted_sources=[_RAW_QUOTED],
         current_sources=[_RAW_CURRENT],
         policy=ImageDownloadPolicy(),
         admission_guard=lambda: True,
-        group_id="g-1",
+        downloader=downloader,
         request_trace_id="trace-native-4",
     )
     asyncio.run(image_input.prepare())
@@ -337,7 +404,7 @@ class _EmptyKnowledge:
         return []
 
 
-def _service(host: _ImageHost) -> Any:
+def _service(host: _ImageHost, downloader: Any = None) -> Any:
     async def empty(**_kwargs: object) -> list[object]:
         return []
 
@@ -358,6 +425,9 @@ def _service(host: _ImageHost) -> Any:
         uid_search=uid,
         favorability_getter=favorability,
         group_bindings_getter=lambda _group: {},
+        image_downloader_factory=(
+            (lambda _policy: downloader) if downloader is not None else None
+        ),
     )
 
 
@@ -366,18 +436,17 @@ def test_service_sends_only_closed_descriptors_and_reads_bounded_chunks(
 ) -> None:
     downloader = _FakeDownloader(
         {
-            _RAW_QUOTED: _data_uri(_png()),
-            _RAW_CURRENT: _data_uri(_png((7, 8, 9))),
+            _RAW_QUOTED: _image(_png()),
+            _RAW_CURRENT: _image(_png((7, 8, 9))),
         }
     )
-    _wire_downloader(monkeypatch, downloader)
     host = _ImageHost()
     monkeypatch.setattr(
         service_module, "_user_data_config", lambda: SimpleNamespace(max_favorability_delta_per_reply=3)
     )
     memory = FakeHindsightMemory(response=recall_response())
     result = asyncio.run(
-        _service(host).generate(
+        _service(host, downloader).generate(
             message=_message(0, content="当前图片"),
             recent_messages=[],
             reply_context=_quote(),
@@ -415,7 +484,6 @@ def test_service_all_downloads_failed_stops_before_host(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     downloader = _FakeDownloader({_RAW_CURRENT: None})
-    _wire_downloader(monkeypatch, downloader)
     host = _ImageHost()
     monkeypatch.setattr(
         service_module, "_user_data_config", lambda: SimpleNamespace(max_favorability_delta_per_reply=3)
@@ -423,7 +491,7 @@ def test_service_all_downloads_failed_stops_before_host(
 
     with pytest.raises(failure_module.ImageUnderstandingFailureError) as excinfo:
         asyncio.run(
-            _service(host).generate(
+            _service(host, downloader).generate(
                 message=_message(0),
                 recent_messages=[],
                 reply_context=None,
@@ -458,8 +526,7 @@ def test_service_maps_verified_image_task_failures_to_safe_summary(
     error_types: tuple[str, ...],
     stages: tuple[str, ...],
 ) -> None:
-    downloader = _FakeDownloader({_RAW_CURRENT: _data_uri(_png())})
-    _wire_downloader(monkeypatch, downloader)
+    downloader = _FakeDownloader({_RAW_CURRENT: _image(_png())})
     host = _ImageHost(error=AgentTaskError(code, "unsafe provider text"))
     monkeypatch.setattr(
         service_module, "_user_data_config", lambda: SimpleNamespace(max_favorability_delta_per_reply=3)
@@ -467,7 +534,7 @@ def test_service_maps_verified_image_task_failures_to_safe_summary(
 
     with pytest.raises(failure_module.ImageUnderstandingFailureError) as excinfo:
         asyncio.run(
-            _service(host).generate(
+            _service(host, downloader).generate(
                 message=_message(0),
                 recent_messages=[],
                 reply_context=None,
@@ -495,8 +562,7 @@ def test_service_maps_verified_image_task_failures_to_safe_summary(
 def test_service_keeps_invalid_transport_distinct_from_image_provider_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    downloader = _FakeDownloader({_RAW_CURRENT: _data_uri(_png())})
-    _wire_downloader(monkeypatch, downloader)
+    downloader = _FakeDownloader({_RAW_CURRENT: _image(_png())})
     host = _ImageHost(error=AgentTaskError("invalid_image_input", "unsafe transport text"))
     monkeypatch.setattr(
         service_module, "_user_data_config", lambda: SimpleNamespace(max_favorability_delta_per_reply=3)
@@ -504,7 +570,7 @@ def test_service_keeps_invalid_transport_distinct_from_image_provider_failure(
 
     with pytest.raises(service_module.ImageTransportTaskError) as excinfo:
         asyncio.run(
-            _service(host).generate(
+            _service(host, downloader).generate(
                 message=_message(0),
                 recent_messages=[],
                 reply_context=None,
@@ -529,11 +595,10 @@ def test_partial_download_failure_success_attaches_safe_summary(
 ) -> None:
     downloader = _FakeDownloader(
         {
-            _RAW_QUOTED: _data_uri(_png()),
+            _RAW_QUOTED: _image(_png()),
             _RAW_CURRENT: None,
         }
     )
-    _wire_downloader(monkeypatch, downloader)
     host = _ImageHost()
     monkeypatch.setattr(
         service_module,
@@ -541,7 +606,7 @@ def test_partial_download_failure_success_attaches_safe_summary(
         lambda: SimpleNamespace(max_favorability_delta_per_reply=3),
     )
     result = asyncio.run(
-        _service(host).generate(
+        _service(host, downloader).generate(
             message=_message(0),
             recent_messages=[],
             reply_context=_quote(),
@@ -571,11 +636,10 @@ def test_partial_download_plus_model_failure_counts_total(
 ) -> None:
     downloader = _FakeDownloader(
         {
-            _RAW_QUOTED: _data_uri(_png()),
+            _RAW_QUOTED: _image(_png()),
             _RAW_CURRENT: None,
         }
     )
-    _wire_downloader(monkeypatch, downloader)
     host = _ImageHost(error=AgentTaskError("image_model_failed", "unsafe"))
     monkeypatch.setattr(
         service_module,
@@ -584,7 +648,7 @@ def test_partial_download_plus_model_failure_counts_total(
     )
     with pytest.raises(failure_module.ImageUnderstandingFailureError) as excinfo:
         asyncio.run(
-            _service(host).generate(
+            _service(host, downloader).generate(
                 message=_message(0),
                 recent_messages=[],
                 reply_context=_quote(),
@@ -606,8 +670,7 @@ def test_partial_download_plus_model_failure_counts_total(
 def test_generic_task_error_with_images_is_not_wrapped_as_image_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    downloader = _FakeDownloader({_RAW_CURRENT: _data_uri(_png())})
-    _wire_downloader(monkeypatch, downloader)
+    downloader = _FakeDownloader({_RAW_CURRENT: _image(_png())})
     host = _ImageHost(error=AgentTaskError("incomplete_result", "safe"))
     monkeypatch.setattr(
         service_module,
@@ -616,7 +679,7 @@ def test_generic_task_error_with_images_is_not_wrapped_as_image_failure(
     )
     with pytest.raises(AgentTaskError) as excinfo:
         asyncio.run(
-            _service(host).generate(
+            _service(host, downloader).generate(
                 message=_message(0),
                 recent_messages=[],
                 reply_context=None,
@@ -637,7 +700,6 @@ def test_text_only_generic_task_error_is_not_wrapped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     downloader = _FakeDownloader({})
-    _wire_downloader(monkeypatch, downloader)
     host = _ImageHost(error=AgentTaskError("incomplete_result", "safe"))
     monkeypatch.setattr(
         service_module,
@@ -646,7 +708,7 @@ def test_text_only_generic_task_error_is_not_wrapped(
     )
     with pytest.raises(AgentTaskError):
         asyncio.run(
-            _service(host).generate(
+            _service(host, downloader).generate(
                 message=_message(0),
                 recent_messages=[],
                 reply_context=None,
@@ -667,11 +729,10 @@ def test_download_policy_is_frozen_before_recall(
 ) -> None:
     downloader = _FakeDownloader(
         {
-            _RAW_QUOTED: _data_uri(_png()),
-            _RAW_CURRENT: _data_uri(_png((1, 2, 3))),
+            _RAW_QUOTED: _image(_png()),
+            _RAW_CURRENT: _image(_png((1, 2, 3))),
         }
     )
-    _wire_downloader(monkeypatch, downloader)
     host = _ImageHost()
     monkeypatch.setattr(
         service_module,
@@ -690,7 +751,7 @@ def test_download_policy_is_frozen_before_recall(
     session.recall = mutate_after_recall  # type: ignore[method-assign]
 
     result = asyncio.run(
-        _service(host).generate(
+        _service(host, downloader).generate(
             message=_message(0),
             recent_messages=[],
             reply_context=_quote(),
@@ -717,7 +778,6 @@ def test_debug_image_failure_clears_handler_and_service_frame_locals(
         "komari_bot.plugins.komari_chat.handlers.message_handler"
     )
     downloader = _FakeDownloader({_RAW_CURRENT: None})
-    _wire_downloader(monkeypatch, downloader)
     host = _ImageHost()
     monkeypatch.setattr(
         service_module,
@@ -727,7 +787,7 @@ def test_debug_image_failure_clears_handler_and_service_frame_locals(
     handler = build_handler(
         redis=NullRecentContext(),
         hindsight_memory=FakeHindsightMemory(response=recall_response()),
-        dsh_chat=_service(host),
+        dsh_chat=_service(host, downloader),
     )
     monkeypatch.setattr(handler_module, "get_config", lambda: _config())
     monkeypatch.setattr(handler_module, "get_context_config", lambda: _context_config())
@@ -769,8 +829,7 @@ def test_native_service_logs_do_not_expose_urls_or_payloads(
     import logging
 
     source = _png()
-    downloader = _FakeDownloader({_RAW_CURRENT: _data_uri(source)})
-    _wire_downloader(monkeypatch, downloader)
+    downloader = _FakeDownloader({_RAW_CURRENT: _image(source)})
     host = _ImageHost()
     monkeypatch.setattr(
         service_module,
@@ -779,7 +838,7 @@ def test_native_service_logs_do_not_expose_urls_or_payloads(
     )
     with caplog.at_level(logging.DEBUG):
         asyncio.run(
-            _service(host).generate(
+            _service(host, downloader).generate(
                 message=_message(0),
                 recent_messages=[],
                 reply_context=None,
@@ -795,7 +854,7 @@ def test_native_service_logs_do_not_expose_urls_or_payloads(
     rendered = caplog.text
     assert _RAW_CURRENT not in rendered
     assert "current-secret" not in rendered
-    assert _data_uri(source).split(",", 1)[1] not in rendered
+    assert base64.b64encode(source).decode("ascii") not in rendered
     assert "base64" not in rendered
 
 
@@ -807,22 +866,16 @@ def test_cancellation_during_download_closes_task_owned_resources(
             self.started = asyncio.Event()
             self.release = asyncio.Event()
             self.close_calls = 0
-            self.downloaded_bytes = 0
 
-        async def download(self, _url: str) -> str | None:
+        async def download(self, _url: str) -> tuple[ImageMediaType, bytes] | None:
             self.started.set()
             await self.release.wait()
-            return _data_uri(_png())
+            return _image(_png())
 
         async def close(self) -> None:
             self.close_calls += 1
 
     downloader = _BlockingDownloader()
-    monkeypatch.setattr(
-        native_module,
-        "ImageDownloadSession",
-        lambda _policy: downloader,
-    )
     host = _ImageHost()
     monkeypatch.setattr(
         service_module,
@@ -832,7 +885,7 @@ def test_cancellation_during_download_closes_task_owned_resources(
 
     async def run() -> None:
         task = asyncio.create_task(
-            _service(host).generate(
+            _service(host, downloader).generate(
                 message=_message(0),
                 recent_messages=[],
                 reply_context=None,
@@ -855,18 +908,15 @@ def test_cancellation_during_download_closes_task_owned_resources(
     asyncio.run(run())
 
 
-def test_chunk_read_rechecks_admission_before_returning_bytes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    downloader = _FakeDownloader({_RAW_CURRENT: _data_uri(_png())})
-    _wire_downloader(monkeypatch, downloader)
+def test_chunk_read_rechecks_admission_before_returning_bytes() -> None:
+    downloader = _FakeDownloader({_RAW_CURRENT: _image(_png())})
     allowed = True
     image_input = native_module.NativeImageInput(
         quoted_sources=[],
         current_sources=[_RAW_CURRENT],
         policy=ImageDownloadPolicy(),
         admission_guard=lambda: allowed,
-        group_id="g-1",
+        downloader=downloader,
         request_trace_id="trace-native-admission",
     )
     descriptor = asyncio.run(image_input.prepare())[0]

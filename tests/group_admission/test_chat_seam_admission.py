@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
     from komari_bot.context.redis_store import MessageSchema
+    from komari_bot.plugins.komari_chat.services.image_downloader import (
+        ImageMediaType,
+    )
 
 pytestmark = pytest.mark.group_admission_acceptance
 GROUP_ID = 100
@@ -59,9 +62,9 @@ class _DL:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    async def download(self, url: str) -> str | None:
+    async def download(self, url: str) -> tuple[ImageMediaType, bytes] | None:
         self.calls.append(url)
-        return "data:image/png;base64,QQ=="
+        return ("image/png", b"QQ==")
 
     async def close(self) -> None:
         return None
@@ -78,11 +81,10 @@ async def test_image_download_restricted_blocks_download(
     s = ScriptedAdjudicate("restricted")
     install_scripted_adjudicate(monkeypatch, s)
     dl = _DL()
-    monkeypatch.setattr(native_image, "ImageDownloadSession", lambda _policy: dl)
     images = native_image.NativeImageInput(
         quoted_sources=["https://example.com/a.png"], current_sources=[],
         policy=_pol(), admission_guard=lambda: effect_business_admitted(group_id=GROUP_ID),
-        group_id=str(GROUP_ID), request_trace_id="test-image",
+        request_trace_id="test-image", downloader=dl,
     )
     try:
         with pytest.raises(native_image.ImageChunkAdmissionError):

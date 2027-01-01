@@ -27,10 +27,10 @@ from tests.komari_chat.test_native_image_transport import (
     _config,
     _context_config,
     _FakeDownloader,
+    _image,
     _ImageHost,
     _png,
     _service,
-    _wire_downloader,
 )
 
 failure_module = import_module(
@@ -156,11 +156,11 @@ def _patch_no_store_recall(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(FakeRecallSession, "recall", _recall)
 
 
-def _debug_handler(host: _ImageHost) -> Any:
+def _debug_handler(host: _ImageHost, downloader: Any) -> Any:
     return build_handler(
         redis=NullRecentContext(),
         hindsight_memory=FakeHindsightMemory(response=recall_response()),
-        dsh_chat=_service(host),
+        dsh_chat=_service(host, downloader),
     )
 
 
@@ -204,9 +204,8 @@ def test_all_download_failure_and_debug_frames_have_no_canaries(
     )
     _patch_no_store_recall(monkeypatch)
     downloader = _FakeDownloader({_URL: None, _URL_B: None})
-    _wire_downloader(monkeypatch, downloader)
     host = _ImageHost()
-    handler = _debug_handler(host)
+    handler = _debug_handler(host, downloader)
 
     with pytest.raises(failure_module.ImageUnderstandingFailureError) as excinfo:
         asyncio.run(_debug_call(handler))
@@ -245,8 +244,9 @@ def test_terminal_provider_failure_and_projection_failure_frames_are_safe(
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("debug must not notify")),
     )
     _patch_no_store_recall(monkeypatch)
-    downloader = _FakeDownloader({_URL: _DATA_URI, _URL_B: _DATA_URI})
-    _wire_downloader(monkeypatch, downloader)
+    downloader = _FakeDownloader(
+        {_URL: _image(_SOURCE), _URL_B: _image(_SOURCE)}
+    )
     service_module = import_module(
         "komari_bot.plugins.komari_chat.services.dsh_chat_service"
     )
@@ -260,7 +260,7 @@ def test_terminal_provider_failure_and_projection_failure_frames_are_safe(
         error=AgentTaskError("image_model_failed", "unsafe provider body")
     )
     with pytest.raises(failure_module.ImageUnderstandingFailureError) as excinfo:
-        asyncio.run(_debug_call(_debug_handler(provider_host)))
+        asyncio.run(_debug_call(_debug_handler(provider_host, downloader)))
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__context__ is None
     _assert_frames_safe(excinfo.value)
@@ -269,7 +269,7 @@ def test_terminal_provider_failure_and_projection_failure_frames_are_safe(
         error=AgentTaskError("invalid_image_input", "unsafe transport body")
     )
     with pytest.raises(service_module.ImageTransportTaskError) as excinfo:
-        asyncio.run(_debug_call(_debug_handler(transport_host)))
+        asyncio.run(_debug_call(_debug_handler(transport_host, downloader)))
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__context__ is None
     _assert_frames_safe(excinfo.value)
@@ -278,7 +278,7 @@ def test_terminal_provider_failure_and_projection_failure_frames_are_safe(
         error=AgentTaskError("image_input_failed", f"unsafe projection body {_VISION}")
     )
     with pytest.raises(failure_module.ImageUnderstandingFailureError) as projection:
-        asyncio.run(_debug_call(_debug_handler(projection_host)))
+        asyncio.run(_debug_call(_debug_handler(projection_host, downloader)))
     assert projection.value.__cause__ is None
     assert projection.value.__context__ is None
     _assert_frames_safe(projection.value)
