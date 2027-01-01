@@ -73,7 +73,12 @@ try:
     nonebot.load_plugins("komari_bot/plugins")
 
     from komari_bot.context.redis_store import MessageSchema
-    from komari_bot.plugins import komari_context, komari_memory, user_data
+    from komari_bot.plugins import (
+        komari_context,
+        komari_management,
+        komari_memory,
+        user_data,
+    )
     from komari_bot.plugins.komari_memory.config_schema import (
         KomariMemoryConfigSchema,
     )
@@ -137,6 +142,8 @@ try:
 
     async def run_lifecycles() -> dict[str, object]:
         global stage
+        stage = "management_startup"
+        await komari_management._mount_management_api()
         stage = "inspect_management"
         management = await inspect_management()
         stage = "memory_startup"
@@ -214,6 +221,8 @@ try:
             )
         stage = "user_data_shutdown"
         await user_data.on_shutdown()
+        stage = "management_shutdown"
+        await komari_management._close_management_resources()
         return {
             **management,
             "sdk_bank_boundary_calls": sdk_bank_boundary_calls,
