@@ -37,7 +37,15 @@ export interface ChatQueryCapabilities {
   readonly fetch: boolean
 }
 
-export type ChatImageMediaType = 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp'
+/** The one closed image media-type vocabulary of the chat image seam. */
+export const CHAT_IMAGE_MEDIA_TYPES = Object.freeze([
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+] as const)
+
+export type ChatImageMediaType = (typeof CHAT_IMAGE_MEDIA_TYPES)[number]
 
 export interface ChatImageDescriptor {
   readonly index: number
@@ -128,13 +136,6 @@ const CAPABILITIES_KEYS = ['knowledge', 'search', 'fetch'] as const
 const FAVORABILITY_KEYS = ['value', 'stage_index', 'stage_name', 'stage_prompt'] as const
 const VISIBLE_USER_KEYS = ['user_id', 'nickname', 'character_name'] as const
 const IMAGE_KEYS = ['index', 'origin', 'media_type', 'byte_count', 'sha256'] as const
-/** The one closed image media-type vocabulary of the chat image seam. */
-export const CHAT_IMAGE_MEDIA_TYPES: readonly ChatImageMediaType[] = Object.freeze([
-  'image/jpeg',
-  'image/png',
-  'image/gif',
-  'image/webp',
-])
 export const MAX_CHAT_IMAGES = 8
 export const MAX_CHAT_IMAGE_BYTES = 16 * 1024 * 1024
 export const MAX_CHAT_IMAGE_TOTAL_BYTES = 32 * 1024 * 1024
@@ -367,10 +368,6 @@ export function validateChatImageDescriptors(value: unknown): ValidatedChatImage
   return Object.freeze(images) as ValidatedChatImageDescriptors
 }
 
-function decodeImages(value: unknown): ValidatedChatImageDescriptors {
-  return validateChatImageDescriptors(value)
-}
-
 export function decodeChatTaskData(value: unknown): ChatTaskData {
   if (!isPlainObject(value)) invalid()
   exactKeys(value, CHAT_TASK_KEYS)
@@ -387,7 +384,7 @@ export function decodeChatTaskData(value: unknown): ChatTaskData {
     memory: decodeUntrustedList(value.memory, 'memory'),
     knowledge: decodeUntrustedList(value.knowledge, 'knowledge'),
     uid_knowledge: decodeUntrustedList(value.uid_knowledge, 'knowledge'),
-    images: decodeImages(value.images),
+    images: validateChatImageDescriptors(value.images),
     facts: decodeFacts(value.facts),
     capabilities: decodeCapabilities(value.capabilities),
   }

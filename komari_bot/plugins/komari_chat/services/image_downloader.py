@@ -696,13 +696,14 @@ class ImageDownloadSession:
         if session is not None:
             await session.close()
 
-    async def _download_attempt(
-        self, url: str
-    ) -> tuple[ImageMediaType, bytes] | None:
-        """一次下载尝试：加入共享累计总时限并执行单图下载。
+    async def download(self, url: str) -> tuple[ImageMediaType, bytes] | None:
+        """按需下载单张图片，与其他并发下载共享字节账本与累计总时限。
 
-        信号量等待与下载本体一起落在该批共享 deadline 内；总时限耗尽时
-        返回 ``None``，超时由 ``asyncio.timeout_at`` 取消底层下载协程。
+        返回经 SSRF/重定向/真实 MIME/完整性/像素校验后的规范媒体类型与原始
+        字节；任一环节失败返回 ``None``。同一会话内的多次调用共享同一份字节
+        账本与“下载活动区间并集耗时”累计总时限：并发重叠只计一次、空闲等待
+        不重置预算。信号量等待与下载本体一起落在该批共享 deadline 内；总时限
+        耗尽时返回 ``None``，超时由 ``asyncio.timeout_at`` 取消底层下载协程。
         """
         deadline = await self._time_budget.acquire()
         if deadline is None:
@@ -731,13 +732,3 @@ class ImageDownloadSession:
             return None
         finally:
             await self._time_budget.release()
-
-    async def download(self, url: str) -> tuple[ImageMediaType, bytes] | None:
-        """按需下载单张图片，与其他并发下载共享字节账本与累计总时限。
-
-        返回经 SSRF/重定向/真实 MIME/完整性/像素校验后的规范媒体类型与原始
-        字节；任一环节失败返回 ``None``。同一会话内的多次调用共享同一份字节
-        账本与“下载活动区间并集耗时”累计总时限：并发重叠只计一次、空闲等待
-        不重置预算。
-        """
-        return await self._download_attempt(url)

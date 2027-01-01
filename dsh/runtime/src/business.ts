@@ -337,7 +337,11 @@ export default class KomariAgentRuntime extends Service {
   }
 
   /**
-   * Read the task-owned frozen data snapshot for the actual Agent session.
+   * Read the raw deep-frozen task-data snapshot owned by the actual Agent
+   * session. Inspection and probe plugins read this accessor; business presets
+   * consume the already-decoded snapshots (such as `getChatCapabilities`)
+   * instead of re-decoding the whole payload.
+   *
    * This is a narrow trusted preset seam, never a model-visible tool/callback.
    */
   getTaskData(agent: Agent): { readonly [key: string]: JsonValue } | undefined {
