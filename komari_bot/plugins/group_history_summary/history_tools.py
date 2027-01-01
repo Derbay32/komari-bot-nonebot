@@ -13,14 +13,14 @@ from typing import TYPE_CHECKING, Any
 
 from nonebot import logger
 
-from komari_bot.plugins import character_binding
-
 from .admission_gate import ensure_effect_admitted
 from .history_service import (
+    HistoryFetcher,
     HistoryFetchMetadata,
     HistoryFetchResult,
     HistoryIncompleteError,
     HistoryMessage,
+    NameResolver,
     fetch_group_history_messages,
 )
 
@@ -150,17 +150,23 @@ async def fetch_history_window(
     group_id: str,
     count: int,
     batch_size: int,
+    name_resolver: NameResolver,
+    history_fetcher: HistoryFetcher = fetch_group_history_messages,
 ) -> HistoryFetchResult:
-    """按目标群准入读取平台群历史。"""
+    """按目标群准入读取平台群历史。
+
+    ``name_resolver`` 由总结执行器显式提供（群作用域角色名解析）；本模块不
+    import 角色名绑定插件，也不猜测群身份。
+    """
     # TSK-229：具体群平台读取为不可分瞬时效果；调用 get_group_msg_history
     # 前按目标群 BUSINESS 裁决，受限即抛 SummaryAdmissionDeniedError 终止。
     ensure_effect_admitted(group_id=group_id)
-    return await fetch_group_history_messages(
+    return await history_fetcher(
         bot=bot,
         group_id=group_id,
         count=count,
         batch_size=batch_size,
-        name_resolver=character_binding.get_character_name,
+        name_resolver=name_resolver,
     )
 
 
@@ -194,6 +200,8 @@ async def execute_recent_tool(
     max_summary_count: int,
     history_min_coverage_ratio: float,
     arguments: Mapping[str, object],
+    name_resolver: NameResolver,
+    history_fetcher: HistoryFetcher = fetch_group_history_messages,
 ) -> SummaryToolResult:
     count = clamp_count(
         arguments.get("count"),
@@ -207,6 +215,8 @@ async def execute_recent_tool(
         group_id=group_id,
         count=count,
         batch_size=batch_size,
+        name_resolver=name_resolver,
+        history_fetcher=history_fetcher,
     )
     require_sufficient_history(
         fetch_result,
@@ -240,6 +250,8 @@ async def execute_user_tool(
     summary_tool_scan_limit: int,
     history_min_coverage_ratio: float,
     arguments: Mapping[str, object],
+    name_resolver: NameResolver,
+    history_fetcher: HistoryFetcher = fetch_group_history_messages,
 ) -> SummaryToolResult:
     count = clamp_count(
         arguments.get("count"),
@@ -259,6 +271,8 @@ async def execute_user_tool(
         group_id=group_id,
         count=scan_limit,
         batch_size=batch_size,
+        name_resolver=name_resolver,
+        history_fetcher=history_fetcher,
     )
     require_sufficient_history(
         fetch_result,
@@ -300,6 +314,8 @@ async def execute_topic_tool(
     summary_tool_scan_limit: int,
     history_min_coverage_ratio: float,
     arguments: Mapping[str, object],
+    name_resolver: NameResolver,
+    history_fetcher: HistoryFetcher = fetch_group_history_messages,
 ) -> SummaryToolResult:
     count = clamp_count(
         arguments.get("count"),
@@ -318,6 +334,8 @@ async def execute_topic_tool(
         group_id=group_id,
         count=scan_limit,
         batch_size=batch_size,
+        name_resolver=name_resolver,
+        history_fetcher=history_fetcher,
     )
     require_sufficient_history(
         fetch_result,

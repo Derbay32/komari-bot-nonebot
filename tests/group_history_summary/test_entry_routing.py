@@ -866,7 +866,11 @@ async def test_confirmed_summary_stops_propagation_and_reuses_capability_check(
         assert kwargs["config"] is config
         assert kwargs["history_capability_confirmed"] is True
         assert kwargs["requested_count"] == expected_count
-        return SimpleNamespace(image_base64="aW1hZ2U=", summary_text="总结正文")
+        return SimpleNamespace(
+            image_base64="aW1hZ2U=",
+            summary_text="总结正文",
+            admission_denied=False,
+        )
 
     monkeypatch.setattr(summary_module, "execute_group_summary", _execute)
     bot = _Bot()

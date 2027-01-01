@@ -14,15 +14,16 @@ from komari_bot.agent import (
     JsonValue,
     TaskKind,
 )
-from komari_bot.plugins.group_history_summary.dsh_summary_service import (
-    DshSummaryService,
+from komari_bot.plugins.group_history_summary.execution_service import (
+    GroupSummaryExecutor,
 )
-from komari_bot.plugins.group_history_summary.history_service import HistoryMessage
-from komari_bot.plugins.group_history_summary.history_tools import SummaryToolResult
-from komari_bot.plugins.group_history_summary.summary_task_data import (
-    FrozenSummaryTaskConfig,
-    SummaryLimits,
-    SummaryTaskBudget,
+from tests.group_history_summary.summary_executor_support import (
+    FakeSummaryLockManager,
+    StubImageRenderer,
+    build_summary_config,
+    history_message,
+    history_result,
+    resolve_group_name,
 )
 from tests.komari_agent.dsh_test_support import (
     MAIN_HOST_SCRIPT,
@@ -42,50 +43,18 @@ pytestmark = pytest.mark.asyncio
 
 
 class _Provider:
-    async def fetch_recent(self, arguments: Mapping[str, object]) -> SummaryToolResult:
-        del arguments
-        return SummaryToolResult(
-            source="recent_group_messages",
-            matched_count=1,
-            messages=[
-                HistoryMessage(
-                    user_id="u-1",
-                    nickname="阿明",
-                    content="并发历史消息",
-                    timestamp=1,
-                    message_seq=1,
-                    message_id="m-1",
-                    reply_to_message_id=None,
-                )
-            ],
-            filters={"count": 10},
-            history_fetch=None,
+    """平台历史拉取替身：固定返回一条可辨识的并发历史消息。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(self, **kwargs: Any) -> Any:
+        self.calls.append(dict(kwargs))
+        return history_result(
+            [history_message(1, user_id="u-1", content="并发历史消息")],
+            requested_count=cast("int", kwargs.get("count")),
         )
 
-    async def fetch_user(self, arguments: Mapping[str, object]) -> SummaryToolResult:
-        del arguments
-        raise AssertionError
-
-    async def fetch_topic(self, arguments: Mapping[str, object]) -> SummaryToolResult:
-        del arguments
-        raise AssertionError
-
-
-def _frozen() -> FrozenSummaryTaskConfig:
-    return FrozenSummaryTaskConfig(
-        budget=SummaryTaskBudget(rounds=4, per_round=1, total=4),
-        limits=SummaryLimits(
-            default_count=30,
-            min_count=10,
-            max_count=200,
-            scan_limit=300,
-        ),
-        fetch_batch_size=50,
-        history_min_coverage_ratio=0.8,
-        layout_params={"canvas_width": 1365},
-        redis_db=0,
-        lock_ttl_seconds=300,
-    )
 
 
 def _chat_callbacks() -> tuple[dict[str, Any], dict[str, object]]:
@@ -188,10 +157,12 @@ async def test_chat_and_summary_prompts_tools_and_sessions_are_isolated(
         context_window=32768,
     ) as (host, server):
         callbacks, state = _chat_callbacks()
-        summary_service = DshSummaryService(
-            host_getter=lambda: host,
-            history_provider_factory=lambda *_args: _Provider(),
-            admission_checker=lambda _group_id: True,
+        summary_executor = GroupSummaryExecutor(
+            host_getter=lambda: cast("Any", host),
+            lock_manager=FakeSummaryLockManager(),
+            name_resolver=resolve_group_name,
+            history_fetcher=_Provider(),
+            image_renderer=StubImageRenderer(),
         )
         chat_request = AgentTaskRequest(
             task_id="concurrent-chat",
@@ -205,13 +176,14 @@ async def test_chat_and_summary_prompts_tools_and_sessions_are_isolated(
         )
         chat_task = asyncio.create_task(host.execute(chat_request, callbacks))
         summary_task = asyncio.create_task(
-            summary_service.generate(
-                bot=SimpleNamespace(),
+            summary_executor.execute(
+                bot=cast("Any", SimpleNamespace()),
                 group_id="123",
                 bot_self_id="999",
                 user_request="并发总结请求",
                 request_trace_id="concurrent-summary",
-                config=_frozen(),
+                config=build_summary_config(),
+                history_capability_confirmed=True,
             )
         )
         chat_result, summary_result = await asyncio.gather(chat_task, summary_task)

@@ -1,15 +1,15 @@
-"""TSK-229/TSK-206 群历史总结逐效果准入红/绿基线。
+"""TSK-229/TSK-206/TSK-257 群历史总结逐效果准入红/绿基线。
 
-每个用例通过真实业务 seam 驱动：``history_tools.fetch_history_window`` 的
-平台读取、``DshSummaryService`` 的模型请求准入回调、``execute_group_summary``
-的图片渲染，以及 handler 的逐条群输出。受限时下游 Fake 不得执行，且准入
-拒绝保持正常静默控制流。
+每个用例通过真实业务 seam 驱动：``history_tools.fetch_history_window`` 的平台
+读取、``GroupSummaryExecutor`` 的 DSH 准入/历史回调/最终提交/图片渲染，以及
+handler 的逐条群输出。受限时下游 Fake 不得执行，准入拒绝保持正常静默控制流并
+以显式 ``admission_denied`` 终态返回。
 """
 
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -17,75 +17,31 @@ from komari_bot.agent import AgentTaskError
 from komari_bot.plugins.group_history_summary.admission_gate import (
     SummaryAdmissionDeniedError,
 )
-from komari_bot.plugins.group_history_summary.config_schema import (
-    DynamicConfigSchema,
-    LayoutParamsSchema,
-)
-from komari_bot.plugins.group_history_summary.dsh_summary_service import (
-    DshSummaryService,
-)
 from komari_bot.plugins.group_history_summary.execution_service import (
-    execute_group_summary,
+    GroupSummaryExecutor,
 )
-from komari_bot.plugins.group_history_summary.history_service import HistoryMessage
 from komari_bot.plugins.group_history_summary.history_tools import fetch_history_window
-from komari_bot.plugins.group_history_summary.summary_candidate import SummarySelection
 from tests.group_admission.chat_admission_support import (
     ScriptedAdjudicate,
     install_scripted_adjudicate,
 )
+from tests.group_history_summary.summary_executor_support import (
+    FakeHistoryFetcher,
+    FakeSummaryLockManager,
+    ScriptedSummaryHost,
+    StubImageRenderer,
+    build_summary_config,
+    callback_request,
+    history_message,
+    resolve_group_name,
+)
+
+if TYPE_CHECKING:
+    from komari_bot.plugins.group_history_summary.history_service import HistoryMessage
 
 pytestmark = pytest.mark.group_admission_acceptance
 
 GROUP_ID = "100"
-
-
-class _FakeLease:
-    """假群租约：``run`` 直接执行操作, ``close`` 记录释放。"""
-
-    def __init__(self, manager: _FakeSummaryLockManager, group_id: str) -> None:
-        self._manager = manager
-        self._group_id = group_id
-
-    async def run(self, operation: Any) -> Any:
-        return await operation
-
-    async def close(self) -> None:
-        self._manager.released_groups.append(self._group_id)
-        self._manager.running.discard(self._group_id)
-
-
-class _FakeSummaryLockManager:
-    """内存假群锁：复用既有 running/释放语义, 断言不泄漏。"""
-
-    def __init__(self) -> None:
-        self.running: set[str] = set()
-        self.released_groups: list[str] = []
-
-    async def try_acquire(
-        self,
-        *,
-        group_id: str,
-        redis_db: int,
-        ttl_seconds: int,
-    ) -> _FakeLease | None:
-        assert redis_db >= 0
-        assert ttl_seconds > 0
-        if group_id in self.running:
-            return None
-        self.running.add(group_id)
-        return _FakeLease(self, group_id)
-
-
-@pytest.fixture(autouse=True)
-def _use_in_memory_group_lock(
-    monkeypatch: pytest.MonkeyPatch,
-) -> Any:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
-    lock = _FakeSummaryLockManager()
-    monkeypatch.setattr(exec_module, "_group_lock_manager", lock)
-    return lock
 
 
 class _FakeBot:
@@ -130,92 +86,37 @@ class _RecordingBot:
         return True
 
 
-class _FakeDshSummaryService:
-    """可信 DSH 总结服务 Fake：直接返回给定选择，记录是否被调用。"""
-
-    def __init__(self, selection: SummarySelection | None) -> None:
-        self.selection = selection
-        self.calls: list[dict[str, Any]] = []
-
-    async def generate(self, **kwargs: Any) -> Any:
-        self.calls.append(dict(kwargs))
-        return SimpleNamespace(
-            summary_text="今天的总结文字",
-            selection=self.selection,
-        )
-
-
-class _AdmissionDenyingHost:
-    """Fake host：仅驱动模型请求准入回调并模拟准入终止。"""
-
-    def __init__(self, calls: list[dict[str, Any]]) -> None:
-        self.calls = calls
-
-    async def execute(self, request: Any, callbacks: dict[str, Any]) -> Any:
-        self.calls.append({"request": request, "callbacks": callbacks})
-        decision = await callbacks["admission"](
-            SimpleNamespace(
-                name="admission",
-                data={"purpose": "conversation", "attempt": 1},
-            )
-        )
-        assert decision == {"allow": False}
-        raise AgentTaskError("agent_error")
-
-
-def _selection(
-    messages: list[HistoryMessage] | None = None,
-) -> SummarySelection:
-    return SummarySelection(
-        generation=1,
-        source="recent_group_messages",
-        matched_count=len(messages or []),
-        messages=tuple(messages or []),
-        filters={"count": 10},
-        history_fetch=None,
-    )
-
-
 def _message(seq: int = 1) -> HistoryMessage:
-    return HistoryMessage(
-        user_id="1001",
-        nickname="moe",
-        content="hello",
-        timestamp=seq,
-        message_seq=seq,
-        message_id=f"m{seq}",
-        reply_to_message_id=None,
+    return history_message(seq, nickname="moe", content="hello")
+
+
+def _executor(
+    host: ScriptedSummaryHost,
+    *,
+    lock_manager: Any = None,
+    history_fetcher: Any = None,
+    image_renderer: Any = None,
+) -> GroupSummaryExecutor:
+    return GroupSummaryExecutor(
+        host_getter=lambda: cast("Any", host),
+        lock_manager=lock_manager or FakeSummaryLockManager(),
+        name_resolver=resolve_group_name,
+        history_fetcher=history_fetcher or FakeHistoryFetcher(),
+        image_renderer=image_renderer or StubImageRenderer(),
     )
-
-
-def _build_config(**overrides: Any) -> DynamicConfigSchema:
-    defaults: dict[str, Any] = {
-        "version": "1.0",
-        "summary_enabled": True,
-        "min_summary_count": 10,
-        "max_summary_count": 200,
-        "fetch_batch_size": 50,
-        "summary_default_count": 50,
-        "summary_planning_round_limit": 1,
-        "summary_tool_scan_limit": 300,
-        "history_min_coverage_ratio": 0.8,
-        "layout_params": LayoutParamsSchema(),
-    }
-    defaults.update(overrides)
-    return DynamicConfigSchema(**defaults)  # type: ignore[call-arg]
 
 
 async def _execute(
-    bot: _FakeBot,
-    config: DynamicConfigSchema,
+    executor: GroupSummaryExecutor,
+    bot: Any,
 ) -> tuple[Any, Any]:
     try:
-        result = await execute_group_summary(
+        result = await executor.execute(
             bot=cast("Any", bot),
             group_id=GROUP_ID,
             bot_self_id="999",
             user_request="总结最近消息",
-            config=config,
+            config=build_summary_config(),
             request_trace_id="summary-admission",
             history_capability_confirmed=True,
         )
@@ -225,6 +126,10 @@ async def _execute(
         return result, None
 
 
+def _fetcher(messages: list[HistoryMessage] | None = None) -> FakeHistoryFetcher:
+    return FakeHistoryFetcher(messages=messages or [_message()])
+
+
 # ---------------------------------------------------------------------------
 # AC-1/AC-4: 获准全链路 + 群锁释放
 # ---------------------------------------------------------------------------
@@ -232,33 +137,31 @@ async def _execute(
 
 async def test_summary_admitted_pipeline_and_cleanup(
     monkeypatch: pytest.MonkeyPatch,
-    _use_in_memory_group_lock: Any,
 ) -> None:
-    """获准后渲染执行一次, 租约释放 (绿意图锁定)。"""
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
+    """获准后渲染执行一次，租约释放（绿意图锁定）。"""
     scripted = ScriptedAdjudicate("admitted")
     install_scripted_adjudicate(monkeypatch, scripted)
-    service = _FakeDshSummaryService(_selection([_message()]))
-    monkeypatch.setattr(exec_module, "_dsh_summary_service", service)
-    render_calls: list[int] = []
+    host = ScriptedSummaryHost(summary_text="今天的总结文字")
+    renderer = StubImageRenderer(pages=("page-a",))
+    lock = FakeSummaryLockManager()
+    executor = _executor(
+        host,
+        lock_manager=lock,
+        history_fetcher=_fetcher(),
+        image_renderer=renderer,
+    )
 
-    def _fake_render(**_kwargs: Any) -> SimpleNamespace:
-        render_calls.append(1)
-        return SimpleNamespace(images_base64=("page-a",), truncated=False)
-
-    monkeypatch.setattr(exec_module, "render_summary_image_pages_base64", _fake_render)
-    lock = cast("_FakeSummaryLockManager", _use_in_memory_group_lock)
-
-    result, exc = await _execute(_FakeBot(), _build_config())
+    result, exc = await _execute(executor, _FakeBot())
 
     assert exc is None
-    assert result is not None and result.image_base64 == "page-a"
-    assert render_calls == [1]
-    assert GROUP_ID in lock.released_groups
+    assert result is not None
+    assert result.image_base64 == "page-a"
+    assert result.admission_denied is False
+    assert len(renderer.calls) == 1
+    assert GROUP_ID in lock.released
     assert lock.running == set()
     assert scripted.calls != []
-    assert service.calls != []
+    assert host.requests != []
 
 
 # ---------------------------------------------------------------------------
@@ -269,7 +172,7 @@ async def test_summary_admitted_pipeline_and_cleanup(
 async def test_history_read_restricted_blocks_platform_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """summary.history_read: 平台读取前裁决, 受限时不得 get_group_msg_history。"""
+    """summary.history_read: 平台读取前裁决，受限时不得 get_group_msg_history。"""
     scripted = ScriptedAdjudicate("restricted")
     install_scripted_adjudicate(monkeypatch, scripted)
     bot = _FakeBot()
@@ -280,9 +183,43 @@ async def test_history_read_restricted_blocks_platform_read(
             group_id=GROUP_ID,
             count=10,
             batch_size=50,
+            name_resolver=resolve_group_name,
         )
 
     assert bot.history_reads == []
+    assert scripted.calls != []
+
+
+# ---------------------------------------------------------------------------
+# AC-1 anchor: 前置检查受限（能力/群锁/DSH 任务之前）
+# ---------------------------------------------------------------------------
+
+
+async def test_precheck_restricted_skips_lock_and_model_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """前置检查受限：不取群锁、不发模型请求、不渲染、不通知。"""
+    scripted = ScriptedAdjudicate("restricted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    host = ScriptedSummaryHost()
+    renderer = StubImageRenderer()
+    lock = FakeSummaryLockManager()
+    executor = _executor(
+        host,
+        lock_manager=lock,
+        history_fetcher=_fetcher(),
+        image_renderer=renderer,
+    )
+
+    result, exc = await _execute(executor, _FakeBot())
+
+    assert exc is None
+    assert result is not None
+    assert result.admission_denied is True
+    assert result.summary_text == ""
+    assert host.requests == []
+    assert lock.released == []
+    assert renderer.calls == []
     assert scripted.calls != []
 
 
@@ -291,34 +228,46 @@ async def test_history_read_restricted_blocks_platform_read(
 # ---------------------------------------------------------------------------
 
 
+class _ModelRequestDenyingHost(ScriptedSummaryHost):
+    """Fake host：仅驱动模型请求准入回调并模拟准入终止。"""
+
+    def __init__(self, scripted: ScriptedAdjudicate) -> None:
+        self.scripted = scripted
+
+        async def _sequence(callbacks: dict[str, Any]) -> None:
+            self.scripted.set_state("restricted")
+            decision = await callbacks["admission"](
+                callback_request("admission", {"purpose": "conversation", "attempt": 1})
+            )
+            assert decision == {"allow": False}
+            raise AgentTaskError("agent_error")
+
+        super().__init__(sequence=_sequence)
+
+
 async def test_model_request_admission_denied_is_normal_control_flow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """summary.dsh_model_request: 模型请求准入受限时终止且不渲染/不通知。"""
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
-    scripted = ScriptedAdjudicate("restricted")
+    scripted = ScriptedAdjudicate("admitted")
     install_scripted_adjudicate(monkeypatch, scripted)
-    service_calls: list[dict[str, Any]] = []
-    real_service = DshSummaryService(
-        host_getter=lambda: cast("Any", _AdmissionDenyingHost(service_calls)),
+    host = _ModelRequestDenyingHost(scripted)
+    renderer = StubImageRenderer()
+    executor = _executor(
+        host,
+        history_fetcher=_fetcher(),
+        image_renderer=renderer,
     )
-    monkeypatch.setattr(exec_module, "_dsh_summary_service", real_service)
-    render_calls: list[int] = []
 
-    def _fake_render(**_kwargs: Any) -> SimpleNamespace:
-        render_calls.append(1)
-        return SimpleNamespace(images_base64=("page-a",), truncated=False)
-
-    monkeypatch.setattr(exec_module, "render_summary_image_pages_base64", _fake_render)
-
-    result, exc = await _execute(_FakeBot(), _build_config())
+    result, exc = await _execute(executor, _FakeBot())
 
     assert exc is None
-    assert result is not None and result.summary_text == ""
+    assert result is not None
+    assert result.admission_denied is True
+    assert result.summary_text == ""
     assert result.image_base64 == ""
-    assert render_calls == []
-    assert service_calls != []
+    assert renderer.calls == []
+    assert host.requests != []
     assert scripted.calls != []
 
 
@@ -331,28 +280,36 @@ async def test_image_render_restricted_blocks_render(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """summary.image_render: DSH 成功后图片渲染受限则不渲染。"""
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
-    scripted = ScriptedAdjudicate("restricted")
+    scripted = ScriptedAdjudicate("admitted")
     install_scripted_adjudicate(monkeypatch, scripted)
-    monkeypatch.setattr(
-        exec_module,
-        "_dsh_summary_service",
-        _FakeDshSummaryService(_selection([_message()])),
+
+    async def _restrict_before_render(callbacks: dict[str, Any]) -> None:
+        await callbacks["admission"](
+            callback_request("admission", {"purpose": "conversation"})
+        )
+        await callbacks["summary.fetch_recent"](
+            callback_request("summary.fetch_recent", {"count": 10})
+        )
+        await callbacks["summary.final_summary"](
+            callback_request("summary.final_summary", {"content": "不得渲染"})
+        )
+        scripted.set_state("restricted")
+
+    host = ScriptedSummaryHost(sequence=_restrict_before_render)
+    renderer = StubImageRenderer()
+    executor = _executor(
+        host,
+        history_fetcher=_fetcher(),
+        image_renderer=renderer,
     )
-    render_calls: list[int] = []
 
-    def _fake_render(**_kwargs: Any) -> SimpleNamespace:
-        render_calls.append(1)
-        return SimpleNamespace(images_base64=("page-a",), truncated=False)
-
-    monkeypatch.setattr(exec_module, "render_summary_image_pages_base64", _fake_render)
-
-    result, exc = await _execute(_FakeBot(), _build_config())
+    result, exc = await _execute(executor, _FakeBot())
 
     assert exc is None
-    assert result is not None and result.summary_text == ""
-    assert render_calls == []
+    assert result is not None
+    assert result.admission_denied is True
+    assert result.summary_text == ""
+    assert renderer.calls == []
     assert scripted.calls != []
 
 
@@ -365,16 +322,10 @@ async def test_summary_denial_does_not_trigger_failure_notification(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC5: 准入拒绝不进入 GroupTaskFailureNotifier/总结失败通知与 retry。"""
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
     from komari_bot.onebot.group_failure_notify import GroupTaskFailureNotifier
 
     scripted = ScriptedAdjudicate("restricted")
     install_scripted_adjudicate(monkeypatch, scripted)
-    monkeypatch.setattr(
-        exec_module,
-        "_dsh_summary_service",
-        _FakeDshSummaryService(_selection([_message()])),
-    )
 
     async def _fail_notify(*args: Any, **kwargs: Any) -> None:
         del args, kwargs
@@ -383,10 +334,17 @@ async def test_summary_denial_does_not_trigger_failure_notification(
         )
 
     monkeypatch.setattr(GroupTaskFailureNotifier, "notify", _fail_notify)
-    result, ns_exc = await _execute(_FakeBot(), _build_config())
+    executor = _executor(
+        ScriptedSummaryHost(),
+        history_fetcher=_fetcher(),
+    )
+
+    result, ns_exc = await _execute(executor, _FakeBot())
 
     assert ns_exc is None, "准入拒绝是正常控制流: 不得以异常/失败通知收口"
-    assert result is not None and not result.image_base64
+    assert result is not None
+    assert result.admission_denied is True
+    assert not result.image_base64
     assert scripted.calls != []
 
 
@@ -443,6 +401,7 @@ def _build_output_result(
     *,
     image_base64: str,
     image_pages: tuple[str, ...],
+    admission_denied: bool = False,
 ) -> Any:
     """构造一个真实 SummaryExecutionResult（供 handler 输出 seam 使用）。"""
     from komari_bot.plugins.group_history_summary.execution_service import (
@@ -452,13 +411,14 @@ def _build_output_result(
     return SummaryExecutionResult(
         summary_text="今天的总结文字",
         filtered_message_count=5,
-        selection=_selection([_message()]),
+        selection=None,
         image_base64=image_base64,
         image_pages_base64=image_pages,
         image_truncated=False,
         filter_label="最近消息",
         time_range="08-01 00:00 - 08-02 00:00",
         history_fetch=None,
+        admission_denied=admission_denied,
     )
 
 
@@ -494,3 +454,29 @@ async def test_handler_group_output_restricted_blocks_per_send(
     assert len(scripted.calls) == 2, "per-send 门控应在每条分段前各裁决一次"
     _, intent_a = scripted.calls[0]
     assert getattr(intent_a, "value", "business") == "business"
+
+
+async def test_handler_group_output_skips_admission_denied_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """准入拒绝终态：受限群不发无正文消息，也不再逐页裁决。"""
+    from komari_bot.plugins.group_history_summary.__init__ import (
+        _send_group_summary_outputs,
+    )
+
+    scripted = ScriptedAdjudicate("admitted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    bot = _GroupSendingBot()
+    event = SimpleNamespace(group_id=int(GROUP_ID))
+    result = _build_output_result(
+        image_base64="",
+        image_pages=(),
+        admission_denied=True,
+    )
+
+    await _send_group_summary_outputs(
+        bot=cast("Any", bot), event=cast("Any", event), result=result
+    )
+
+    assert bot.sent == []
+    assert scripted.calls == []

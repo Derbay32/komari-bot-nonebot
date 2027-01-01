@@ -1,332 +1,182 @@
-"""TSK-206 总结执行入口：能力、租约、DSH 结果与渲染投影。"""
+"""TSK-206/TSK-257 群聊总结执行器：能力、租约、DSH 结果与文本/图片投影。
+
+TSK-257 起执行编排、DSH 会话驱动与单调用方文本投影合并为单一
+``GroupSummaryExecutor``；本套件只经执行器构造函数注入替身，不再改写任何私有
+模块全局变量。
+"""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 import threading
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from komari_bot.plugins.group_history_summary.admission_gate import (
-    SummaryAdmissionDeniedError,
-)
-from komari_bot.plugins.group_history_summary.config_schema import (
-    DynamicConfigSchema,
-    LayoutParamsSchema,
-)
-from komari_bot.plugins.group_history_summary.dsh_summary_service import (
-    SummaryGeneration,
-    SummaryGenerationError,
-)
+from komari_bot.agent import AgentTaskError
 from komari_bot.plugins.group_history_summary.execution_service import (
     CapabilityNotSupportedError,
+    GroupSummaryExecutor,
     SummaryBusyError,
+    SummaryGenerationError,
     SummaryServiceUnavailableError,
-    execute_group_summary,
 )
 from komari_bot.plugins.group_history_summary.group_lock import (
     GroupSummaryLockLostError,
 )
 from komari_bot.plugins.group_history_summary.history_service import (
     HistoryFetchMetadata,
-    HistoryMessage,
 )
-from komari_bot.plugins.group_history_summary.summary_candidate import SummarySelection
+from tests.group_admission.chat_admission_support import (
+    ScriptedAdjudicate,
+    install_scripted_adjudicate,
+)
+from tests.group_history_summary.summary_executor_support import (
+    BOT_ID,
+    FailingSummaryLockManager,
+    FakeHistoryFetcher,
+    FakeSummaryLease,
+    FakeSummaryLockManager,
+    ScriptedSummaryHost,
+    StubImageRenderer,
+    build_summary_config,
+    callback_request,
+    history_message,
+    resolve_group_name,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Coroutine
+
+GROUP_ID = "123"
 
 
-class _FakeSummaryLease:
-    def __init__(self, manager: _FakeSummaryLockManager, group_id: str) -> None:
-        self._manager = manager
-        self._group_id = group_id
-
-    async def run(self, operation: Any) -> Any:
-        return await operation
-
-    async def close(self) -> None:
-        self._manager.running_groups.discard(self._group_id)
-
-
-class _FakeSummaryLockManager:
-    def __init__(self) -> None:
-        self.running_groups: set[str] = set()
-
-    async def try_acquire(
-        self,
-        *,
-        group_id: str,
-        redis_db: int,
-        ttl_seconds: int,
-    ) -> _FakeSummaryLease | None:
-        assert redis_db >= 0
-        assert ttl_seconds > 0
-        if group_id in self.running_groups:
-            return None
-        self.running_groups.add(group_id)
-        return _FakeSummaryLease(self, group_id)
-
-
-class _FakeDshSummaryService:
-    def __init__(
-        self,
-        *,
-        selection: SummarySelection | None = None,
-        summary_text: str = "今天讨论了测试。",
-        error: Exception | None = None,
-        wait: asyncio.Event | None = None,
-        started: asyncio.Event | None = None,
-    ) -> None:
-        self.selection = selection
-        self.summary_text = summary_text
-        self.error = error
-        self.wait = wait
-        self.started = started
-        self.calls: list[dict[str, Any]] = []
-        self.cancelled = False
-
-    async def generate(self, **kwargs: Any) -> SummaryGeneration:
-        self.calls.append(dict(kwargs))
-        try:
-            if self.started is not None:
-                self.started.set()
-            if self.wait is not None:
-                await self.wait.wait()
-            if self.error is not None:
-                raise self.error
-        except asyncio.CancelledError:
-            self.cancelled = True
-            raise
-        return SummaryGeneration(
-            summary_text=self.summary_text,
-            selection=self.selection,
-        )
-
-
-@pytest.fixture(autouse=True)
-def _use_in_memory_group_lock(monkeypatch: pytest.MonkeyPatch) -> _FakeSummaryLockManager:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
-    lock = _FakeSummaryLockManager()
-    monkeypatch.setattr(exec_module, "_group_lock_manager", lock)
-    return lock
-
-
-@pytest.fixture(autouse=True)
-def _install_fake_dsh_service(monkeypatch: pytest.MonkeyPatch) -> _FakeDshSummaryService:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
-    service = _FakeDshSummaryService()
-    monkeypatch.setattr(exec_module, "_dsh_summary_service", service)
-    return service
-
-
-def _build_config(**overrides: Any) -> DynamicConfigSchema:
-    defaults: dict[str, Any] = {
-        "version": "1.0",
-        "summary_enabled": True,
-        "min_summary_count": 10,
-        "max_summary_count": 200,
-        "fetch_batch_size": 50,
-        "summary_default_count": 50,
-        "summary_planning_round_limit": 3,
-        "summary_tool_scan_limit": 300,
-        "history_min_coverage_ratio": 0.8,
-        "layout_params": LayoutParamsSchema(),
-    }
-    defaults.update(overrides)
-    return DynamicConfigSchema(**defaults)
-
-
-def _message(
-    *,
-    user_id: str = "1001",
-    nickname: str = "阿明",
-    content: str = "hello",
-    timestamp: int = 1,
-    message_seq: int = 1,
-) -> HistoryMessage:
-    return HistoryMessage(
-        user_id=user_id,
-        nickname=nickname,
-        content=content,
-        timestamp=timestamp,
-        message_seq=message_seq,
-        message_id=str(message_seq),
-        reply_to_message_id=None,
-    )
-
-
-def _selection(
-    messages: list[HistoryMessage],
-    *,
-    source: str = "recent_group_messages",
-    metadata: HistoryFetchMetadata | None = None,
-) -> SummarySelection:
-    return SummarySelection(
-        generation=1,
-        source=source,
-        matched_count=len(messages),
-        messages=tuple(messages),
-        filters={"count": 10},
-        history_fetch=metadata,
-    )
-
-
-async def _async_return_true(*_args: Any, **_kwargs: Any) -> bool:
+async def _supported(_bot: object) -> bool:
     return True
 
 
-async def _async_return_false(*_args: Any, **_kwargs: Any) -> bool:
+async def _unsupported(_bot: object) -> bool:
     return False
 
 
-@pytest.mark.asyncio
-async def test_capability_is_checked_before_task_creation(
-    monkeypatch: pytest.MonkeyPatch,
-    _install_fake_dsh_service: _FakeDshSummaryService,
-) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
-    monkeypatch.setattr(
-        exec_module, "check_group_history_supported", _async_return_false
+def _executor(
+    *,
+    host: ScriptedSummaryHost,
+    lock_manager: Any = None,
+    history_fetcher: Any = None,
+    image_renderer: Any = None,
+    history_capability_checker: Any = None,
+) -> GroupSummaryExecutor:
+    return GroupSummaryExecutor(
+        host_getter=lambda: cast("Any", host),
+        lock_manager=lock_manager or FakeSummaryLockManager(),
+        name_resolver=resolve_group_name,
+        history_capability_checker=history_capability_checker or _supported,
+        history_fetcher=history_fetcher or FakeHistoryFetcher(),
+        image_renderer=image_renderer or StubImageRenderer(),
     )
 
-    with pytest.raises(CapabilityNotSupportedError):
-        await execute_group_summary(
-            bot=cast("Any", SimpleNamespace()),
-            group_id="123",
-            bot_self_id="999",
-            user_request="总结",
-            config=_build_config(),
-        )
-    assert _install_fake_dsh_service.calls == []
+
+async def _run(
+    executor: GroupSummaryExecutor,
+    *,
+    group_id: str = GROUP_ID,
+    requested_count: int | None = None,
+    request_trace_id: str | None = None,
+    history_capability_confirmed: bool = False,
+) -> Any:
+    return await executor.execute(
+        bot=cast("Any", SimpleNamespace()),
+        group_id=group_id,
+        bot_self_id=BOT_ID,
+        user_request="总结",
+        config=build_summary_config(),
+        requested_count=requested_count,
+        request_trace_id=request_trace_id,
+        history_capability_confirmed=history_capability_confirmed,
+    )
 
 
 @pytest.mark.asyncio
-async def test_confirmed_capability_is_not_checked_twice(
-    monkeypatch: pytest.MonkeyPatch,
-    _install_fake_dsh_service: _FakeDshSummaryService,
-) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
+async def test_capability_is_checked_before_task_creation() -> None:
+    host = ScriptedSummaryHost()
+    executor = _executor(host=host, history_capability_checker=_unsupported)
+
+    with pytest.raises(CapabilityNotSupportedError):
+        await _run(executor)
+
+    assert host.requests == []
+
+
+@pytest.mark.asyncio
+async def test_confirmed_capability_is_not_checked_twice() -> None:
+    host = ScriptedSummaryHost()
 
     async def _fail_capability_check(_bot: object) -> bool:
         raise AssertionError
 
-    monkeypatch.setattr(
-        exec_module, "check_group_history_supported", _fail_capability_check
-    )
-    _install_fake_dsh_service.selection = _selection([])
+    executor = _executor(host=host, history_capability_checker=_fail_capability_check)
 
-    result = await execute_group_summary(
-        bot=cast("Any", SimpleNamespace()),
-        group_id="123",
-        bot_self_id="999",
-        user_request="总结",
-        config=_build_config(),
-        history_capability_confirmed=True,
-    )
+    result = await _run(executor, history_capability_confirmed=True)
 
     assert result.filtered_message_count == 0
-    assert len(_install_fake_dsh_service.calls) == 1
+    assert len(host.requests) == 1
 
 
 @pytest.mark.asyncio
-async def test_busy_group_does_not_start_a_dsh_task(
-    _install_fake_dsh_service: _FakeDshSummaryService,
-) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
-    lock = cast("_FakeSummaryLockManager", exec_module._group_lock_manager)
-    lock.running_groups.add("123")
+async def test_busy_group_does_not_start_a_dsh_task() -> None:
+    host = ScriptedSummaryHost()
+    lock = FakeSummaryLockManager()
+    lock.running.add(GROUP_ID)
+    executor = _executor(host=host, lock_manager=lock)
 
     with pytest.raises(SummaryBusyError):
-        await execute_group_summary(
-            bot=cast("Any", SimpleNamespace()),
-            group_id="123",
-            bot_self_id="999",
-            user_request="总结",
-            config=_build_config(),
-        )
-    assert _install_fake_dsh_service.calls == []
+        await _run(executor)
+
+    assert host.requests == []
 
 
 @pytest.mark.asyncio
-async def test_lock_backend_failure_is_fail_closed_before_capability(
-    monkeypatch: pytest.MonkeyPatch,
-    _install_fake_dsh_service: _FakeDshSummaryService,
-) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
+async def test_lock_backend_failure_is_fail_closed_before_capability() -> None:
+    host = ScriptedSummaryHost()
+    capability_checked: list[object] = []
 
-    class _FailingLockManager:
-        async def try_acquire(self, **_kwargs: object) -> None:
-            raise ConnectionError
-
-    capability_checked = False
-
-    async def _track_capability(_bot: object) -> bool:
-        nonlocal capability_checked
-        capability_checked = True
+    async def _track_capability(bot: object) -> bool:
+        capability_checked.append(bot)
         return True
 
-    monkeypatch.setattr(exec_module, "_group_lock_manager", _FailingLockManager())
-    monkeypatch.setattr(exec_module, "check_group_history_supported", _track_capability)
+    executor = _executor(
+        host=host,
+        lock_manager=FailingSummaryLockManager(),
+        history_capability_checker=_track_capability,
+    )
 
     with pytest.raises(SummaryServiceUnavailableError):
-        await execute_group_summary(
-            bot=cast("Any", SimpleNamespace()),
-            group_id="123",
-            bot_self_id="999",
-            user_request="总结",
-            config=_build_config(),
-        )
+        await _run(executor)
 
-    assert capability_checked is False
-    assert _install_fake_dsh_service.calls == []
+    assert capability_checked == []
+    assert host.requests == []
 
 
 @pytest.mark.asyncio
-async def test_non_empty_selection_renders_existing_output_fields(
-    monkeypatch: pytest.MonkeyPatch,
-    _install_fake_dsh_service: _FakeDshSummaryService,
-) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
+async def test_non_empty_selection_renders_existing_output_fields() -> None:
     messages = [
-        _message(user_id="1001", nickname="阿明", timestamp=100, message_seq=1),
-        _message(
-            user_id="1002",
-            nickname="小红",
-            content="world",
-            timestamp=200,
-            message_seq=2,
-        ),
+        history_message(100, content="hello"),
+        history_message(200, user_id="1002", nickname="小红", content="world"),
     ]
-    _install_fake_dsh_service.selection = _selection(messages)
-    _install_fake_dsh_service.summary_text = "今天讨论了 hello 和 world。"
-    rendered: list[dict[str, Any]] = []
-
-    def _fake_render(**kwargs: Any) -> SimpleNamespace:
-        rendered.append(dict(kwargs))
-        return SimpleNamespace(
-            images_base64=("page-a", "page-b"),
-            truncated=True,
-        )
-
-    monkeypatch.setattr(
-        exec_module, "render_summary_image_pages_base64", _fake_render
+    host = ScriptedSummaryHost(summary_text="今天讨论了 hello 和 world。")
+    renderer = StubImageRenderer(pages=("page-a", "page-b"), truncated=True)
+    fetcher = FakeHistoryFetcher(messages=messages)
+    executor = _executor(
+        host=host,
+        history_fetcher=fetcher,
+        image_renderer=renderer,
     )
 
-    result = await execute_group_summary(
-        bot=cast("Any", SimpleNamespace()),
-        group_id="456",
-        bot_self_id="999",
-        user_request="总结",
-        config=_build_config(),
-        requested_count=30,
-        request_trace_id="e2e-trace",
-    )
+    result = await _run(executor, requested_count=30, request_trace_id="e2e-trace")
 
     assert result.summary_text == "今天讨论了 hello 和 world。"
     assert result.filtered_message_count == 2
@@ -334,41 +184,24 @@ async def test_non_empty_selection_renders_existing_output_fields(
     assert result.image_base64 == "page-a"
     assert result.image_pages_base64 == ("page-a", "page-b")
     assert result.image_truncated is True
+    assert result.admission_denied is False
     assert result.selection is not None
-    assert any("今天讨论了" in line for line in rendered[0]["body_lines"])
-    assert rendered[0]["title"] == "小鞠的总结时间到！"
-    assert rendered[0]["subtitle"].startswith("recent_group_messages 2 条 | ")
-    call = _install_fake_dsh_service.calls[0]
-    assert call["request_trace_id"] == "e2e-trace"
-    assert call["config"].limits.default_count == 30
+    assert any("今天讨论了" in line for line in renderer.calls[0]["body_lines"])
+    assert renderer.calls[0]["title"] == "小鞠的总结时间到！"
+    assert renderer.calls[0]["subtitle"].startswith("recent_group_messages 2 条 | ")
+    request = host.requests[0]
+    assert request.task_id == "e2e-trace"
+    assert request.task_data["limits"]["default_count"] == 30
+    assert fetcher.calls[0]["count"] == 10
 
 
 @pytest.mark.asyncio
-async def test_empty_selection_returns_deterministic_notice_without_image(
-    monkeypatch: pytest.MonkeyPatch,
-    _install_fake_dsh_service: _FakeDshSummaryService,
-) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
+async def test_empty_selection_returns_deterministic_notice_without_image() -> None:
+    host = ScriptedSummaryHost(summary_text="空历史的模型文本")
+    renderer = StubImageRenderer()
+    executor = _executor(host=host, image_renderer=renderer)
 
-    _install_fake_dsh_service.selection = _selection([])
-    _install_fake_dsh_service.summary_text = "空历史的模型文本"
-    render_calls: list[object] = []
-
-    def _fake_render(**kwargs: Any) -> object:
-        render_calls.append(kwargs)
-        raise AssertionError("空历史不得渲染图片")
-
-    monkeypatch.setattr(
-        exec_module, "render_summary_image_pages_base64", _fake_render
-    )
-
-    result = await execute_group_summary(
-        bot=cast("Any", SimpleNamespace()),
-        group_id="789",
-        bot_self_id="999",
-        user_request="总结",
-        config=_build_config(),
-    )
+    result = await _run(executor)
 
     assert "文本记录太少" in result.summary_text
     assert result.summary_text != "空历史的模型文本"
@@ -376,16 +209,11 @@ async def test_empty_selection_returns_deterministic_notice_without_image(
     assert result.filter_label == "无"
     assert result.time_range == "无"
     assert result.image_base64 == ""
-    assert render_calls == []
+    assert renderer.calls == []
 
 
 @pytest.mark.asyncio
-async def test_allowed_partial_history_keeps_notice_metadata_and_image(
-    monkeypatch: pytest.MonkeyPatch,
-    _install_fake_dsh_service: _FakeDshSummaryService,
-) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
+async def test_allowed_partial_history_keeps_notice_metadata_and_image() -> None:
     metadata = HistoryFetchMetadata(
         status="partial",
         requested_count=50,
@@ -395,149 +223,204 @@ async def test_allowed_partial_history_keeps_notice_metadata_and_image(
         failed_batch=3,
         failure_code="history_api_error",
     )
-    _install_fake_dsh_service.selection = _selection(
-        [_message(timestamp=1, message_seq=1)],
-        metadata=metadata,
-    )
-    _install_fake_dsh_service.summary_text = "总结内容"
-    rendered_lines: list[str] = []
-
-    def _fake_render(**kwargs: Any) -> SimpleNamespace:
-        rendered_lines.extend(kwargs["body_lines"])
-        return SimpleNamespace(images_base64=("image-data",), truncated=False)
-
-    monkeypatch.setattr(
-        exec_module, "render_summary_image_pages_base64", _fake_render
+    host = ScriptedSummaryHost(summary_text="总结内容")
+    renderer = StubImageRenderer()
+    executor = _executor(
+        host=host,
+        history_fetcher=FakeHistoryFetcher(
+            messages=[history_message(1)],
+            metadata=metadata,
+        ),
+        image_renderer=renderer,
     )
 
-    result = await execute_group_summary(
-        bot=cast("Any", SimpleNamespace()),
-        group_id="partial-history-group",
-        bot_self_id="999",
-        user_request="总结",
-        config=_build_config(),
-    )
+    result = await _run(executor)
 
     assert result.history_fetch is metadata
     assert result.summary_text.startswith("⚠ 历史第 3 批读取失败")
-    assert any("约缺 10 条记录" in line for line in rendered_lines)
+    assert any("约缺 10 条记录" in line for line in renderer.calls[0]["body_lines"])
 
 
 @pytest.mark.asyncio
-async def test_image_rendering_runs_outside_event_loop_thread(
-    monkeypatch: pytest.MonkeyPatch,
-    _install_fake_dsh_service: _FakeDshSummaryService,
-) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
+async def test_complete_history_never_carries_partial_notice() -> None:
+    metadata = HistoryFetchMetadata(
+        status="complete",
+        requested_count=10,
+        retrieved_item_count=10,
+        missing_count=0,
+        completed_batches=1,
+    )
+    host = ScriptedSummaryHost(summary_text="完整历史的总结")
+    executor = _executor(
+        host=host,
+        history_fetcher=FakeHistoryFetcher(
+            messages=[history_message(1)],
+            metadata=metadata,
+        ),
+    )
 
-    _install_fake_dsh_service.selection = _selection([_message()])
-    render_thread_id = 0
+    result = await _run(executor)
 
-    def _fake_render(**_kwargs: Any) -> SimpleNamespace:
-        nonlocal render_thread_id
-        render_thread_id = threading.get_ident()
-        return SimpleNamespace(images_base64=("image-data",), truncated=False)
+    assert result.summary_text == "完整历史的总结"
+    assert "⚠" not in result.summary_text
 
-    monkeypatch.setattr(
-        exec_module, "render_summary_image_pages_base64", _fake_render
+
+@pytest.mark.asyncio
+async def test_blank_lines_are_folded_out_of_rendered_body() -> None:
+    host = ScriptedSummaryHost(summary_text="  第一行 \n\n 第二行  \n")
+    renderer = StubImageRenderer()
+    executor = _executor(
+        host=host,
+        history_fetcher=FakeHistoryFetcher(messages=[history_message(1)]),
+        image_renderer=renderer,
+    )
+
+    await _run(executor)
+
+    assert renderer.calls[0]["body_lines"] == ["第一行", "第二行"]
+
+
+@pytest.mark.asyncio
+async def test_time_range_uses_local_minute_precision_in_subtitle() -> None:
+    host = ScriptedSummaryHost(summary_text="时间范围")
+    renderer = StubImageRenderer()
+    executor = _executor(
+        host=host,
+        history_fetcher=FakeHistoryFetcher(
+            messages=[history_message(0), history_message(3600)]
+        ),
+        image_renderer=renderer,
+    )
+
+    result = await _run(executor)
+
+    pattern = r"\d{2}-\d{2} \d{2}:\d{2} - \d{2}-\d{2} \d{2}:\d{2}"
+    assert re.fullmatch(pattern, result.time_range)
+    assert renderer.calls[0]["subtitle"] == (
+        f"recent_group_messages 2 条 | {result.time_range}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_image_rendering_runs_outside_event_loop_thread() -> None:
+    host = ScriptedSummaryHost(summary_text="渲染线程")
+    observed_thread: list[int] = []
+
+    def _render(**_kwargs: Any) -> Any:
+        observed_thread.append(threading.get_ident())
+        return StubImageRenderer()()
+
+    executor = _executor(
+        host=host,
+        history_fetcher=FakeHistoryFetcher(messages=[history_message(1)]),
+        image_renderer=_render,
     )
     event_loop_thread_id = threading.get_ident()
 
-    result = await execute_group_summary(
-        bot=cast("Any", SimpleNamespace()),
-        group_id="render-thread-group",
-        bot_self_id="999",
-        user_request="总结",
-        config=_build_config(),
-    )
+    result = await _run(executor)
 
     assert result.image_base64 == "image-data"
-    assert render_thread_id != event_loop_thread_id
+    assert observed_thread[0] != event_loop_thread_id
 
 
 @pytest.mark.asyncio
-async def test_admission_denial_before_render_is_silent_normal_control_flow(
+async def test_precheck_denial_skips_capability_lock_and_dsh_task(
     monkeypatch: pytest.MonkeyPatch,
-    _install_fake_dsh_service: _FakeDshSummaryService,
 ) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
+    """前置检查受限：不探测能力、不取群锁、不创建 DSH 任务、不渲染。"""
+    install_scripted_adjudicate(monkeypatch, ScriptedAdjudicate("restricted"))
+    host = ScriptedSummaryHost()
+    lock = FakeSummaryLockManager()
+    renderer = StubImageRenderer()
+    capability_checked: list[object] = []
 
-    _install_fake_dsh_service.selection = _selection([_message()])
-    render_calls: list[object] = []
+    async def _track_capability(bot: object) -> bool:
+        capability_checked.append(bot)
+        return True
 
-    def _deny(**_kwargs: object) -> None:
-        raise SummaryAdmissionDeniedError
-
-    def _fake_render(**kwargs: Any) -> object:
-        render_calls.append(kwargs)
-        raise AssertionError("准入拒绝不得渲染")
-
-    monkeypatch.setattr(exec_module, "ensure_effect_admitted", _deny)
-    monkeypatch.setattr(
-        exec_module, "render_summary_image_pages_base64", _fake_render
+    executor = _executor(
+        host=host,
+        lock_manager=lock,
+        image_renderer=renderer,
+        history_capability_checker=_track_capability,
     )
 
-    result = await execute_group_summary(
-        bot=cast("Any", SimpleNamespace()),
-        group_id="denied-group",
-        bot_self_id="999",
-        user_request="总结",
-        config=_build_config(),
+    result = await _run(executor)
+
+    assert result.admission_denied is True
+    assert result.summary_text == ""
+    assert result.image_base64 == ""
+    assert result.selection is None
+    assert capability_checked == []
+    assert lock.running == set()
+    assert lock.released == []
+    assert host.requests == []
+    assert renderer.calls == []
+
+
+@pytest.mark.asyncio
+async def test_render_admission_denial_is_silent_normal_control_flow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """图片渲染前撤权：任务正常终止，不渲染、不发正常失败通知。"""
+    scripted = ScriptedAdjudicate("admitted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    renderer = StubImageRenderer()
+
+    async def _restrict_before_render(callbacks: dict[str, Any]) -> None:
+        await callbacks["admission"](
+            callback_request("admission", {"purpose": "conversation"})
+        )
+        await callbacks["summary.fetch_recent"](
+            callback_request("summary.fetch_recent", {"count": 10})
+        )
+        await callbacks["summary.final_summary"](
+            callback_request("summary.final_summary", {"content": "不得渲染"})
+        )
+        scripted.set_state("restricted")
+
+    executor = _executor(
+        host=ScriptedSummaryHost(sequence=_restrict_before_render),
+        history_fetcher=FakeHistoryFetcher(messages=[history_message(1)]),
+        image_renderer=renderer,
     )
 
+    result = await _run(executor)
+
+    assert result.admission_denied is True
     assert result.summary_text == ""
     assert result.filtered_message_count == 0
     assert result.selection is None
     assert result.image_base64 == ""
-    assert render_calls == []
+    assert renderer.calls == []
 
 
 @pytest.mark.asyncio
-async def test_generation_failure_propagates_without_render(
-    monkeypatch: pytest.MonkeyPatch,
-    _install_fake_dsh_service: _FakeDshSummaryService,
-) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
-    _install_fake_dsh_service.error = SummaryGenerationError("agent_error")
-    render_calls: list[object] = []
-
-    def _fake_render(**kwargs: Any) -> object:
-        render_calls.append(kwargs)
-        raise AssertionError("生成失败不得渲染")
-
-    monkeypatch.setattr(
-        exec_module, "render_summary_image_pages_base64", _fake_render
+async def test_generation_failure_propagates_without_render() -> None:
+    renderer = StubImageRenderer()
+    host = ScriptedSummaryHost(error=AgentTaskError("agent_error"))
+    executor = _executor(
+        host=host,
+        history_fetcher=FakeHistoryFetcher(messages=[history_message(1)]),
+        image_renderer=renderer,
     )
 
     with pytest.raises(SummaryGenerationError) as exc_info:
-        await execute_group_summary(
-            bot=cast("Any", SimpleNamespace()),
-            group_id="failed-group",
-            bot_self_id="999",
-            user_request="总结",
-            config=_build_config(),
-        )
+        await _run(executor)
 
     assert exc_info.value.code == "agent_error"
-    assert render_calls == []
+    assert renderer.calls == []
 
 
 @pytest.mark.asyncio
-async def test_lease_loss_cancels_dsh_task_and_releases_lock(
-    monkeypatch: pytest.MonkeyPatch,
-    _install_fake_dsh_service: _FakeDshSummaryService,
-) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
+async def test_lease_loss_cancels_dsh_task_and_releases_lock() -> None:
     started = asyncio.Event()
     never = asyncio.Event()
-    _install_fake_dsh_service.wait = never
-    _install_fake_dsh_service.started = started
+    host = ScriptedSummaryHost(wait=never, started=started)
     release_check = asyncio.Event()
 
-    class _LostLease(_FakeSummaryLease):
-        async def run(self, operation: Any) -> Any:
+    class _LostLease(FakeSummaryLease):
+        async def run[T](self, operation: Coroutine[Any, Any, T]) -> T:
             task = asyncio.create_task(operation)
             await started.wait()
             task.cancel()
@@ -549,50 +432,33 @@ async def test_lease_loss_cancels_dsh_task_and_releases_lock(
             release_check.set()
             await super().close()
 
-    class _LostLockManager(_FakeSummaryLockManager):
+    class _LostLockManager(FakeSummaryLockManager):
         async def try_acquire(self, **_kwargs: object) -> _LostLease:
             return _LostLease(self, "lost-group")
 
-    monkeypatch.setattr(exec_module, "_group_lock_manager", _LostLockManager())
+    executor = _executor(host=host, lock_manager=_LostLockManager())
 
     with pytest.raises(SummaryServiceUnavailableError):
-        await execute_group_summary(
-            bot=cast("Any", SimpleNamespace()),
-            group_id="lost-group",
-            bot_self_id="999",
-            user_request="总结",
-            config=_build_config(),
-        )
+        await _run(executor, group_id="lost-group")
 
     await release_check.wait()
-    assert _install_fake_dsh_service.cancelled is True
+    assert host.cancelled is True
 
 
 @pytest.mark.asyncio
-async def test_caller_cancellation_propagates_and_releases_lease(
-    _install_fake_dsh_service: _FakeDshSummaryService,
-) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
+async def test_caller_cancellation_propagates_and_releases_lease() -> None:
     never = asyncio.Event()
     started = asyncio.Event()
-    _install_fake_dsh_service.wait = never
-    _install_fake_dsh_service.started = started
-    lock = cast("_FakeSummaryLockManager", exec_module._group_lock_manager)
+    host = ScriptedSummaryHost(wait=never, started=started)
+    lock = FakeSummaryLockManager()
+    executor = _executor(host=host, lock_manager=lock)
 
-    task = asyncio.create_task(
-        execute_group_summary(
-            bot=cast("Any", SimpleNamespace()),
-            group_id="cancel-group",
-            bot_self_id="999",
-            user_request="总结",
-            config=_build_config(),
-        )
-    )
+    task = asyncio.create_task(_run(executor, group_id="cancel-group"))
     await started.wait()
     task.cancel()
 
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert _install_fake_dsh_service.cancelled is True
-    assert lock.running_groups == set()
+    assert host.cancelled is True
+    assert lock.running == set()
+    assert lock.released == ["cancel-group"]

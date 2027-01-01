@@ -26,21 +26,24 @@ from komari_bot.plugins.komari_decision import (
     get_decision_engine,
 )
 
-# The dependency declaration must precede history_tools' top-level import of
-# character_binding; the old planner also required it before that import.
+# The dependency declaration must precede this module's top-level import of
+# character_binding; the summary executor receives the group-scoped resolver by
+# explicit injection instead of a history_tools import-time coupling.
 require("character_binding")
+
+from komari_bot.plugins.character_binding import get_character_name
 
 from .admission_gate import effect_business_admitted
 from .config_schema import DynamicConfigSchema
 from .execution_service import (
     CapabilityNotSupportedError,
+    GroupSummaryExecutor,
     HistoryIncompleteError,
     SummaryBusyError,
+    SummaryExecutionResult,
+    SummaryGenerationError,
     SummaryServiceUnavailableError,
-    execute_group_summary,
-)
-from .execution_service import (
-    SummaryExecutionResult as SummaryExecutionResult,
+    SummaryTaskConfigError,
 )
 from .font_asset import ensure_font_asset
 from .group_lock import close_group_summary_lock_manager
@@ -69,6 +72,18 @@ config_manager = config_manager_plugin.get_config_manager(
 _context_config_manager = config_manager_plugin.get_config_manager(
     "komari_context", KomariContextConfigSchema
 )
+
+__all__ = [
+    "CapabilityNotSupportedError",
+    "GroupSummaryExecutor",
+    "HistoryIncompleteError",
+    "SummaryBusyError",
+    "SummaryExecutionResult",
+    "SummaryGenerationError",
+    "SummaryServiceUnavailableError",
+    "SummaryTaskConfigError",
+    "execute_group_summary",
+]
 
 __plugin_meta__ = PluginMetadata(
     name="group_history_summary",
@@ -132,6 +147,42 @@ def _extract_requested_count(text: str) -> int | None:
 def _stop_both_paths() -> None:
     """停止本次事件传播（总结命中/失败都不得落入普通聊天）。"""
     current_matcher.get().stop_propagation()
+
+
+async def execute_group_summary(
+    *,
+    bot: Bot,
+    group_id: str,
+    bot_self_id: str,
+    user_request: str,
+    requested_count: int | None = None,
+    request_trace_id: str | None = None,
+    history_capability_confirmed: bool = False,
+    config: DynamicConfigSchema | None = None,
+) -> SummaryExecutionResult:
+    """群聊总结顶层执行入口。
+
+    缺省不传 ``config`` 时自行读取本插件动态配置；可选覆写仅供已有配置快照的
+    调用方与测试使用。
+    """
+    effective_config = (
+        config
+        if config is not None
+        else cast("DynamicConfigSchema", config_manager.get())
+    )
+    # 历史能力/平台拉取/图片渲染使用生产默认；群内角色名解析器在这里显式注入
+    # （已 require 绑定插件），不依赖历史工具模块的导入顺序。
+    executor = GroupSummaryExecutor(name_resolver=get_character_name)
+    return await executor.execute(
+        bot=bot,
+        group_id=group_id,
+        bot_self_id=bot_self_id,
+        user_request=user_request,
+        config=effective_config,
+        requested_count=requested_count,
+        request_trace_id=request_trace_id,
+        history_capability_confirmed=history_capability_confirmed,
+    )
 
 
 async def _evaluate_summary_candidate(  # noqa: PLR0911 - 每个停止分支都是独立安全停止
@@ -324,6 +375,9 @@ async def handle_group_history_summary(  # noqa: PLR0911 - 每个门禁都是独
         logger.exception("[GroupHistorySummary] 处理总结请求失败")
         return
 
+    if result_execution.admission_denied:
+        # 准入拒绝终态：受限群保持完全静默，绝不发出无正文消息。
+        return
     await _send_group_summary_outputs(bot, event, result_execution)
 
 
@@ -338,7 +392,12 @@ async def _send_group_summary_outputs(
     bot.send 之前按目标群 BUSINESS 裁决；受限时正常丢弃该条输出，不发送、
     不通知、不复活，不影响其余已获准分段。用于（1）无图时正文文本发布，
     （2）有图时逐张图片发布。
+
+    TSK-257：准入拒绝终态直接退出，不发无正文消息。
     """
+    if result.admission_denied:
+        return
+
     if not result.image_base64:
         if effect_business_admitted(group_id=int(event.group_id)):
             await bot.send(

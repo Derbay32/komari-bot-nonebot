@@ -421,6 +421,7 @@ def _install_summary(monkeypatch: pytest.MonkeyPatch, world: _World) -> None:
             filter_label="最近消息",
             time_range="now",
             history_fetch=None,
+            admission_denied=False,
         )
 
     monkeypatch.setattr(summary_module, "check_group_history_supported", _supported)
