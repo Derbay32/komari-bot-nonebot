@@ -1,11 +1,16 @@
-"""Jev 判定引擎：输入冻结、共享调度、单次 SDK 请求与单次交接。
+"""Jev 判定引擎：输入冻结、共享调度、单次 System One 交换与单次交接。
 
 本模块是 TSK-182 的业务实现层。它只依赖冻结的纯契约
-(``komari_bot.decision.jev``)、判定自有 Redis 布局、判定仓储与官方 SDK
-请求 seam；不导入 NoneBot matcher、不写记忆模块、不发送业务回复。
+(``komari_bot.decision.jev``)、判定自有 Redis 布局、判定仓储与
+``jev_request`` 的 System One 深模块；不导入 NoneBot matcher、不写记忆模块、
+不发送业务回复。
 
-外部效果（引用补取、SDK 调用、交接、失败通知）之前一律先核对持久任务仍是
-本实例当前代数，再做同步准入裁决；裁决与持久撤销都不允许被迟到结果复活。
+外部效果（引用补取、System One 交换、交接、失败通知）之前一律先核对持久
+任务仍是本实例当前代数，再做同步准入裁决；裁决与持久撤销都不允许被迟到
+结果复活。
+
+诊断观测由 ``_evaluate_dispatch`` 显式建立并逐层传入，不依赖任何隐式上下文
+旁路。
 """
 
 from __future__ import annotations
@@ -14,7 +19,6 @@ import asyncio
 import random
 from collections import OrderedDict
 from contextlib import suppress
-from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from time import monotonic
@@ -22,16 +26,6 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from uuid import uuid4
 
 from nonebot import logger
-from typesafe_sdk import (
-    SystemOneResponse,
-    TypeSafeAPIConnectionError,
-    TypeSafeAPIError,
-    TypeSafeAPIResponseValidationError,
-    TypeSafeAPITimeoutError,
-    TypeSafeAuthenticationError,
-    TypeSafePermissionDeniedError,
-    TypeSafeRateLimitError,
-)
 
 from komari_bot.decision.jev import (
     DecisionHealthSnapshot,
@@ -49,10 +43,6 @@ from komari_bot.decision.jev import (
     ReplyChoice,
     RetentionChoice,
 )
-from komari_bot.llm.diagnostic_sanitizer import (
-    sanitize_log_value,
-    sanitize_text_field,
-)
 from komari_bot.plugins.komari_decision.repositories.decision_log_repository import (
     DecisionLogRepository,
 )
@@ -69,16 +59,10 @@ from komari_bot.plugins.komari_decision.repositories.jev_repository import (
 )
 from komari_bot.plugins.komari_decision.services.jev_input import (
     AdmissionRevokedError,
-    DecisionProtocolError,
     DecisionPseudonymizer,
-    ParsedAnswers,
-    QuestionPlan,
     ReferenceResolver,
     TaskRevokedError,
-    build_questions,
-    build_state_payload,
     judge_ordinary_message,
-    parse_answers,
 )
 from komari_bot.plugins.komari_decision.services.jev_recent import (
     DecisionRecentStore,
@@ -86,18 +70,20 @@ from komari_bot.plugins.komari_decision.services.jev_recent import (
     settle_recent_scope,
 )
 from komari_bot.plugins.komari_decision.services.jev_request import (
-    JevRequestConfigurationError,
-    JevRequestTimeoutError,
-    configured_jev_request,
+    JevExchangeFailure,
+    JevExchangeOutcome,
+    JevExchangeSuccess,
+    QuestionPlan,
+    execute_jev_request,
+    validate_jev_request_config,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     import httpx2
     from redis.asyncio import Redis
     from sqlalchemy.ext.asyncio import AsyncSession
-    from typesafe_sdk import Question
 
     from komari_bot.config.prompt_storage import PromptTemplateLoader, StoredPrompt
     from komari_bot.plugins.config_manager import ConfigSnapshot
@@ -144,28 +130,6 @@ _SILENT_REASONS: Final[frozenset[DecisionReason]] = frozenset(
 _MAX_RETAINED_RESULTS: Final = 256
 """同次分发结果的内存保留上限（超出后按最早写入淘汰，不会重新执行）。"""
 
-_OBSERVATION: Final[ContextVar[_DiagnosticObservation | None]] = ContextVar(
-    "jev_decision_observation",
-    default=None,
-)
-"""当前分发的诊断观测载体。
-
-只承载日志事实（实际请求 state/questions、真实响应、阶段耗时、引用完整性、
-入口配置/Prompt 修订）。绝不承载授权、准入裁决或业务所有权，也不得用于任何
-业务分流。
-"""
-
-
-def _current_observation() -> _DiagnosticObservation | None:
-    """返回当前分发的诊断观测（无观测时返回 ``None``，绝不隐式创建）。"""
-    return _OBSERVATION.get()
-
-
-def _observation_secrets() -> tuple[str, ...]:
-    """任务入口冻结的脱敏用凭据（任务内不变，配置变更不得暴露旧值）。"""
-    observation = _OBSERVATION.get()
-    return () if observation is None else observation.secrets()
-
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _FrozenTask:
@@ -185,9 +149,12 @@ class _FrozenTask:
 class _DiagnosticObservation:
     """一次分发的诊断观测：只承载事实，绝不参与业务判定。
 
-    由 ``_evaluate_dispatch`` 建立，经 ContextVar 在内部方法里填写实际请求
+    由 ``_evaluate_dispatch`` 建立，作为显式参数逐层传入内部方法，填写实际请求
     state/questions、真实响应、阶段耗时与引用完整性；终态业务/所有权清理
     完成后由 ``_record_observation`` 提交一次，随即释放捕获的正文。
+
+    请求正文只在 ``execute_jev_request`` 的请求边界回调里捕获：中途取消不会
+    丢失已发出的请求事实，也不需要任何隐式旁路。
 
     所有脱敏都用任务入口冻结的同一份凭据 ``api_key``：任务中途修改配置既不会
     改变本次观测的掩码，也不会把旧凭据原样暴露到日志。
@@ -228,38 +195,38 @@ class _DiagnosticObservation:
         """记录本次实际加载到的 Prompt 修订。"""
         self.prompt_revision = prompt.revision
 
-    def merge_durations(self, durations: PhaseDurations) -> None:
-        """合并实际观测到的阶段耗时（不覆盖已知值）。"""
-        self.queue_ms = _first_float(durations.queue_ms, self.queue_ms)
-        self.references_ms = _first_float(durations.references_ms, self.references_ms)
-        self.request_ms = _first_float(durations.request_ms, self.request_ms)
+    def durations(self) -> PhaseDurations:
+        """本分发实际观测到的阶段耗时（未观测到的阶段保持 ``None``）。"""
+        return PhaseDurations(
+            queue_ms=self.queue_ms,
+            references_ms=self.references_ms,
+            request_ms=self.request_ms,
+        )
 
     def mark_references_incomplete(self) -> None:
         """引用链开始补取：在取得完整摘要之前不得声称链接已完整。"""
         self.references = ReferenceSummary(complete=False)
 
-    def capture_request(
-        self, *, state: dict[str, Any], questions: dict[str, Any]
-    ) -> None:
-        """在真实请求边界记录已脱敏的实际提交 state 与问题集。"""
+    def capture_request(self, state: dict[str, Any], questions: dict[str, Any]) -> None:
+        """请求边界回调：记录已脱敏的实际提交 state 与问题集。
+
+        这是 ``execute_jev_request(on_request_prepared=...)`` 的接缝：请求一旦
+        发出（包括随后被取消），本次分发的诊断正文就已经捕获。
+        """
         self.state = state
         self.questions = questions
 
-    def note_response(self, response: SystemOneResponse) -> None:
-        """记录已成功解码的真实响应：原始 JSON/文本、状态码、模型与用量。"""
-        body, status = _raw_response_facts(response)
-        self.response = body
-        self.response_status = status
-        self.actual_model = response.model
-        self.usage = DecisionUsage(
-            input_tokens=response.usage.input_tokens,
-            output_tokens=response.usage.output_tokens,
-        )
-
-    def note_error_response(self, error: TypeSafeAPIError) -> None:
-        """失败响应证据只取 SDK 公开的 ``body`` 与 ``status``。"""
-        self.response = error.body
-        self.response_status = int(error.status)
+    def note_exchange(self, exchange: JevExchangeOutcome) -> None:
+        """记录交换边界的全部真实事实：请求投影、响应与模型/用量。"""
+        evidence = exchange.evidence
+        if evidence.state is not None:
+            self.state = evidence.state
+        if evidence.questions is not None:
+            self.questions = evidence.questions
+        self.response = evidence.response
+        self.response_status = evidence.response_status
+        self.actual_model = exchange.actual_model
+        self.usage = exchange.usage
 
     def body(self) -> dict[str, Any] | None:
         """实际正文；没有在请求边界真正提交过请求时保持 ``None``。"""
@@ -273,23 +240,21 @@ class _DiagnosticObservation:
         }
 
     def diagnostic_result(self, result: DecisionResult) -> DecisionResult:
-        """只为日志补齐确实观测到的诊断字段；分类与路由保持业务结果原样。"""
+        """补齐诊断字段；分类与路由保持业务结果原样。
+
+        观测是这些字段的唯一真源：每个阶段在真正发生时只写入一次，不再与
+        业务结果逐字段对账。
+        """
         return replace(
             result,
-            config_revision=_first_value(result.config_revision, self.config_revision),
-            prompt_revision=_first_value(result.prompt_revision, self.prompt_revision),
-            requested_model=_first_value(result.requested_model, self.requested_model),
-            actual_model=_first_value(result.actual_model, self.actual_model),
+            config_revision=self.config_revision,
+            prompt_revision=self.prompt_revision,
+            requested_model=self.requested_model,
+            actual_model=self.actual_model,
             references=self.references
             if self.references is not None
             else result.references,
-            durations=PhaseDurations(
-                queue_ms=_first_value(result.durations.queue_ms, self.queue_ms),
-                references_ms=_first_value(
-                    result.durations.references_ms, self.references_ms
-                ),
-                request_ms=_first_value(result.durations.request_ms, self.request_ms),
-            ),
+            durations=self.durations(),
             usage=self.usage if self.usage is not None else result.usage,
         )
 
@@ -331,17 +296,6 @@ class _OwnedDispatch:
 
 class _DecisionInputUnavailableError(RuntimeError):
     """判定输入窗口不可用（Redis 边界失败）。"""
-
-
-class _ModelFailureError(RuntimeError):
-    """SDK/配置/协议失败的内部封闭原因码载体。"""
-
-    def __init__(
-        self, reason: DecisionReason, *, counts_as_request: bool = True
-    ) -> None:
-        super().__init__(reason)
-        self.reason: DecisionReason = reason
-        self.counts_as_request = counts_as_request
 
 
 class JevDecisionEngine:
@@ -605,13 +559,9 @@ class JevDecisionEngine:
             config_revision=None if frozen is None else frozen.revision,
             requested_model=None if frozen is None else frozen.model,
         )
-        token = _OBSERVATION.set(observation)
-        try:
-            result = await self._business_outcome(
-                request, decision_id, frozen, started, owned, observation
-            )
-        finally:
-            _OBSERVATION.reset(token)
+        result = await self._business_outcome(
+            request, decision_id, frozen, started, owned, observation
+        )
         # 单次观测边界：业务与所有权清理已全部结束，只写一条日志。
         await self._record_observation(observation, result)
         return result
@@ -627,7 +577,9 @@ class JevDecisionEngine:
     ) -> DecisionResult:
         """执行业务主体，并只在取消/未预期失败时做各自的一次性收尾。"""
         try:
-            return await self._run_dispatch(request, decision_id, frozen, started)
+            return await self._run_dispatch(
+                request, decision_id, frozen, started, observation
+            )
         except asyncio.CancelledError:
             # 持有清理任务并等待真正完成；shield 本身不能阻止外层重复取消。
             if owned is not None:
@@ -805,16 +757,19 @@ class JevDecisionEngine:
         decision_id: str,
         frozen: _FrozenTask | None,
         started: float,
+        observation: _DiagnosticObservation,
     ) -> DecisionResult:
         if not self._repository.ready or self._lease_lost:
             return _terminal_result(
                 "failed", "storage_unavailable", decision_id=decision_id
             )
-        prepared = await self._prepare_dispatch(request, decision_id, frozen)
+        prepared = await self._prepare_dispatch(
+            request, decision_id, frozen, observation
+        )
         if prepared.early is not None:
             return prepared.early
         early, queue_ms, reference_deadline = await self._await_slot(
-            request, decision_id, prepared
+            request, decision_id, prepared, observation
         )
         if early is not None:
             return early
@@ -825,6 +780,7 @@ class JevDecisionEngine:
             decision_id=decision_id,
             prepared=prepared,
             queue_ms=queue_ms,
+            observation=observation,
         )
 
     async def _prepare_dispatch(
@@ -832,12 +788,11 @@ class JevDecisionEngine:
         request: DecisionRequest,
         decision_id: str,
         frozen: _FrozenTask | None,
+        observation: _DiagnosticObservation,
     ) -> _Prepared:
         """确定路径、冻结输入并写入持久身份（早退结果放在 ``early``）。"""
         path = self._resolve_path(request, frozen)
-        observation = _current_observation()
-        if observation is not None:
-            observation.note_path(path)
+        observation.note_path(path)
         reservation, predecessors = await self._reserve(
             request, path, frozen, decision_id
         )
@@ -845,7 +800,7 @@ class JevDecisionEngine:
         if early is not None:
             return _Prepared(early=early)
         prompt = await self._load_prompt() if path.needs_prompt else None
-        if prompt is not None and observation is not None:
+        if prompt is not None:
             observation.note_prompt(prompt)
         if path.needs_prompt and prompt is None:
             await self._repository.finalize(
@@ -1027,6 +982,7 @@ class JevDecisionEngine:
         request: DecisionRequest,
         decision_id: str,
         prepared: _Prepared,
+        observation: _DiagnosticObservation,
     ) -> tuple[DecisionResult | None, float | None, float | None]:
         """等待执行名额；取得名额返回 None，否则返回终态结果。"""
         row_id = prepared.reservation.row_id
@@ -1049,9 +1005,7 @@ class JevDecisionEngine:
                 "queue_timeout", summary_candidate=request.summary_candidate
             ),
         )
-        observation = _current_observation()
-        if observation is not None:
-            observation.queue_ms = grant.queue_ms
+        observation.queue_ms = grant.queue_ms
         if not grant.granted:
             return (
                 await self._slot_failed(
@@ -1178,8 +1132,9 @@ class JevDecisionEngine:
         decision_id: str,
         prepared: _Prepared,
         queue_ms: float | None,
+        observation: _DiagnosticObservation,
     ) -> DecisionResult:
-        """冻结引用链 → 一次 SDK 请求 → 单次完成。"""
+        """冻结引用链 → 一次 System One 交换 → 单次完成。"""
         frozen = prepared.frozen
         prompt = prepared.prompt
         if frozen is None or prompt is None or self._pseudonymizer is None:
@@ -1195,6 +1150,7 @@ class JevDecisionEngine:
             decision_id=decision_id,
             prepared=prepared,
             queue_ms=queue_ms,
+            observation=observation,
         )
         if outcome.early is not None:
             return outcome.early
@@ -1220,18 +1176,17 @@ class JevDecisionEngine:
         decision_id: str,
         prepared: _Prepared,
         queue_ms: float | None,
+        observation: _DiagnosticObservation,
     ) -> _Exchange:
-        """执行引用补取与 SDK 请求（含请求内的应用级校验）。"""
+        """执行引用补取与一次 System One 交换（含应用级答案校验）。"""
         frozen = prepared.frozen
         prompt = prepared.prompt
         assert frozen is not None
         assert prompt is not None
         assert self._pseudonymizer is not None
         plan = prepared.path.question_plan
-        observation = _current_observation()
-        if observation is not None:
-            # 引用链一旦开始补取，未取得完整摘要前不得声称链接已完整。
-            observation.mark_references_incomplete()
+        # 引用链一旦开始补取，未取得完整摘要前不得声称链接已完整。
+        observation.mark_references_incomplete()
         assert prepared.reference_deadline is not None
         reference_started = monotonic()
         references: ReferenceSummary | None = None
@@ -1253,38 +1208,57 @@ class JevDecisionEngine:
             )
             references = frozen_input.references
             references_ms = (monotonic() - reference_started) * 1000.0
-            if observation is not None:
-                observation.references = frozen_input.references
-            # Prompt 快照不改写：只把实际提交的十一个文本段落按文本字段脱敏。
-            sanitized_prompt = _sanitized_prompt_data(
-                prompt.prompt_data, known_secrets=_observation_secrets()
-            )
-            state = build_state_payload(
-                frozen_input.state, prompt_data=sanitized_prompt
-            )
-            questions = build_questions(plan, prompt_data=sanitized_prompt)
+            observation.references = frozen_input.references
+            observation.references_ms = references_ms
             await self._require_current(request, decision_id)
             request_started = monotonic()
-            response, parsed = await self._call_model(
+            # 请求体在深模块内组装与脱敏；同一份脱敏投影经回调进入诊断正文。
+            exchange = await execute_jev_request(
                 config=frozen.config,
-                state=state,
-                questions=questions,
+                conversation_state=frozen_input.state,
+                prompt_data=prompt.prompt_data,
                 plan=plan,
+                known_secrets=observation.secrets(),
+                transport=(
+                    None
+                    if self._transport_factory is None
+                    else self._transport_factory()
+                ),
+                on_request_prepared=observation.capture_request,
             )
-            # 上游成功已经发生；后续撤权或业务落库失败不能抹掉调用证据。
-            self._observe_request(success=True, reason=None)
-            durations = PhaseDurations(
-                queue_ms=queue_ms,
-                references_ms=references_ms,
-                request_ms=(monotonic() - request_started) * 1000.0,
-            )
-            if observation is not None:
-                observation.merge_durations(durations)
-            await self._require_current(request, decision_id)
+            observation.note_exchange(exchange)
+            match exchange:
+                case JevExchangeSuccess():
+                    # 上游成功已经发生；后续撤权或业务落库失败不能抹掉调用证据。
+                    self._observe_request(success=True, reason=None)
+                    observation.request_ms = (monotonic() - request_started) * 1000.0
+                    await self._require_current(request, decision_id)
+                    return _Exchange(
+                        success=exchange,
+                        references=frozen_input.references,
+                        durations=observation.durations(),
+                    )
+                case JevExchangeFailure():
+                    if exchange.counts_as_request:
+                        self._observe_request(
+                            success=False, reason=exchange.reason_code
+                        )
+                        # 只有真正开始过上游交换才记录请求阶段耗时。
+                        observation.request_ms = (
+                            monotonic() - request_started
+                        ) * 1000.0
+                    return _Exchange(
+                        failure=exchange,
+                        references=frozen_input.references,
+                        durations=observation.durations(),
+                    )
+                case _:
+                    msg = "System One 交换结果不是成功或失败"
+                    raise RuntimeError(msg)
         except (AdmissionRevokedError, TaskRevokedError) as exc:
+            # 撤权发生在引用阶段或请求阶段：引用耗时已观测就保留，业务结果不变。
+            observation.references_ms = references_ms
             durations = PhaseDurations(queue_ms=queue_ms, references_ms=references_ms)
-            if observation is not None:
-                observation.merge_durations(durations)
             return _Exchange(
                 early=await self._revoked_result(
                     request,
@@ -1295,50 +1269,14 @@ class JevDecisionEngine:
                 )
             )
         except asyncio.CancelledError:
-            if observation is not None:
-                observation.merge_durations(
-                    PhaseDurations(
-                        queue_ms=queue_ms,
-                        references_ms=(
-                            (monotonic() - reference_started) * 1000.0
-                            if references is None
-                            else references_ms
-                        ),
-                        request_ms=(
-                            None
-                            if request_started is None
-                            else (monotonic() - request_started) * 1000.0
-                        ),
-                    )
-                )
+            observation.references_ms = (
+                (monotonic() - reference_started) * 1000.0
+                if references is None
+                else references_ms
+            )
+            if request_started is not None:
+                observation.request_ms = (monotonic() - request_started) * 1000.0
             raise
-        except _ModelFailureError as failure:
-            if failure.counts_as_request:
-                self._observe_request(success=False, reason=failure.reason)
-            # 只有真正开始过上游交换才记录请求阶段耗时；配置拒绝保持无证据。
-            request_ms = (
-                None
-                if request_started is None or not failure.counts_as_request
-                else (monotonic() - request_started) * 1000.0
-            )
-            durations = PhaseDurations(
-                queue_ms=queue_ms,
-                references_ms=references_ms,
-                request_ms=request_ms,
-            )
-            if observation is not None:
-                observation.merge_durations(durations)
-            return _Exchange(
-                failure=failure,
-                references=references or ReferenceSummary(),
-                durations=durations,
-            )
-        return _Exchange(
-            response=response,
-            parsed=parsed,
-            references=frozen_input.references,
-            durations=durations,
-        )
 
     async def _failure_outcome(
         self,
@@ -1358,10 +1296,10 @@ class JevDecisionEngine:
             dispatch_id=request.dispatch_id,
             effect_check=lambda: self._completion_admitted(request),
             status=STATE_FAILED,
-            reason_code=failure.reason,
+            reason_code=failure.reason_code,
             business_route="none",
             notification_eligible=self._notification_eligible(
-                failure.reason, summary_candidate=request.summary_candidate
+                failure.reason_code, summary_candidate=request.summary_candidate
             ),
             recent_retained=None,
         )
@@ -1370,7 +1308,7 @@ class JevDecisionEngine:
             return self._cancelled_result(request, decision_id)
         return _terminal_result(
             "failed",
-            failure.reason,
+            failure.reason_code,
             decision_id=decision_id,
             durations=outcome.durations,
             references=outcome.references,
@@ -1390,19 +1328,16 @@ class JevDecisionEngine:
         """组合结果、写入终态（含允许路由）并定案输入窗口。"""
         frozen = prepared.frozen
         prompt = prepared.prompt
-        response = outcome.response
-        parsed = outcome.parsed
+        success = outcome.success
         assert frozen is not None
         assert prompt is not None
-        assert response is not None
-        assert parsed is not None
+        assert success is not None
         result = self._compose(
             decision_id=decision_id,
             path=prepared.path,
             frozen=frozen,
             prompt=prompt,
-            parsed=parsed,
-            response=response,
+            success=success,
             durations=outcome.durations,
             references=outcome.references,
         )
@@ -1440,11 +1375,11 @@ class JevDecisionEngine:
         path: _Path,
         frozen: _FrozenTask,
         prompt: StoredPrompt,
-        parsed: ParsedAnswers,
-        response: SystemOneResponse,
+        success: JevExchangeSuccess,
         durations: PhaseDurations,
         references: ReferenceSummary,
     ) -> DecisionResult:
+        parsed = success.answers
         base: dict[str, Any] = {
             "decision_id": decision_id,
             "reply_choice": parsed.reply,
@@ -1452,14 +1387,11 @@ class JevDecisionEngine:
             "summary_probability": parsed.summary,
             "references": references,
             "durations": durations,
-            "usage": DecisionUsage(
-                input_tokens=response.usage.input_tokens,
-                output_tokens=response.usage.output_tokens,
-            ),
+            "usage": success.usage,
             "config_revision": frozen.revision,
             "prompt_revision": prompt.revision,
             "requested_model": frozen.model,
-            "actual_model": response.model,
+            "actual_model": success.actual_model,
         }
         if path.kind == "platform_summary":
             return self._compose_platform_summary(base=base, summary=parsed.summary)
@@ -1477,7 +1409,7 @@ class JevDecisionEngine:
     ) -> DecisionResult:
         if summary is None:
             msg = "平台召唤的总结候选缺少 Noul"
-            raise DecisionProtocolError(msg)
+            raise RuntimeError(msg)
         if summary > SUMMARY_THRESHOLD:
             return DecisionResult(
                 status="success",
@@ -1511,7 +1443,7 @@ class JevDecisionEngine:
     ) -> DecisionResult:
         if reply_choice is None or retention_choice is None:
             msg = "普通判定缺少 Choice 答案"
-            raise DecisionProtocolError(msg)
+            raise RuntimeError(msg)
         if (
             path.kind == "full_summary"
             and summary is not None
@@ -1758,9 +1690,8 @@ class JevDecisionEngine:
                 "storage_unavailable" if self._ownership_attempted else "initializing",
             )
             return
-        problem = _request_configuration_problem(value)
-        if problem is not None:
-            self._set_runtime("failed", problem)
+        if validate_jev_request_config(value) is not None:
+            self._set_runtime("failed", "configuration_invalid")
             return
         if await self._load_prompt() is None:
             self._set_runtime("failed", "prompt_unavailable")
@@ -1809,67 +1740,6 @@ class JevDecisionEngine:
         return summary_candidate and reason in _SUMMARY_NOTIFICATION_REASONS
 
     # ------------------------------ SDK 请求 ------------------------------
-
-    async def _call_model(
-        self,
-        *,
-        config: KomariDecisionConfigSchema,
-        state: Mapping[str, Any],
-        questions: Mapping[str, Question],
-        plan: QuestionPlan,
-    ) -> tuple[SystemOneResponse, ParsedAnswers]:
-        """在请求总截止内完成调用**与**应用级答案校验。"""
-        transport = (
-            None if self._transport_factory is None else self._transport_factory()
-        )
-        observation = _current_observation()
-        secrets = _observation_secrets()
-        try:
-            async with configured_jev_request(config, transport=transport) as client:
-                # 真实请求边界：先按冻结凭据脱敏，再把同一份对象交给 SDK 与正文日志。
-                supplied_state = _request_state(state, known_secrets=secrets)
-                supplied_questions = _request_questions(
-                    questions, known_secrets=secrets
-                )
-                if observation is not None:
-                    observation.capture_request(
-                        state=supplied_state, questions=supplied_questions
-                    )
-                response = await client.system_one(
-                    state=supplied_state, questions=questions
-                )
-                # 在应用级校验之前保留真实响应体与状态码（未知字段只在正文里）。
-                if observation is not None:
-                    observation.note_response(response)
-                parsed = parse_answers(response, plan)
-        except DecisionProtocolError as exc:
-            raise _ModelFailureError("protocol_error") from exc
-        except JevRequestConfigurationError as exc:
-            # 在创建客户端前被拒：不是上游请求失败。
-            raise _ModelFailureError(
-                "configuration_invalid", counts_as_request=False
-            ) from exc
-        except JevRequestTimeoutError as exc:
-            raise _ModelFailureError("request_timeout") from exc
-        except TypeSafeAPITimeoutError as exc:
-            raise _ModelFailureError("request_timeout") from exc
-        except (TypeSafeAuthenticationError, TypeSafePermissionDeniedError) as exc:
-            _note_error_response(observation, exc)
-            raise _ModelFailureError("authentication_error") from exc
-        except TypeSafeRateLimitError as exc:
-            _note_error_response(observation, exc)
-            raise _ModelFailureError("rate_limited") from exc
-        except TypeSafeAPIConnectionError as exc:
-            raise _ModelFailureError("network_error") from exc
-        except TypeSafeAPIResponseValidationError as exc:
-            _note_error_response(observation, exc)
-            raise _ModelFailureError("protocol_error") from exc
-        except TypeSafeAPIError as exc:
-            _note_error_response(observation, exc)
-            raise _ModelFailureError("provider_error") from exc
-        except TimeoutError as exc:
-            raise _ModelFailureError("request_timeout") from exc
-        return response, parsed
 
     # ------------------------------ 守卫与观察 ------------------------------
 
@@ -2102,82 +1972,6 @@ def _input_failure_plan(plan: ReservePlan, request: DecisionRequest) -> ReserveP
     )
 
 
-def _first_value[ValueT](
-    preferred: ValueT | None, fallback: ValueT | None
-) -> ValueT | None:
-    """取已知值（首选显式事实，其次观测事实）。"""
-    return preferred if preferred is not None else fallback
-
-
-def _first_float(preferred: float | None, fallback: float | None) -> float | None:
-    """阶段耗时的取值顺序：先用显式测量值，再用观测到的值。"""
-    return preferred if preferred is not None else fallback
-
-
-def _sanitized_prompt_data(
-    prompt_data: Mapping[str, str], *, known_secrets: tuple[str, ...]
-) -> dict[str, str]:
-    """十一个可编辑 Prompt 段落按文本字段脱敏，固定问题定义不经这里。
-
-    Prompt 快照本身（以及其中的正文）不被改写；整段媒体载荷换成固定占位符，
-    但仍保留同名问题，不因一段媒体而丢掉整个必需问题。
-    """
-    return {
-        name: sanitize_text_field(value, key=name, known_secrets=known_secrets)
-        for name, value in prompt_data.items()
-    }
-
-
-def _request_state(
-    state: Mapping[str, Any], *, known_secrets: tuple[str, ...]
-) -> dict[str, Any]:
-    """实际提交的 state：按冻结凭据与媒体边界脱敏后的同构对象。"""
-    projected = sanitize_log_value(state, known_secrets=known_secrets)
-    if not isinstance(projected, dict):
-        msg = "判定 state 的脱敏投影不是 JSON 对象"
-        raise DecisionProtocolError(msg)
-    return projected
-
-
-def _request_questions(
-    questions: Mapping[str, Question], *, known_secrets: tuple[str, ...]
-) -> dict[str, Any]:
-    """实际提交的问题集：用 SDK 公开序列化得到与请求体一致的 JSON 形状。"""
-    payload: dict[str, Any] = {}
-    for name, question in questions.items():
-        model_dump = getattr(question, "model_dump", None)
-        raw = model_dump(mode="json") if callable(model_dump) else question
-        projected = sanitize_log_value(raw, key=name, known_secrets=known_secrets)
-        if not isinstance(projected, dict):
-            msg = "判定问题的脱敏投影不是 JSON 对象"
-            raise DecisionProtocolError(msg)
-        payload[name] = projected
-    return payload
-
-
-def _raw_response_facts(
-    response: SystemOneResponse,
-) -> tuple[Any, int | None]:
-    """从 SDK 公共属性取真实 HTTP 响应正文与状态码（不序列化异常/头/地址）。"""
-    try:
-        raw = response.raw_http_response
-    except Exception:  # 无原始响应时明确保持未知
-        return None, None
-    status = int(raw.status_code)
-    try:
-        return raw.json(), status
-    except ValueError:
-        return raw.text, status
-
-
-def _note_error_response(
-    observation: _DiagnosticObservation | None, error: TypeSafeAPIError
-) -> None:
-    """失败响应证据只取 SDK 公开的 body/status（网络/超时无响应时保持空）。"""
-    if observation is not None:
-        observation.note_error_response(error)
-
-
 async def _complete_owned(task: asyncio.Task[Any]) -> None:
     """等待一个自有任务真正结束；期间的取消延后给调用方处理。"""
     while not task.done():
@@ -2243,12 +2037,11 @@ class _Prepared:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _Exchange:
-    """一次「引用补取 + SDK 请求」的结果三元组。"""
+    """一次「引用补取 + System One 交换」的结果。"""
 
     early: DecisionResult | None = None
-    failure: _ModelFailureError | None = None
-    response: SystemOneResponse | None = None
-    parsed: ParsedAnswers | None = None
+    failure: JevExchangeFailure | None = None
+    success: JevExchangeSuccess | None = None
     references: ReferenceSummary = field(default_factory=ReferenceSummary)
     durations: PhaseDurations = field(default_factory=PhaseDurations)
 
@@ -2344,35 +2137,6 @@ def _retention_flags(
 ) -> tuple[bool | None, bool | None]:
     """按 3x2 矩阵把原始分类映射为保留/记忆候选资格。"""
     return _RETENTION_MATRIX.get((reply_value, retention_value), (None, None))
-
-
-def _request_configuration_problem(
-    value: KomariDecisionConfigSchema,
-) -> DecisionReason | None:
-    """就绪检查：用公开归一化器确认请求配置齐全（不发请求）。"""
-    from komari_bot.plugins.komari_decision.config_schema import (
-        normalize_jev_api_key,
-        normalize_jev_base_url,
-        normalize_jev_model,
-        normalize_jev_timeout_seconds,
-    )
-
-    try:
-        base_url = normalize_jev_base_url(value.jev_base_url)
-        api_key = normalize_jev_api_key(value.jev_api_key)
-        model = normalize_jev_model(value.jev_model)
-        normalize_jev_timeout_seconds(
-            value.jev_http_timeout_seconds, field_name="jev_http_timeout_seconds"
-        )
-        normalize_jev_timeout_seconds(
-            value.jev_request_timeout_seconds,
-            field_name="jev_request_timeout_seconds",
-        )
-    except ValueError:
-        return "configuration_invalid"
-    if not (base_url and api_key and model):
-        return "configuration_invalid"
-    return None
 
 
 def _coerce_reason(
