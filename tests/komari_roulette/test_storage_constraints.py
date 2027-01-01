@@ -13,16 +13,17 @@ from sqlalchemy.exc import IntegrityError
 from komari_bot.plugins.komari_roulette.mapper import game_state_to_snapshot
 from komari_bot.plugins.komari_roulette.storage import PostgresRouletteStorage
 from tests.komari_roulette.storage_support import (
-    POSTGRES_URL,
-    SQLALCHEMY_URL,
     clear_scope,
     group_for,
     open_session,
-    same_database,
     scope,
     waiting_state,
 )
-from tests.pg_support import reset_shared_orm_engine
+from tests.pg_support import (
+    POSTGRES_URL,
+    require_postgres,
+    reset_shared_orm_engine,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -41,8 +42,7 @@ pytestmark = [
 
 @pytest.fixture
 async def db_scope() -> AsyncIterator[tuple[str, str, GroupRef]]:
-    if not same_database(POSTGRES_URL, SQLALCHEMY_URL):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 SQLALCHEMY_DATABASE_URL 不一致")
+    require_postgres()
     app_id, group_openid = scope("constraints")
     group = group_for(app_id, group_openid)
     await reset_shared_orm_engine()

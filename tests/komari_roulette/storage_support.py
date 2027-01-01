@@ -6,7 +6,6 @@ import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
 from uuid import uuid4
 
 from komari_bot.plugins.komari_roulette.domain import (
@@ -25,24 +24,10 @@ if TYPE_CHECKING:
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
-SQLALCHEMY_URL = os.getenv("SQLALCHEMY_DATABASE_URL", "")
 REDIS_URL = os.getenv("KOMARI_TEST_REDIS_URL", "")
 
 START = datetime(2026, 9, 8, 12, 0, tzinfo=UTC)
 TURN = timedelta(minutes=15)
-
-
-def same_database(left: str, right: str) -> bool:
-    """Compare the database target while ignoring driver scheme differences."""
-
-    left_parsed = urlparse(left.replace("postgresql+asyncpg://", "postgresql://"))
-    right_parsed = urlparse(right.replace("postgresql+asyncpg://", "postgresql://"))
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
 
 
 def scope(tag: str = "game") -> tuple[str, str]:

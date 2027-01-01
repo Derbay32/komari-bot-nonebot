@@ -503,14 +503,10 @@ async def test_stop_never_disposes_shared_orm_engine(
     from nonebot import require
 
     require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
 
-    probe_session = orm_module.get_session()
-    try:
-        assert await probe_session.scalar(text("SELECT 1")) == 1
-    finally:
-        await probe_session.close()
-    shared_engine = getattr(orm_module, "_engines", {}).get("")
+    from komari_bot.db.orm_connection import get_shared_orm_engine
+
+    shared_engine = await get_shared_orm_engine()
     assert isinstance(shared_engine, AsyncEngine)
 
     await delete_roulette_config(harness.engine)

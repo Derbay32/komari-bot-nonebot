@@ -12,10 +12,7 @@ opt-in 开关，且其库地址必须与 nonebot 配置一致并已应用迁移
 
 from __future__ import annotations
 
-import os
 import threading
-from contextlib import suppress
-from urllib.parse import urlparse
 
 import pytest
 from sqlalchemy import delete
@@ -23,49 +20,13 @@ from sqlalchemy import delete
 from komari_bot.config import prompt_storage as storage_module
 from komari_bot.config.prompt_storage import PromptStorage
 from komari_bot.plugins.komari_decision.prompt_schema import KomariDecisionPromptSchema
-
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
+from tests.pg_support import (
+    POSTGRES_URL,
+    require_postgres,
+    reset_shared_orm_engine,
+)
 
 RESOURCE_ID = "komari_decision"
-
-
-def _configured_database_url() -> str:
-    from nonebot import get_driver
-
-    return str(
-        getattr(get_driver().config, "sqlalchemy_database_url", "") or ""
-    )
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
-async def _reset_shared_orm_engine() -> None:
-    """清空 nonebot-plugin-orm 共享引擎的连接池。
-
-    pytest-asyncio 为每个测试创建独立事件循环，而 nonebot-plugin-orm 的
-    引擎整个测试会话共享：上一个测试遗留的 asyncpg 连接绑定在已关闭的
-    事件循环上，复用会触发 "another operation is in progress"。这里显式
-    dispose，保证本测试与后续测试都在各自事件循环上重建连接。
-    """
-    from nonebot import require
-
-    require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
-
-    engines = getattr(orm_module, "_engines", None)
-    if not engines:
-        return
-    for engine in list(engines.values()):
-        with suppress(Exception):
-            await engine.dispose()
 
 
 async def _reset_table() -> None:
@@ -102,17 +63,14 @@ def _prompt_data(**overrides: str) -> dict[str, str]:
 )
 @pytest.mark.asyncio
 async def test_prompt_field_cas_between_storage_instances() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     first = PromptStorage()
     second = PromptStorage()
     local_changes = threading.Event()
     second.register_invalidator(RESOURCE_ID, local_changes.set)
 
     try:
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
         await _reset_table()
 
         assert await first.fetch_async(RESOURCE_ID) is None
@@ -179,4 +137,4 @@ async def test_prompt_field_cas_between_storage_instances() -> None:
         first.close()
         second.close()
         await _reset_table()
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()

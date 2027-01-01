@@ -10,9 +10,6 @@ opt-in 开关，且库地址必须与 nonebot 配置的 ``sqlalchemy_database_ur
 from __future__ import annotations
 
 import asyncio
-import os
-from contextlib import suppress
-from urllib.parse import urlparse
 
 import httpx
 import pytest
@@ -29,41 +26,14 @@ from komari_bot.plugins.komari_management.config_api import (
 from komari_bot.plugins.komari_management.managed_resources import (
     ManagedConfigResource,
 )
+from tests.pg_support import (
+    POSTGRES_URL,
+    require_postgres,
+    reset_shared_orm_engine,
+)
 
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
 _OPERATOR_TOKEN = "pg-strict-cas-operator-token-01"
 _PLUGINS = ("komari_search", "group_history_summary")
-
-
-def _configured_database_url() -> str:
-    from nonebot import get_driver
-
-    return str(getattr(get_driver().config, "sqlalchemy_database_url", "") or "")
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
-async def _reset_shared_orm_engine() -> None:
-    """清空 nonebot-plugin-orm 共享引擎连接池（每个测试独立事件循环）。"""
-    from nonebot import require
-
-    require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
-
-    engines = getattr(orm_module, "_engines", None)
-    if not engines:
-        return
-    for engine in list(engines.values()):
-        with suppress(Exception):
-            await engine.dispose()
 
 
 async def _reset_tables() -> None:
@@ -96,14 +66,11 @@ def _headers(*, reason: str | None = None, request_id: str | None = None, if_mat
 )
 @pytest.mark.asyncio
 async def test_config_api_strict_cas_end_to_end_over_real_postgres() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
 
     loop = asyncio.get_running_loop()
     await storage_module.close_config_storage_if_created()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
 
     search_schema = ensure_typed_config_model("komari_search")
     summary_schema = ensure_typed_config_model("group_history_summary")
@@ -295,4 +262,4 @@ async def test_config_api_strict_cas_end_to_end_over_real_postgres() -> None:
     finally:
         await storage_module.close_config_storage_if_created()
         await _reset_tables()
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()

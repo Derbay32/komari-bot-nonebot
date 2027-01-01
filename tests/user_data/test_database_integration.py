@@ -8,10 +8,7 @@ set 的 before 语义与边界值、adjust 的钳制与并发串行化、总用�
 from __future__ import annotations
 
 import asyncio
-import os
-from contextlib import suppress
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
 from uuid import uuid4
 
 import pytest
@@ -24,38 +21,11 @@ from komari_bot.plugins.user_data.orm_models import UserFavorabilityRow
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
-
-
-def _configured_database_url() -> str:
-    from nonebot import get_driver
-
-    return str(getattr(get_driver().config, "sqlalchemy_database_url", "") or "")
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
-async def _reset_shared_orm_engine() -> None:
-    """清空 nonebot-plugin-orm 共享引擎连接池（每个测试独立事件循环）。"""
-    from nonebot import require
-
-    require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
-
-    engines = getattr(orm_module, "_engines", None)
-    if not engines:
-        return
-    for engine in list(engines.values()):
-        with suppress(Exception):
-            await engine.dispose()
+from tests.pg_support import (
+    POSTGRES_URL,
+    require_postgres,
+    reset_shared_orm_engine,
+)
 
 
 def _open_session() -> "AsyncSession":
@@ -116,12 +86,9 @@ async def _fetch_score(user_id: str) -> int:
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_get_creates_initial_row_on_first_read() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     try:
         database = _build_db(initial_favorability=100)
         await database.initialize()
@@ -134,18 +101,15 @@ async def test_get_creates_initial_row_on_first_read() -> None:
         assert await _fetch_score(user_id) == 100
     finally:
         await _cleanup([user_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_get_returns_stored_value_without_overwriting() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     await _insert_rows([UserFavorabilityRow(user_id=user_id, favorability=250)])
     try:
         database = _build_db(initial_favorability=0)
@@ -158,18 +122,15 @@ async def test_get_returns_stored_value_without_overwriting() -> None:
         assert await _fetch_score(user_id) == 250
     finally:
         await _cleanup([user_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_set_new_user_uses_initial_favorability_as_before() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     try:
         database = _build_db(initial_favorability=100)
         await database.initialize()
@@ -182,18 +143,15 @@ async def test_set_new_user_uses_initial_favorability_as_before() -> None:
         assert await _fetch_score(user_id) == 200
     finally:
         await _cleanup([user_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_set_existing_row_preserves_actual_before() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     await _insert_rows([UserFavorabilityRow(user_id=user_id, favorability=150)])
     try:
         database = _build_db()
@@ -206,19 +164,16 @@ async def test_set_existing_row_preserves_actual_before() -> None:
         assert result.stage_index == 4
     finally:
         await _cleanup([user_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_set_accepts_boundary_values_zero_and_400() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     floor_user = _make_user_id()
     ceiling_user = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     await _insert_rows(
         [
             UserFavorabilityRow(user_id=floor_user, favorability=100),
@@ -238,17 +193,14 @@ async def test_set_accepts_boundary_values_zero_and_400() -> None:
         assert ceiling.stage_index == 4
     finally:
         await _cleanup([floor_user, ceiling_user])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_set_rejects_out_of_range_without_database_access() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     try:
         database = _build_db()
 
@@ -257,18 +209,15 @@ async def test_set_rejects_out_of_range_without_database_access() -> None:
         with pytest.raises(ValueError, match="好感度值 401 越界"):
             await database.set_user_favorability("u1", 401)
     finally:
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_adjust_clamps_at_floor_and_ceiling() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     try:
         database = _build_db()
         await database.initialize()
@@ -284,19 +233,16 @@ async def test_adjust_clamps_at_floor_and_ceiling() -> None:
         assert await _fetch_score(user_id) == 400
     finally:
         await _cleanup([user_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_concurrent_adjustments_serialize_without_operation_id() -> None:
     """并发 adjust 仍按行锁串行化；operation_id 幂等参数已删除。"""
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     try:
         database = _build_db(initial_favorability=100)
         await database.initialize()
@@ -310,19 +256,16 @@ async def test_concurrent_adjustments_serialize_without_operation_id() -> None:
         assert await _fetch_score(user_id) == 135
     finally:
         await _cleanup([user_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_get_user_count_counts_all_rows() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     first_id = _make_user_id()
     second_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     await _insert_rows(
         [
             UserFavorabilityRow(user_id=first_id, favorability=10),
@@ -336,18 +279,15 @@ async def test_get_user_count_counts_all_rows() -> None:
         assert await database.get_user_count() >= 2
     finally:
         await _cleanup([first_id, second_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_database_methods_raise_before_initialize() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     try:
         database = _build_db()
 
@@ -361,18 +301,15 @@ async def test_database_methods_raise_before_initialize() -> None:
             await database.get_user_count()
     finally:
         await _cleanup([user_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_close_resets_ready_state_and_can_reinitialize() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     try:
         database = _build_db()
         await database.initialize()
@@ -386,4 +323,4 @@ async def test_close_resets_ready_state_and_can_reinitialize() -> None:
         assert result.after == 300
     finally:
         await _cleanup([user_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()

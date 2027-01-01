@@ -38,10 +38,65 @@ from threading import Lock
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     import asyncpg
-    from sqlalchemy.ext.asyncio import AsyncEngine
+    from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+
+async def get_shared_orm_engine(
+    session_factory: "Callable[[], AsyncSession] | None" = None,
+) -> "AsyncEngine":
+    """取得 nonebot-plugin-orm 共享异步引擎（进程唯一生产提取入口）。
+
+    临时会话只用于读取 ``session.bind``，无论绑定类型是否合法、读取是否
+    失败都会在 ``finally`` 中关闭；调用方因此不会泄漏未关闭的会话。
+
+    Args:
+        session_factory: 会话工厂；缺省使用 ``nonebot_plugin_orm.get_session``，
+            离线 CLI 与测试可注入自有工厂，但引擎所有权不变。
+
+    Raises:
+        RuntimeError: 会话绑定既不是 ``AsyncEngine`` 也不是 ``AsyncConnection``。
+    """
+    from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+    factory = session_factory
+    if factory is None:
+        from nonebot_plugin_orm import get_session
+
+        factory = get_session
+
+    session = factory()
+    try:
+        bind = session.bind
+    finally:
+        # ``AsyncSession.close`` 始终是协程：直接等待，不做可等待性探测。
+        await session.close()
+
+    if isinstance(bind, AsyncEngine):
+        return bind
+    if isinstance(bind, AsyncConnection):
+        # 会话绑定在调用方自有连接上：从它的公开 engine 另取一条，
+        # 绝不借用（更不会关闭）调用方的连接。
+        return bind.engine
+    msg = "共享 ORM 会话绑定的既不是异步引擎也不是异步连接"
+    raise RuntimeError(msg)
+
+
+async def dispose_shared_orm_engine() -> None:
+    """离线释放共享引擎（CLI / prestart 在事件循环退出前调用）。
+
+    运行时插件关闭**不得**调用本函数：共享引擎归 nonebot-plugin-orm 托管。
+    提取阶段任何普通异常（ORM 未加载/未配置、畸形 ``SQLALCHEMY_DATABASE_URL``、
+    未知方言等）都安静返回；``dispose()`` 本身位于该守卫之外，真实释放失败
+    仍向上传播。不捕获 ``BaseException``：取消与进程信号一律继续传播。
+    """
+    try:
+        engine = await get_shared_orm_engine()
+    except Exception:
+        return
+    await engine.dispose()
 
 
 class SharedEngineConnectionPool:
@@ -54,15 +109,6 @@ class SharedEngineConnectionPool:
     def __init__(self) -> None:
         self._closed = False
 
-    @staticmethod
-    def _shared_engine() -> "AsyncEngine":
-        """惰性获取 nonebot-plugin-orm 默认引擎（触发 ORM 初始化）。"""
-        from nonebot_plugin_orm import get_session
-
-        session = get_session()
-        # 会话仅用于读取绑定的引擎，未借出任何连接，直接随 GC 释放即可
-        return cast("AsyncEngine", session.bind)
-
     @asynccontextmanager
     async def acquire(self) -> "AsyncIterator[asyncpg.Connection]":
         """借出共享引擎底层 asyncpg 连接。
@@ -70,7 +116,7 @@ class SharedEngineConnectionPool:
         ``AsyncConnection`` 上下文退出时归还连接池；若调用方遗留未提交
         事务，SQLAlchemy 池回收逻辑会回滚，不会污染下一个借用者。
         """
-        engine = self._shared_engine()
+        engine = await get_shared_orm_engine()
         async with engine.connect() as connection:
             raw = await connection.get_raw_connection()
             driver = cast("asyncpg.Connection", raw.driver_connection)
@@ -106,5 +152,7 @@ def get_shared_orm_connection_pool() -> SharedEngineConnectionPool:
 
 __all__ = [
     "SharedEngineConnectionPool",
+    "dispose_shared_orm_engine",
     "get_shared_orm_connection_pool",
+    "get_shared_orm_engine",
 ]

@@ -6,9 +6,9 @@ import asyncio
 import hashlib
 import os
 import sys
-from contextlib import suppress
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import asyncpg
@@ -45,6 +45,10 @@ from tests.db.tsk197_gate_support import (
     run_bootstrap,
     scratch_url,
 )
+from tests.pg_support import reset_shared_orm_engine, to_asyncpg_url
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 
 async def _populate_singleton(conn: asyncpg.Connection, table: str) -> None:
@@ -280,20 +284,6 @@ def _make_service(
     )
     tuning = DynamicConfigSchema(request_retry_attempts=1, request_retry_backoff_seconds=0.0)
     return startup, EmbeddingService(merge_embedding_config(startup, tuning))
-
-
-async def _reset_shared_orm_engine() -> None:
-    from nonebot import require
-
-    require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
-
-    engines = getattr(orm_module, "_engines", None)
-    if not engines:
-        return
-    for engine in list(engines.values()):
-        with suppress(Exception):
-            await engine.dispose()
 
 
 async def _inspect_pg_state(
@@ -711,7 +701,9 @@ async def test_e2e_populated_recompute_4096_with_disabled_switches_and_engines(
                 dimension=4096,
                 api_key="",
             )
-            pool = await asyncpg.create_pool(dsn=scratch_url(str(scratch["database"])).replace("postgresql+asyncpg://", "postgresql://"))
+            pool = await asyncpg.create_pool(
+                dsn=to_asyncpg_url(scratch_url(str(scratch["database"])))
+            )
             assert pool is not None
             try:
                 results = await sync_managed_vector_tables(
@@ -794,9 +786,7 @@ async def test_e2e_populated_recompute_4096_with_disabled_switches_and_engines(
                 help_enabled=True, similarity_threshold=0.0
             )
 
-            pg_pool = await asyncpg.create_pool(
-                dsn=url.replace("postgresql+asyncpg://", "postgresql://")
-            )
+            pg_pool = await asyncpg.create_pool(dsn=to_asyncpg_url(url))
             assert pg_pool is not None
             monkeypatch.setattr(
                 know_engine_mod, "get_shared_orm_connection_pool", lambda: pg_pool
@@ -873,7 +863,7 @@ async def test_e2e_same_dimension_model_change_and_failure_atomicity() -> None:
         finally:
             await conn.close()
 
-        pg_dsn = url.replace("postgresql+asyncpg://", "postgresql://")
+        pg_dsn = to_asyncpg_url(url)
 
         # 1. Probe failure keeps original schema, vectors, indexes, and state intact
         async with _MockEmbeddingServer(dimension=4096, fail_probe=True) as probe_fail_srv:
@@ -1009,7 +999,7 @@ async def test_e2e_embedding_provider_startup_fallback_sync_under_advisory_lock(
         res = run_bootstrap(url, "upgrade", "head")
         assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
 
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
         driver = nonebot.get_driver()
         original_db_url = driver.config.sqlalchemy_database_url
         monkeypatch.setattr(driver.config, "sqlalchemy_database_url", url)
@@ -1019,9 +1009,7 @@ async def test_e2e_embedding_provider_startup_fallback_sync_under_advisory_lock(
                 async def get_async(self) -> DynamicConfigSchema:
                     return DynamicConfigSchema()
 
-            pg_pool = await asyncpg.create_pool(
-                dsn=url.replace("postgresql+asyncpg://", "postgresql://")
-            )
+            pg_pool = await asyncpg.create_pool(dsn=to_asyncpg_url(url))
             assert pg_pool is not None
             monkeypatch.setattr(plugin_module, "config_manager", _Manager())
             monkeypatch.setattr(
@@ -1056,7 +1044,7 @@ async def test_e2e_embedding_provider_startup_fallback_sync_under_advisory_lock(
                 monkeypatch.setattr(
                     driver.config, "sqlalchemy_database_url", original_db_url
                 )
-                await _reset_shared_orm_engine()
+                await reset_shared_orm_engine()
 
             conn = await asyncpg.connect(**scratch)
             try:
@@ -1072,3 +1060,148 @@ async def test_e2e_embedding_provider_startup_fallback_sync_under_advisory_lock(
                 await conn.close()
     finally:
         await drop_scratch_database(str(scratch["database"]))
+
+
+# ------------------ CLI 离线释放：数据库调优读取 + 共享引擎 ------------------
+
+
+class _CliSyncError(RuntimeError):
+    """合成失败：证明 finally 仍然释放共享引擎。"""
+
+
+def _cli_startup_config() -> EmbeddingStartupConfig:
+    return EmbeddingStartupConfig(
+        embedding_model="cli-model",
+        embedding_api_url="http://127.0.0.1:1/v1/embeddings",
+        embedding_dimension=8,
+        embedding_api_key="",
+    )
+
+
+def _install_cli_sync_seams(
+    monkeypatch: pytest.MonkeyPatch,
+    events: list[str],
+) -> None:
+    from komari_bot.db import orm_connection
+    from komari_bot.db import vector_sync as vector_sync_module
+
+    class _Pool:
+        @asynccontextmanager
+        async def acquire(self) -> AsyncIterator[object]:
+            events.append("acquire")
+            yield object()
+
+    class _Service:
+        def __init__(self, config: Any) -> None:
+            del config
+            events.append("service")
+
+        async def cleanup(self) -> None:
+            events.append("cleanup")
+
+    async def _tuning(_conn: Any) -> DynamicConfigSchema:
+        events.append("tuning")
+        return DynamicConfigSchema(request_retry_attempts=1, request_retry_backoff_seconds=0.0)
+
+    async def _dispose() -> None:
+        events.append("dispose")
+
+    monkeypatch.setattr(
+        vector_sync_module, "load_embedding_startup_config", _cli_startup_config
+    )
+    monkeypatch.setattr(
+        vector_sync_module, "load_embedding_tuning_from_connection", _tuning
+    )
+    monkeypatch.setattr(vector_sync_module, "EmbeddingService", _Service)
+    monkeypatch.setattr(orm_connection, "get_shared_orm_connection_pool", lambda: _Pool())
+    monkeypatch.setattr(orm_connection, "dispose_shared_orm_engine", _dispose)
+
+
+async def test_run_cli_sync_disposes_shared_engine_after_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from komari_bot.db import vector_sync as vector_sync_module
+
+    events: list[str] = []
+    _install_cli_sync_seams(monkeypatch, events)
+
+    async def _sync(**_kwargs: Any) -> list[str]:
+        events.append("sync")
+        return ["ok"]
+
+    monkeypatch.setattr(vector_sync_module, "sync_managed_vector_tables", _sync)
+
+    assert await vector_sync_module._run_cli_sync(dry_run=True) == ["ok"]
+    assert events == ["acquire", "tuning", "service", "sync", "cleanup", "dispose"]
+
+
+async def test_run_cli_sync_disposes_shared_engine_when_tuning_read_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from komari_bot.db import vector_sync as vector_sync_module
+
+    events: list[str] = []
+    _install_cli_sync_seams(monkeypatch, events)
+
+    async def _failing_tuning(_conn: Any) -> DynamicConfigSchema:
+        events.append("tuning")
+        raise _CliSyncError
+
+    monkeypatch.setattr(
+        vector_sync_module, "load_embedding_tuning_from_connection", _failing_tuning
+    )
+
+    with pytest.raises(_CliSyncError):
+        await vector_sync_module._run_cli_sync(dry_run=True)
+
+    assert events == ["acquire", "tuning", "dispose"], (
+        "数据库调优读取失败时仍必须在事件循环退出前释放共享引擎"
+    )
+
+
+async def test_run_cli_sync_disposes_shared_engine_when_sync_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from komari_bot.db import vector_sync as vector_sync_module
+
+    events: list[str] = []
+    _install_cli_sync_seams(monkeypatch, events)
+
+    async def _failing_sync(**_kwargs: Any) -> list[str]:
+        events.append("sync")
+        raise _CliSyncError
+
+    monkeypatch.setattr(vector_sync_module, "sync_managed_vector_tables", _failing_sync)
+
+    with pytest.raises(_CliSyncError):
+        await vector_sync_module._run_cli_sync(dry_run=True)
+
+    assert events == ["acquire", "tuning", "service", "sync", "cleanup", "dispose"]
+
+
+async def test_run_cli_sync_validates_startup_config_before_touching_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from komari_bot.db import orm_connection
+    from komari_bot.db import vector_sync as vector_sync_module
+
+    events: list[str] = []
+    _install_cli_sync_seams(monkeypatch, events)
+
+    def _invalid_startup() -> EmbeddingStartupConfig:
+        events.append("startup")
+        raise _CliSyncError
+
+    monkeypatch.setattr(
+        vector_sync_module, "load_embedding_startup_config", _invalid_startup
+    )
+    monkeypatch.setattr(
+        orm_connection,
+        "get_shared_orm_connection_pool",
+        lambda: pytest.fail("启动配置非法时不得解析共享连接池"),
+    )
+
+    with pytest.raises(_CliSyncError):
+        await vector_sync_module._run_cli_sync(dry_run=True)
+
+    assert events == ["startup"]

@@ -32,8 +32,9 @@ plugin_name，不 TRUNCATE 任何表）。
 * 准入裁决：``commands.adjudicate`` 放行为 BUSINESS、``commands.config_manager``
   返回 ``help_enabled=True``（与既有 ``tests/komari_help/test_commands.py``
   同一模式）；帮助引擎实例经 ``commands.get_engine`` 注入；
-* 连接来源：真实 ``SharedEngineConnectionPool`` 实例的 ``_shared_engine``
-  指向隔离库引擎，并在外层包一个 raw asyncpg 语句记录代理；
+* 连接来源：``komari_bot.db.orm_connection.get_shared_orm_engine`` 换成一个
+  返回隔离库引擎的异步函数（真实 ``SharedEngineConnectionPool.acquire`` 语义
+  不变），并在外层包一个 raw asyncpg 语句记录代理；
 * 平台传输：nonebug 假 OneBot bot 记录发送；真实 matcher / 渲染 / 消息构建
   仍在运行。
 
@@ -61,6 +62,7 @@ from nonebot.adapters.onebot.v11.event import Sender
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from komari_bot.db import orm_connection as orm_connection_module
 from komari_bot.db.orm_connection import SharedEngineConnectionPool
 from komari_bot.onebot.onebot_messages import plain_text_message
 from komari_bot.plugins.group_admission import AdmissionQualification
@@ -75,15 +77,14 @@ from komari_bot.plugins.komari_roulette import (
     RouletteCommandService,
 )
 from komari_bot.plugins.komari_roulette.qq.handler import RouletteQQHandler
-from tests.character_binding.conftest import require_postgres
 from tests.db.tsk197_gate_support import (
     parse_dsn,
     run_bootstrap,
-    same_database,
     scratch_url,
 )
 from tests.komari_roulette.command_support import PG_REQUIRED, Scope
 from tests.komari_roulette.tsk279_support import insert_waiting_game, seed_aged_receipt
+from tests.pg_support import require_postgres, same_database
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -610,7 +611,15 @@ async def test_real_help_query_hits_roulette_usage_without_roulette_effects(
 
             recorder = _SqlRecorder()
             adapter = SharedEngineConnectionPool()
-            monkeypatch.setattr(adapter, "_shared_engine", lambda: engine)
+
+            async def _scratch_shared_engine() -> Any:
+                return engine
+
+            monkeypatch.setattr(
+                orm_connection_module,
+                "get_shared_orm_engine",
+                _scratch_shared_engine,
+            )
             help_engine = _RecordingHelpEngine()
             help_engine._pool = _RecordingPool(adapter, recorder)
 

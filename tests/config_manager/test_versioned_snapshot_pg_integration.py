@@ -9,10 +9,7 @@ ConfigStorage / ORM 表（``komari_user_data_config``），不经任何 fake。
 from __future__ import annotations
 
 import asyncio
-import os
-from contextlib import suppress
 from typing import Any
-from urllib.parse import urlparse
 
 import pytest
 from sqlalchemy import delete
@@ -23,43 +20,13 @@ from komari_bot.plugins.config_manager.storage import ConfigStorage
 from komari_bot.plugins.user_data.config_schema import (
     DynamicConfigSchema as UserDataConfigSchema,
 )
-
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
+from tests.pg_support import (
+    POSTGRES_URL,
+    require_postgres,
+    reset_shared_orm_engine,
+)
 
 PLUGIN_NAME = "user_data"
-
-
-def _configured_database_url() -> str:
-    from nonebot import get_driver
-
-    return str(
-        getattr(get_driver().config, "sqlalchemy_database_url", "") or ""
-    )
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
-async def _reset_shared_orm_engine() -> None:
-    """清空 nonebot-plugin-orm 共享引擎连接池（每个测试独立事件循环）。"""
-    from nonebot import require
-
-    require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
-
-    engines = getattr(orm_module, "_engines", None)
-    if not engines:
-        return
-    for engine in list(engines.values()):
-        with suppress(Exception):
-            await engine.dispose()
 
 
 async def _reset_table() -> None:
@@ -80,14 +47,11 @@ async def _reset_table() -> None:
 )
 @pytest.mark.asyncio
 async def test_versioned_snapshot_listener_and_strict_cas_over_real_storage() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
 
     loop = asyncio.get_running_loop()
     await storage_module.close_config_storage_if_created()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
 
     manager = ConfigManager(PLUGIN_NAME, UserDataConfigSchema)
     bootstrap = ConfigStorage()
@@ -161,4 +125,4 @@ async def test_versioned_snapshot_listener_and_strict_cas_over_real_storage() ->
         await external.close_async()
         await storage_module.close_config_storage_if_created()
         await _reset_table()
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()

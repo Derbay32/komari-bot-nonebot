@@ -688,22 +688,15 @@ async def test_close_blocks_new_dispatch_and_never_disposes_shared_engine() -> N
     from nonebot import require
 
     require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
+
     from sqlalchemy.ext.asyncio import AsyncEngine
 
-    # Hold the *real* shared factory and force the shared engine to exist, so
-    # the dispose probe observes the process-wide engine rather than a private
-    # mapping snapshot (and never a test-nailed global).
-    shared_factory = orm_module.get_session
-    probe_session = shared_factory()
-    try:
-        assert await probe_session.scalar(text("SELECT 1")) == 1
-    finally:
-        await probe_session.close()
-    shared_engine = getattr(orm_module, "_engines", {}).get("")
-    if shared_engine is None:
-        message = "nonebot_plugin_orm has no default shared engine"
-        raise AssertionError(message)
+    from komari_bot.db.orm_connection import get_shared_orm_engine
+
+    # Resolve the *real* process-wide engine through the single public seam, so
+    # the dispose probe observes the shared engine rather than a private mapping
+    # snapshot (and never a test-nailed global).
+    shared_engine = await get_shared_orm_engine()
     assert isinstance(shared_engine, AsyncEngine)
 
     recovery = BlockingRecovery()

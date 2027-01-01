@@ -9,8 +9,6 @@
 
 from __future__ import annotations
 
-import os
-from contextlib import suppress
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -23,44 +21,14 @@ import pytest
 
 from komari_bot.plugins.komari_knowledge import engine as engine_module
 from komari_bot.plugins.komari_knowledge.engine import KnowledgeEngine
-
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
+from tests.pg_support import (
+    POSTGRES_URL,
+    require_postgres,
+    reset_shared_orm_engine,
+    to_asyncpg_url,
+)
 
 EMBEDDING_DIMENSION = 512
-
-
-def _configured_database_url() -> str:
-    from nonebot import get_driver
-
-    return str(getattr(get_driver().config, "sqlalchemy_database_url", "") or "")
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
-def _asyncpg_url() -> str:
-    return POSTGRES_URL.replace("postgresql+asyncpg://", "postgresql://")
-
-
-async def _reset_shared_orm_engine() -> None:
-    from nonebot import require
-
-    require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
-
-    engines = getattr(orm_module, "_engines", None)
-    if not engines:
-        return
-    for engine in list(engines.values()):
-        with suppress(Exception):
-            await engine.dispose()
 
 
 def _vector(dominant_index: int, value: float = 1.0) -> str:
@@ -72,7 +40,7 @@ def _vector(dominant_index: int, value: float = 1.0) -> str:
 async def _cleanup_knowledge(content_prefixes: list[str]) -> None:
     import asyncpg
 
-    admin = await asyncpg.connect(_asyncpg_url())
+    admin = await asyncpg.connect(to_asyncpg_url())
     try:
         for prefix in content_prefixes:
             await admin.execute(
@@ -108,9 +76,8 @@ async def test_config(
 @pytest.fixture
 async def initialized_engine() -> "AsyncIterator[KnowledgeEngine]":
     """通过 initialize() 真实路径构造引擎（连接来源切换的验收点）。"""
-    await _reset_shared_orm_engine()
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
+    await reset_shared_orm_engine()
+    require_postgres()
     original_nonebot_mode = engine_module.state.nonebot_mode
     original_standalone_config = engine_module.state.standalone_config
     engine_module.state.nonebot_mode = False
@@ -133,15 +100,14 @@ async def initialized_engine() -> "AsyncIterator[KnowledgeEngine]":
         await engine.close()
         engine_module.state.nonebot_mode = original_nonebot_mode
         engine_module.state.standalone_config = original_standalone_config
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.fixture
 async def data_engine() -> "AsyncIterator[KnowledgeEngine]":
     """直接挂共享引擎租约的引擎（检索/管理行为断言；非 fake 池）。"""
-    await _reset_shared_orm_engine()
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
+    await reset_shared_orm_engine()
+    require_postgres()
     from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 
     engine = KnowledgeEngine()
@@ -172,7 +138,7 @@ async def data_engine() -> "AsyncIterator[KnowledgeEngine]":
     finally:
         await engine.close()
         await _cleanup_knowledge(_KNOWLEDGE_TEST_PREFIXES)
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 # ---------- 初始化与连接来源 ----------

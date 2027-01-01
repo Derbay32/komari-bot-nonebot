@@ -10,11 +10,8 @@
 
 from __future__ import annotations
 
-import os
-from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
 from uuid import uuid4
 
 import pytest
@@ -30,42 +27,13 @@ if TYPE_CHECKING:
 
     from komari_bot.plugins.komari_custom.models import Proposal
 
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
+from tests.pg_support import (
+    POSTGRES_URL,
+    require_postgres,
+    reset_shared_orm_engine,
+)
 
 _P = ProposalRow.__table__
-
-
-def _configured_database_url() -> str:
-    from nonebot import get_driver
-
-    return str(
-        getattr(get_driver().config, "sqlalchemy_database_url", "") or ""
-    )
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
-async def _reset_shared_orm_engine() -> None:
-    """清空 nonebot-plugin-orm 共享引擎连接池（每个测试独立事件循环）。"""
-    from nonebot import require
-
-    require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
-
-    engines = getattr(orm_module, "_engines", None)
-    if not engines:
-        return
-    for engine in list(engines.values()):
-        with suppress(Exception):
-            await engine.dispose()
 
 
 def _open_session() -> "AsyncSession":
@@ -193,9 +161,8 @@ def _assert_proposal_matches(proposal: Proposal, row: ProposalRow) -> None:
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_initialize_is_concurrency_safe_and_close_resets() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     try:
         import asyncio
@@ -208,15 +175,14 @@ async def test_initialize_is_concurrency_safe_and_close_resets() -> None:
         with pytest.raises(RuntimeError, match="komari_custom 数据库尚未初始化"):
             await repository.get_by_id(1)
     finally:
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_claim_publication_creates_publishing_proposal_with_attempts() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     publication_key = _make_key("stable")
@@ -263,15 +229,14 @@ async def test_claim_publication_creates_publishing_proposal_with_attempts() -> 
         assert (await _fetch_row(proposal.id)) is not None
     finally:
         await _cleanup([proposal.id] if proposal is not None else [])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_failed_publication_retry_reuses_same_proposal_and_bumps_attempts() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     publication_key = _make_key("retry")
@@ -337,15 +302,14 @@ async def test_failed_publication_retry_reuses_same_proposal_and_bumps_attempts(
         assert refused is None
     finally:
         await _cleanup([first.id] if first is not None else [])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_complete_publication_requires_current_claim_token_and_backfills_id() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     publication_key = _make_key("complete")
@@ -389,15 +353,14 @@ async def test_complete_publication_requires_current_claim_token_and_backfills_i
         assert await repository.find_by_vote_message_id(7799) is None
     finally:
         await _cleanup([proposal.id] if proposal is not None else [])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_recover_publication_restores_interrupted_commit() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     publishing_id = 0
@@ -439,15 +402,14 @@ async def test_recover_publication_restores_interrupted_commit() -> None:
         )
     finally:
         await _cleanup([publishing_id, failed_id, voting_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_get_by_publication_key_and_get_by_id_with_group() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     proposal_id = 0
@@ -468,15 +430,14 @@ async def test_get_by_publication_key_and_get_by_id_with_group() -> None:
         assert await repository.get_by_id(999_999_999) is None
     finally:
         await _cleanup([proposal_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_count_active_by_user_only_counts_in_progress() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     ids: list[int] = []
@@ -504,15 +465,14 @@ async def test_count_active_by_user_only_counts_in_progress() -> None:
         assert await repository.count_active_by_user(999, 200) == 0
     finally:
         await _cleanup(ids)
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_list_proposals_pages_and_filters_active_only() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     ids: list[int] = []
@@ -566,15 +526,14 @@ async def test_list_proposals_pages_and_filters_active_only() -> None:
         assert [proposal.title for proposal in page_two] == ["已通过提案"]
     finally:
         await _cleanup(ids)
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_find_in_group_by_index_or_keyword() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     ids: list[int] = []
@@ -636,15 +595,14 @@ async def test_find_in_group_by_index_or_keyword() -> None:
         assert other_group is None
     finally:
         await _cleanup(ids)
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_add_vote_deduplicates_and_rejects_proposer_and_expired() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     voting_id = 0
@@ -697,15 +655,14 @@ async def test_add_vote_deduplicates_and_rejects_proposer_and_expired() -> None:
         assert sorted(row.voted_users) == ["111", "222"]
     finally:
         await _cleanup([voting_id, expired_id, approved_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_replace_votes_overwrites_collection_and_count() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     voting_id = 0
@@ -736,15 +693,14 @@ async def test_replace_votes_overwrites_collection_and_count() -> None:
         assert wrong_status is None
     finally:
         await _cleanup([voting_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_claim_for_approval_requires_votes_and_allows_stale_takeover() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     ready_id = 0
@@ -845,15 +801,14 @@ async def test_claim_for_approval_requires_votes_and_allows_stale_takeover() -> 
         await _cleanup(
             [ready_id, short_id, stale_id, fresh_id, expired_id]
         )
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_list_approval_candidates_includes_stale_claims_and_missed_votes() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     ids: list[int] = []
@@ -917,15 +872,14 @@ async def test_list_approval_candidates_includes_stale_claims_and_missed_votes()
         assert set(candidates) == {ids[0], ids[1], ids[2]}
     finally:
         await _cleanup(ids)
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_release_approval_and_mark_approved_are_token_scoped() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     approving_id = 0
@@ -979,15 +933,14 @@ async def test_release_approval_and_mark_approved_are_token_scoped() -> None:
         assert again is None
     finally:
         await _cleanup([approving_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_cleanup_expired_removes_expired_and_stale_records() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     ids: list[int] = []
@@ -1042,16 +995,15 @@ async def test_cleanup_expired_removes_expired_and_stale_records() -> None:
         assert await repository.cleanup_expired() == 0
     finally:
         await _cleanup(ids)
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_full_state_machine_flow_via_public_api() -> None:
     """publishing -> failed -> publishing -> voting -> approved 全链路。"""
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     publication_key = _make_key("flow")
@@ -1118,15 +1070,14 @@ async def test_full_state_machine_flow_via_public_api() -> None:
         assert listed[0].knowledge_id == 7
     finally:
         await _cleanup([proposal.id] if proposal is not None else [])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_uninitialized_methods_raise_runtime_error() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     try:
         with pytest.raises(RuntimeError, match="komari_custom 数据库尚未初始化"):
@@ -1134,15 +1085,14 @@ async def test_uninitialized_methods_raise_runtime_error() -> None:
         with pytest.raises(RuntimeError, match="komari_custom 数据库尚未初始化"):
             await repository.list_proposals(group_id=100, limit=10, offset=0)
     finally:
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_updated_at_order_in_list_approval_candidates() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     repository = ProposalRepository()
     await repository.initialize()
     ids: list[int] = []
@@ -1167,4 +1117,4 @@ async def test_updated_at_order_in_list_approval_candidates() -> None:
         assert candidates.index(ids[0]) < candidates.index(ids[1])
     finally:
         await _cleanup(ids)
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()

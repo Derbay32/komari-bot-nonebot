@@ -364,12 +364,12 @@ def test_optional_seed_cancellation_propagates_without_success_diagnostic(
 ) -> None:
     from komari_bot.db import seed_bootstrap
 
-    monkeypatch.setattr(seed_bootstrap, "_bootstrap_nonebot", lambda: None)
+    monkeypatch.setattr(seed_bootstrap, "bootstrap_nonebot", lambda: None)
 
     async def cancelled(_values: dict[str, str]) -> tuple[int, int]:
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(seed_bootstrap, "_seed_database", cancelled)
+    monkeypatch.setattr(seed_bootstrap, "seed_decision_prompt_database", cancelled)
     with pytest.raises(asyncio.CancelledError):
         seed_bootstrap.main(["--decision-seed-file", str(DEFAULT_DECISION_SEED_FILE)])
     captured = capsys.readouterr()
@@ -393,3 +393,229 @@ def test_load_decision_prompt_seed_accepts_long_fields_past_old_budget(
     assert result.returncode == 0, output
     assert output.count(OPTIONAL_UNAVAILABLE_MESSAGE) == 1, output
     assert "初始数据校验失败" not in output, output
+
+
+# ------------------------- 公开播种 seam（注入池 / 离线释放） -------------------------
+
+
+class _SyntheticSeedError(RuntimeError):
+    """可选阶段的外部故障（不是 ORM 释放路径的一部分）。"""
+
+
+class _FakeTransaction:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *exc: object) -> bool:
+        del exc
+        return False
+
+
+class _FakeConnection:
+    """最小连接替身：只实现播种路径真正用到的 SQL 接口。"""
+
+    def __init__(self, row: dict[str, str] | None) -> None:
+        self._row = row
+
+    def transaction(self) -> _FakeTransaction:
+        return _FakeTransaction()
+
+    async def fetchrow(self, sql: str, *args: object) -> dict[str, str] | None:
+        del sql, args
+        return self._row
+
+    async def execute(self, sql: str, *args: object) -> str:
+        del sql, args
+        return "UPDATE 0"
+
+
+class _FakeAcquire:
+    def __init__(self, conn: _FakeConnection, error: BaseException | None) -> None:
+        self._conn = conn
+        self._error = error
+
+    async def __aenter__(self) -> _FakeConnection:
+        if self._error is not None:
+            raise self._error
+        return self._conn
+
+    async def __aexit__(self, *exc: object) -> bool:
+        del exc
+        return False
+
+
+class _FakePool:
+    """最小连接池替身：``acquire`` 返回真实异步上下文协议。"""
+
+    def __init__(
+        self,
+        *,
+        row: dict[str, str] | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        self._row = row
+        self._error = error
+
+    def acquire(self) -> _FakeAcquire:
+        return _FakeAcquire(_FakeConnection(self._row), self._error)
+
+
+def _track_shared_engine_seams(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pool_error: BaseException | None = None,
+    dispose_error: BaseException | None = None,
+) -> list[str]:
+    """把共享池与释放 seam 换成记录器（任何接触都会留痕）。"""
+    from komari_bot.db import orm_connection
+
+    calls: list[str] = []
+
+    def _pool() -> object:
+        calls.append("get_shared_orm_connection_pool")
+        return _FakePool(row=_sentinel_values(), error=pool_error)
+
+    async def _dispose() -> None:
+        calls.append("dispose_shared_orm_engine")
+        if dispose_error is not None:
+            raise dispose_error
+
+    monkeypatch.setattr(orm_connection, "get_shared_orm_connection_pool", _pool)
+    monkeypatch.setattr(orm_connection, "dispose_shared_orm_engine", _dispose)
+    return calls
+
+
+async def test_seed_decision_prompt_database_injected_pool_skips_shared_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """注入连接池：只用注入池播种，绝不解析也绝不释放全局共享引擎。"""
+    from komari_bot.db import seed_bootstrap
+
+    calls = _track_shared_engine_seams(monkeypatch)
+
+    counts = await seed_bootstrap.seed_decision_prompt_database(
+        _sentinel_values(),
+        pool=_FakePool(error=_SyntheticSeedError("可选阶段故障")),
+    )
+
+    assert counts is None
+    assert calls == [], "注入池路径不得触碰全局共享引擎 seam"
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.count(OPTIONAL_UNAVAILABLE_MESSAGE) == 1
+    assert SENTINEL not in captured.err
+
+
+async def test_seed_decision_prompt_database_injected_pool_propagates_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """注入池路径同样不吞取消：``CancelledError`` 必须向上传播。"""
+    from komari_bot.db import seed_bootstrap
+
+    calls = _track_shared_engine_seams(monkeypatch)
+
+    with pytest.raises(asyncio.CancelledError):
+        await seed_bootstrap.seed_decision_prompt_database(
+            _sentinel_values(),
+            pool=_FakePool(error=asyncio.CancelledError()),
+        )
+
+    assert calls == []
+
+
+async def test_seed_decision_prompt_database_default_pool_disposes_on_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """默认共享池：成功播种后仍在 ``finally`` 中释放共享引擎。"""
+    from komari_bot.db import seed_bootstrap
+
+    calls = _track_shared_engine_seams(monkeypatch)
+
+    counts = await seed_bootstrap.seed_decision_prompt_database(_sentinel_values())
+
+    assert counts == (0, 0)
+    assert calls == [
+        "get_shared_orm_connection_pool",
+        "dispose_shared_orm_engine",
+    ]
+
+
+async def test_seed_decision_prompt_database_default_pool_disposes_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """默认共享池：播种失败也必须释放共享引擎，且诊断只有一条。"""
+    from komari_bot.db import seed_bootstrap
+
+    calls = _track_shared_engine_seams(
+        monkeypatch, pool_error=_SyntheticSeedError("可选阶段故障")
+    )
+
+    counts = await seed_bootstrap.seed_decision_prompt_database(_sentinel_values())
+
+    assert counts is None
+    assert calls == [
+        "get_shared_orm_connection_pool",
+        "dispose_shared_orm_engine",
+    ]
+    captured = capsys.readouterr()
+    assert captured.err.count(OPTIONAL_UNAVAILABLE_MESSAGE) == 1
+
+
+async def test_seed_decision_prompt_database_dispose_failure_keeps_single_diagnostic(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """释放失败不得把已隔离的可选失败升级成第二条诊断。"""
+    from komari_bot.db import seed_bootstrap
+
+    _track_shared_engine_seams(
+        monkeypatch,
+        pool_error=_SyntheticSeedError("可选阶段故障"),
+        dispose_error=_SyntheticSeedError("可选阶段故障"),
+    )
+
+    counts = await seed_bootstrap.seed_decision_prompt_database(_sentinel_values())
+
+    assert counts is None
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.count(OPTIONAL_UNAVAILABLE_MESSAGE) == 1
+    assert "Traceback" not in captured.err
+
+
+def test_decision_seed_cli_reports_single_diagnostic_when_dispose_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """CLI 边界：播种失败 + 释放失败仍只有一条固定诊断、退出成功。"""
+    from komari_bot.db import seed_bootstrap
+
+    _track_shared_engine_seams(
+        monkeypatch,
+        pool_error=_SyntheticSeedError("可选阶段故障"),
+        dispose_error=_SyntheticSeedError("可选阶段故障"),
+    )
+    monkeypatch.setattr(seed_bootstrap, "bootstrap_nonebot", lambda: None)
+    decision_path = _write(
+        tmp_path,
+        "decision-ok.yaml",
+        _decision_text(_sentinel_values()),
+    )
+
+    seed_bootstrap.main(
+        [
+            "--decision-seed-file",
+            str(decision_path),
+            "--agent-seed-file",
+            str(tmp_path / "absent-agent.yaml"),
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.count(OPTIONAL_UNAVAILABLE_MESSAGE) == 1
+    assert SENTINEL not in captured.err
+    assert "Traceback" not in captured.err

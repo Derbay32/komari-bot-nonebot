@@ -12,57 +12,25 @@ $n 占位符、向量/数组绑定、事务边界、advisory lock 语义、归�
 
 from __future__ import annotations
 
-import os
-from contextlib import suppress
-from urllib.parse import urlparse
+import asyncio
+from typing import Any
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncEngine
 
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
-
-
-def _configured_database_url() -> str:
-    """返回 nonebot-plugin-orm 配置的数据库 URL（测试须与门控 URL 同库）。"""
-    from nonebot import get_driver
-
-    return str(getattr(get_driver().config, "sqlalchemy_database_url", "") or "")
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
-def _asyncpg_url() -> str:
-    """剥离 ``+asyncpg`` scheme，得到 asyncpg 直连可解析的 URL。"""
-    return POSTGRES_URL.replace("postgresql+asyncpg://", "postgresql://")
-
-
-async def _reset_shared_orm_engine() -> None:
-    """清空 nonebot-plugin-orm 共享引擎连接池（每个测试独立事件循环）。"""
-    from nonebot import require
-
-    require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
-
-    engines = getattr(orm_module, "_engines", None)
-    if not engines:
-        return
-    for engine in list(engines.values()):
-        with suppress(Exception):
-            await engine.dispose()
+from tests.pg_support import (
+    POSTGRES_URL,
+    require_postgres,
+    reset_shared_orm_engine,
+    to_asyncpg_url,
+)
 
 
 async def _cleanup_temp_tables(*table_names: str) -> None:
     """删除测试创建的临时表（asyncpg 直连，与 ORM 引擎无关）。"""
     import asyncpg
 
-    admin = await asyncpg.connect(_asyncpg_url())
+    admin = await asyncpg.connect(to_asyncpg_url())
     try:
         for table_name in table_names:
             await admin.execute(f"DROP TABLE IF EXISTS {table_name}")
@@ -73,9 +41,8 @@ async def _cleanup_temp_tables(*table_names: str) -> None:
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_shared_pool_acquire_runs_raw_sql_on_configured_database() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 
     pool = get_shared_orm_connection_pool()
@@ -94,15 +61,14 @@ async def test_shared_pool_acquire_runs_raw_sql_on_configured_database() -> None
             rows = await conn.fetch("SELECT id FROM adapter_probe ORDER BY id")
             assert [item["id"] for item in rows] == [1]
     finally:
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_shared_pool_transaction_commit_and_rollback() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 
     pool = get_shared_orm_connection_pool()
@@ -124,15 +90,14 @@ async def test_shared_pool_transaction_commit_and_rollback() -> None:
             rolled_back = await conn.fetchval("SELECT COUNT(*) FROM adapter_tx")
             assert rolled_back == 1
     finally:
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_shared_pool_readonly_repeatable_read_transaction() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 
     pool = get_shared_orm_connection_pool()
@@ -146,15 +111,14 @@ async def test_shared_pool_readonly_repeatable_read_transaction() -> None:
                 )
                 assert isinstance(snapshot, int) and snapshot >= 0
     finally:
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_shared_pool_binds_pgvector_arrays_and_jsonb() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 
     pool = get_shared_orm_connection_pool()
@@ -197,15 +161,14 @@ async def test_shared_pool_binds_pgvector_arrays_and_jsonb() -> None:
             assert tags is not None
             assert list(tags) == ["a", "b"]
     finally:
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_shared_pool_advisory_xact_lock_released_on_commit() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 
     pool = get_shared_orm_connection_pool()
@@ -223,15 +186,14 @@ async def test_shared_pool_advisory_xact_lock_released_on_commit() -> None:
                 )
                 assert relocked is True
     finally:
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_shared_pool_executemany_batches_statements() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 
     pool = get_shared_orm_connection_pool()
@@ -247,15 +209,14 @@ async def test_shared_pool_executemany_batches_statements() -> None:
             total = await conn.fetchval("SELECT COUNT(*) FROM adapter_many")
             assert total == 3
     finally:
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_shared_pool_close_is_noop_and_pool_stays_usable() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 
     pool = get_shared_orm_connection_pool()
@@ -265,7 +226,7 @@ async def test_shared_pool_close_is_noop_and_pool_stays_usable() -> None:
             total = await conn.fetchval("SELECT 1")
             assert total == 1
     finally:
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
@@ -280,13 +241,79 @@ def test_shared_pool_is_process_singleton() -> None:
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_shared_pool_probe_reports_database_availability() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 
     pool = get_shared_orm_connection_pool()
     try:
         assert await pool.probe() is True
     finally:
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
+
+
+@pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
+@pytest.mark.asyncio
+async def test_shared_pool_concurrent_acquire_serves_every_borrower() -> None:
+    require_postgres()
+    await reset_shared_orm_engine()
+    from komari_bot.db.orm_connection import get_shared_orm_connection_pool
+
+    pool = get_shared_orm_connection_pool()
+
+    async def _probe(index: int) -> tuple[int, int]:
+        async with pool.acquire() as conn:
+            raw_pid = await conn.fetchval("SELECT pg_backend_pid()")
+            raw_echo = await conn.fetchval("SELECT $1::int", index)
+            assert raw_pid is not None
+            assert raw_echo is not None
+            return int(raw_pid), int(raw_echo)
+
+    try:
+        observed = await asyncio.gather(*(_probe(index) for index in range(4)))
+        assert [echoed for _pid, echoed in observed] == [0, 1, 2, 3]
+        assert all(pid > 0 for pid, _echoed in observed)
+    finally:
+        await reset_shared_orm_engine()
+
+
+@pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
+@pytest.mark.asyncio
+async def test_dispose_shared_orm_engine_disposes_shared_engine_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """离线释放 seam 必须真的 dispose 共享引擎，并在之后仍可重建连接池。"""
+    require_postgres()
+    await reset_shared_orm_engine()
+    from komari_bot.db.orm_connection import (
+        dispose_shared_orm_engine,
+        get_shared_orm_connection_pool,
+        get_shared_orm_engine,
+    )
+
+    pool = get_shared_orm_connection_pool()
+    async with pool.acquire() as conn:
+        assert await conn.fetchval("SELECT 1") == 1
+
+    engine = await get_shared_orm_engine()
+    disposed: list[int] = []
+    original_dispose = AsyncEngine.dispose
+
+    async def _spy_dispose(
+        engine_self: AsyncEngine, *args: Any, **kwargs: Any
+    ) -> None:
+        disposed.append(id(engine_self))
+        await original_dispose(engine_self, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncEngine, "dispose", _spy_dispose)
+    await dispose_shared_orm_engine()
+    monkeypatch.undo()
+
+    assert disposed == [id(engine)]
+
+    # dispose 只释放连接池，不销毁引擎：同一事件循环可继续借出连接。
+    try:
+        async with pool.acquire() as conn:
+            assert await conn.fetchval("SELECT 1") == 1
+    finally:
+        await reset_shared_orm_engine()

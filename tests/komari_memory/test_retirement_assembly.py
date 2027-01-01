@@ -25,16 +25,14 @@ import redis.asyncio as aioredis
 
 from komari_bot.context.redis_keys import RedisKeys
 from tests.db.tsk197_gate_support import (
-    POSTGRES_URL,
     SKIP_NO_POSTGRES,
-    SQLALCHEMY_URL,
     drop_scratch_database,
     recreate_scratch_database,
     run_bootstrap,
     run_seed,
-    same_database,
     scratch_url,
 )
+from tests.pg_support import require_postgres
 
 pytestmark = [SKIP_NO_POSTGRES, pytest.mark.asyncio]
 
@@ -447,8 +445,7 @@ async def _delete_assembly_redis_key(
 async def test_real_assembly_retires_old_memory_surfaces_and_keeps_independent_resources() -> (
     None
 ):
-    if not same_database(POSTGRES_URL, SQLALCHEMY_URL):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 SQLALCHEMY_DATABASE_URL 不一致")
+    require_postgres()
 
     try:
         redis_settings = _explicit_redis_test_settings()

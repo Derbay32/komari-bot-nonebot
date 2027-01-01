@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from uuid import uuid4
 
 import asyncpg
@@ -14,10 +13,10 @@ import pytest
 
 from komari_bot.plugins.user_ban.models import ExpiredBanNotification
 from komari_bot.plugins.user_ban.repository import UserBanRepository
+from tests.pg_support import POSTGRES_URL, reset_shared_orm_engine, to_asyncpg_url
 
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
-# asyncpg 只接受标准 postgresql:// scheme，剥掉 SQLAlchemy 方言后缀
-ASYNC_PG_URL = POSTGRES_URL.replace("postgresql+asyncpg://", "postgresql://", 1)
+#: asyncpg 只接受标准 postgresql:// scheme，剥掉 SQLAlchemy 方言后缀。
+ASYNC_PG_URL = to_asyncpg_url()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
@@ -28,16 +27,7 @@ async def test_expiry_delete_and_outbox_claim_are_transactional_and_single_owner
     # nonebot_plugin_orm 首次 import 必须在插件加载上下文内完成
     # （模块导入即解析 localstore 数据目录），先经 require 加载；
     # 共享引擎连接池跨事件循环不可复用，每个测试前清空一次。
-    from nonebot import require
-
-    require("nonebot_plugin_orm")
-    from contextlib import suppress
-
-    import nonebot_plugin_orm as orm_module
-
-    for engine in list(getattr(orm_module, "_engines", {}).values()):
-        with suppress(Exception):
-            await engine.dispose()
+    await reset_shared_orm_engine()
 
     user_id = f"ban-{uuid4().hex}"
     pool = await asyncpg.create_pool(ASYNC_PG_URL, min_size=1, max_size=4)

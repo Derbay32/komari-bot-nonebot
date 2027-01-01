@@ -7,11 +7,8 @@
 
 from __future__ import annotations
 
-import os
-from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
 from uuid import uuid4
 
 import pytest
@@ -27,40 +24,11 @@ from komari_bot.plugins.user_ban.repository import UserBanRepository
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
-
-
-def _configured_database_url() -> str:
-    from nonebot import get_driver
-
-    return str(
-        getattr(get_driver().config, "sqlalchemy_database_url", "") or ""
-    )
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
-async def _reset_shared_orm_engine() -> None:
-    """清空 nonebot-plugin-orm 共享引擎连接池（每个测试独立事件循环）。"""
-    from nonebot import require
-
-    require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
-
-    engines = getattr(orm_module, "_engines", None)
-    if not engines:
-        return
-    for engine in list(engines.values()):
-        with suppress(Exception):
-            await engine.dispose()
+from tests.pg_support import (
+    POSTGRES_URL,
+    require_postgres,
+    reset_shared_orm_engine,
+)
 
 
 def _open_session() -> "AsyncSession":
@@ -147,14 +115,11 @@ def _row(
 )
 @pytest.mark.asyncio
 async def test_load_snapshot_reads_revision_and_active_records_consistently() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
     expired_user = _make_user_id()
     expires_at = datetime.now(UTC) + timedelta(days=7)
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     await _insert_bans(
         [
             _row(user_id, "chat", reason="集成测试", expires_at=expires_at),
@@ -185,7 +150,7 @@ async def test_load_snapshot_reads_revision_and_active_records_consistently() ->
         assert (expired_user, "chat") not in by_user
     finally:
         await _cleanup_bans([user_id, expired_user])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(
@@ -193,12 +158,9 @@ async def test_load_snapshot_reads_revision_and_active_records_consistently() ->
 )
 @pytest.mark.asyncio
 async def test_add_all_scopes_is_atomic_and_returns_current_status() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     try:
         repository = UserBanRepository()
         await repository.initialize()
@@ -219,7 +181,7 @@ async def test_add_all_scopes_is_atomic_and_returns_current_status() -> None:
         assert await repository.get_cache_revision() == revision_before + 1
     finally:
         await _cleanup_bans([user_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(
@@ -227,13 +189,10 @@ async def test_add_all_scopes_is_atomic_and_returns_current_status() -> None:
 )
 @pytest.mark.asyncio
 async def test_repeated_add_overwrites_expiry_and_reason() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
     expires_at = datetime.now(UTC) + timedelta(days=7)
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     try:
         repository = UserBanRepository()
         await repository.initialize()
@@ -259,7 +218,7 @@ async def test_repeated_add_overwrites_expiry_and_reason() -> None:
         assert current[0].expires_at == expires_at
     finally:
         await _cleanup_bans([user_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(
@@ -267,12 +226,9 @@ async def test_repeated_add_overwrites_expiry_and_reason() -> None:
 )
 @pytest.mark.asyncio
 async def test_repeated_identical_permanent_ban_is_idempotent() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     try:
         repository = UserBanRepository()
         await repository.initialize()
@@ -299,7 +255,7 @@ async def test_repeated_identical_permanent_ban_is_idempotent() -> None:
         assert await repository.get_cache_revision() == revision_before
     finally:
         await _cleanup_bans([user_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(
@@ -307,12 +263,9 @@ async def test_repeated_identical_permanent_ban_is_idempotent() -> None:
 )
 @pytest.mark.asyncio
 async def test_changed_ban_fails_when_cache_revision_row_is_missing() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     session = _open_session()
     try:
         await session.execute(
@@ -345,7 +298,7 @@ async def test_changed_ban_fails_when_cache_revision_row_is_missing() -> None:
             await restore.commit()
         finally:
             await restore.close()
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(
@@ -353,12 +306,9 @@ async def test_changed_ban_fails_when_cache_revision_row_is_missing() -> None:
 )
 @pytest.mark.asyncio
 async def test_remove_chat_preserves_command_scope_and_returns_removed_record() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     try:
         repository = UserBanRepository()
         await repository.initialize()
@@ -382,7 +332,7 @@ async def test_remove_chat_preserves_command_scope_and_returns_removed_record() 
         assert await repository.get_cache_revision() == revision_before + 1
     finally:
         await _cleanup_bans([user_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(
@@ -390,12 +340,9 @@ async def test_remove_chat_preserves_command_scope_and_returns_removed_record() 
 )
 @pytest.mark.asyncio
 async def test_delete_expired_writes_outbox_and_returns_full_records() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     await _clear_outbox()
     outbox_ids: list[str] = []
     try:
@@ -455,7 +402,7 @@ async def test_delete_expired_writes_outbox_and_returns_full_records() -> None:
     finally:
         await _cleanup_bans([user_id])
         await _cleanup_outbox(outbox_ids)
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(
@@ -463,12 +410,9 @@ async def test_delete_expired_writes_outbox_and_returns_full_records() -> None:
 )
 @pytest.mark.asyncio
 async def test_expired_notification_claim_ack_and_retry_are_owner_scoped() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_id = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     await _clear_outbox()
     outbox_ids: list[str] = []
     try:
@@ -602,7 +546,7 @@ async def test_expired_notification_claim_ack_and_retry_are_owner_scoped() -> No
     finally:
         await _cleanup_bans([user_id])
         await _cleanup_outbox(outbox_ids)
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(
@@ -610,14 +554,11 @@ async def test_expired_notification_claim_ack_and_retry_are_owner_scoped() -> No
 )
 @pytest.mark.asyncio
 async def test_list_statuses_pages_users_and_returns_all_their_scopes() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     user_one = _make_user_id()
     user_two = _make_user_id()
     expired_user = _make_user_id()
-    await _reset_shared_orm_engine()
+    await reset_shared_orm_engine()
     await _insert_bans(
         [
             _row(user_one, "chat", reason="聊天封禁"),
@@ -665,4 +606,4 @@ async def test_list_statuses_pages_users_and_returns_all_their_scopes() -> None:
         }
     finally:
         await _cleanup_bans([user_one, user_two, expired_user])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()

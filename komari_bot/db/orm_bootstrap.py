@@ -39,9 +39,6 @@ def bootstrap_nonebot() -> None:
         raise RuntimeError(msg)
 
 
-_bootstrap_nonebot = bootstrap_nonebot
-
-
 def main(argv: Sequence[str] | None = None) -> None:
     """初始化应用上下文后转发到 nonebot-plugin-orm CLI。
 

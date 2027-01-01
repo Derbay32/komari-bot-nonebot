@@ -8,12 +8,10 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import urlparse
 
 import pytest
 from sqlalchemy import delete
@@ -35,9 +33,12 @@ from tests.config.storage_test_support import (
     LoopThread,
     patch_get_session,
 )
-from tests.pg_support import reset_shared_orm_engine
+from tests.pg_support import (
+    POSTGRES_URL,
+    require_postgres,
+    reset_shared_orm_engine,
+)
 
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
 KEY = "user_data"
 
 
@@ -104,22 +105,6 @@ def _entity(
 
 def _payload(favorability: int = 11) -> UserDataConfigSchema:
     return UserDataConfigSchema(initial_favorability=favorability)
-
-
-def _configured_database_url() -> str:
-    from nonebot import get_driver
-
-    return str(getattr(get_driver().config, "sqlalchemy_database_url", "") or "")
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
 
 
 async def _reset_user_data_table() -> None:
@@ -650,10 +635,7 @@ async def test_transactional_update_validator_failure_rolls_back(
 )
 @pytest.mark.asyncio
 async def test_postgres_insert_if_absent_upsert_and_fetch() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     await reset_shared_orm_engine()
     await _reset_user_data_table()
     storage = _new_storage()
@@ -689,10 +671,7 @@ async def test_postgres_insert_if_absent_upsert_and_fetch() -> None:
 )
 @pytest.mark.asyncio
 async def test_postgres_cas_updates_by_updated_at_and_revision() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     await reset_shared_orm_engine()
     await _reset_user_data_table()
     storage = _new_storage()
@@ -753,10 +732,7 @@ async def test_postgres_cas_updates_by_updated_at_and_revision() -> None:
 )
 @pytest.mark.asyncio
 async def test_postgres_replace_if_revision_and_transactional_row_lock() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     await reset_shared_orm_engine()
     await _reset_user_data_table()
     storage = _new_storage()

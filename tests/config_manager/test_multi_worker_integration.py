@@ -11,9 +11,7 @@ opt-in 开关，且其库地址必须与 nonebot 配置一致，否则跳过。
 from __future__ import annotations
 
 import asyncio
-import os
 import threading
-from urllib.parse import urlparse
 
 import pytest
 from sqlalchemy import delete
@@ -23,28 +21,9 @@ from komari_bot.plugins.config_manager.storage import ConfigStorage, StoredConfi
 from komari_bot.plugins.user_data.config_schema import (
     DynamicConfigSchema as UserDataConfigSchema,
 )
-
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
+from tests.pg_support import POSTGRES_URL, require_postgres
 
 PLUGIN_NAME = "user_data"
-
-
-def _configured_database_url() -> str:
-    from nonebot import get_driver
-
-    return str(
-        getattr(get_driver().config, "sqlalchemy_database_url", "") or ""
-    )
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
 
 
 async def _reset_table() -> None:
@@ -65,10 +44,7 @@ async def _reset_table() -> None:
 )
 @pytest.mark.asyncio
 async def test_config_initialization_and_revision_propagate_across_instances() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
+    require_postgres()
     loop = asyncio.get_running_loop()
     first = ConfigStorage()
     second = ConfigStorage()

@@ -18,12 +18,11 @@ from komari_bot.plugins.character_binding.manager import (
     BindingPersistenceError,
 )
 from tests.character_binding.conftest import (
-    POSTGRES_URL,
     bind_member,
     list_group_bindings,
     lookup_name,
-    require_postgres,
 )
+from tests.pg_support import require_postgres, to_asyncpg_url
 
 if TYPE_CHECKING:
     import asyncpg
@@ -90,14 +89,10 @@ def _sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _asyncpg_url() -> str:
-    return POSTGRES_URL.replace("postgresql+asyncpg://", "postgresql://", 1)
-
-
 async def _open_control_connection() -> "asyncpg.Connection":
     import asyncpg
 
-    return await asyncpg.connect(_asyncpg_url())
+    return await asyncpg.connect(to_asyncpg_url())
 
 
 async def _install_cross_group_pause_trigger(

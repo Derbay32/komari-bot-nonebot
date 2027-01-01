@@ -8,12 +8,10 @@
 
 from __future__ import annotations
 
-import os
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
 from uuid import uuid4
 
 import pytest
@@ -31,7 +29,12 @@ from komari_bot.plugins.komari_roulette import (
     ReplyProjection,
     RouletteCommandService,
 )
-from tests.pg_support import reset_shared_orm_engine
+from tests.pg_support import (
+    POSTGRES_URL,
+    configured_database_url,
+    require_postgres,
+    reset_shared_orm_engine,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
@@ -40,8 +43,6 @@ if TYPE_CHECKING:
 
     from komari_bot.plugins.komari_roulette.domain import RandomSource
 
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
-SQLALCHEMY_URL = os.getenv("SQLALCHEMY_DATABASE_URL", "")
 
 REPAIR_TOKEN_TTL = timedelta(minutes=10)
 
@@ -49,24 +50,6 @@ PG_REQUIRED = pytest.mark.skipif(
     not POSTGRES_URL,
     reason="未设置 KOMARI_TEST_POSTGRES_URL，不能执行 TSK-280 真实 PG 测试",
 )
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left.replace("postgresql+asyncpg://", "postgresql://"))
-    right_parsed = urlparse(right.replace("postgresql+asyncpg://", "postgresql://"))
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
-def require_postgres() -> None:
-    """对每个真实库测试显式执行连接配置与同库守卫。"""
-    if not POSTGRES_URL:
-        pytest.skip("未配置真实 PostgreSQL 测试连接")
-    if not _same_database(POSTGRES_URL, SQLALCHEMY_URL):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 SQLALCHEMY_DATABASE_URL 不一致")
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,7 +108,7 @@ async def create_engine_and_factory() -> AsyncIterator[
     require_postgres()
     await reset_shared_orm_engine()
     engine = create_async_engine(
-        SQLALCHEMY_URL,
+        configured_database_url(),
         pool_pre_ping=True,
         pool_size=4,
         max_overflow=4,

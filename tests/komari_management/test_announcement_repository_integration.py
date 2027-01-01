@@ -9,11 +9,8 @@
 from __future__ import annotations
 
 import asyncio
-import os
-from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
 from uuid import uuid4
 
 import pytest
@@ -29,42 +26,13 @@ from komari_bot.plugins.komari_management.orm_models import (
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
+from tests.pg_support import (
+    POSTGRES_URL,
+    require_postgres,
+    reset_shared_orm_engine,
+)
 
 _D = AnnouncementDispatchRow.__table__
-
-
-def _configured_database_url() -> str:
-    from nonebot import get_driver
-
-    return str(
-        getattr(get_driver().config, "sqlalchemy_database_url", "") or ""
-    )
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
-async def _reset_shared_orm_engine() -> None:
-    """清空 nonebot-plugin-orm 共享引擎连接池（每个测试独立事件循环）。"""
-    from nonebot import require
-
-    require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
-
-    engines = getattr(orm_module, "_engines", None)
-    if not engines:
-        return
-    for engine in list(engines.values()):
-        with suppress(Exception):
-            await engine.dispose()
 
 
 def _open_session() -> "AsyncSession":
@@ -117,9 +85,8 @@ async def _cleanup(request_ids: list[str]) -> None:
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_announcement_claim_is_single_owner_and_replayable() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     run_id = uuid4().hex
     request_id = f"integration-request-{run_id}"
     new_request_id = f"new-request-{run_id}"
@@ -210,15 +177,14 @@ async def test_announcement_claim_is_single_owner_and_replayable() -> None:
         assert reclaimed.state == "claimed"
     finally:
         await _cleanup([request_id, new_request_id, unstarted_request_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_expired_lease_becomes_reconciliation_required_and_blocks_restart() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     run_id = uuid4().hex
     request_id = f"stale-request-{run_id}"
     try:
@@ -265,15 +231,14 @@ async def test_expired_lease_becomes_reconciliation_required_and_blocks_restart(
         assert row.lease_expires_at is None
     finally:
         await _cleanup([request_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_mark_reconciliation_required_is_owner_scoped() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     run_id = uuid4().hex
     request_id = f"recon-request-{run_id}"
     try:
@@ -313,15 +278,14 @@ async def test_mark_reconciliation_required_is_owner_scoped() -> None:
         assert blocked.state == "reconciliation_required"
     finally:
         await _cleanup([request_id])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_complete_requires_live_lease_and_wrong_owner_fails() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     run_id = uuid4().hex
     request_id = f"complete-request-{run_id}"
     stale_request = f"stale-complete-{run_id}"
@@ -379,4 +343,4 @@ async def test_complete_requires_live_lease_and_wrong_owner_fails() -> None:
         )
     finally:
         await _cleanup([request_id, stale_request])
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()

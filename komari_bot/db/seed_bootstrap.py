@@ -44,7 +44,7 @@ from yaml.constructor import ConstructorError
 from komari_bot.config.typed_config import ensure_typed_prompt_model
 from komari_bot.llm.content_budget import validate_utf8_text
 
-from .orm_bootstrap import _bootstrap_nonebot
+from .orm_bootstrap import bootstrap_nonebot
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -364,13 +364,39 @@ async def _seed_optional_decision_prompt(
     return counts
 
 
-async def _seed_database(prompt_values: dict[str, str]) -> tuple[int, int] | None:
-    from komari_bot.db.orm_connection import get_shared_orm_connection_pool
+async def seed_decision_prompt_database(
+    prompt_values: dict[str, str],
+    *,
+    pool: Any | None = None,
+) -> tuple[int, int] | None:
+    """在独立事务中播种可选判定 Prompt；失败只记一条固定诊断。
 
-    return await _seed_optional_decision_prompt(
-        get_shared_orm_connection_pool(),
-        prompt_values,
+    Args:
+        prompt_values: 已校验的十一个正文值。
+        pool: 可注入的连接池（测试专用接缝）；缺省使用共享 ORM 连接池，
+            并在 ``finally`` 中释放共享引擎，确保 CLI 事件循环退出前
+            连接池已被确定性销毁。
+
+    Returns:
+        命中行数与补齐字段数；可选阶段失败（已输出固定诊断）返回 ``None``。
+    """
+    if pool is not None:
+        return await _seed_optional_decision_prompt(pool, prompt_values)
+
+    from komari_bot.db.orm_connection import (
+        dispose_shared_orm_engine,
+        get_shared_orm_connection_pool,
     )
+
+    try:
+        return await _seed_optional_decision_prompt(
+            get_shared_orm_connection_pool(),
+            prompt_values,
+        )
+    finally:
+        # 释放失败不得把已隔离的可选失败升级成第二条诊断或退出码变化。
+        with contextlib.suppress(Exception):
+            await dispose_shared_orm_engine()
 
 
 async def _seed_agent_prompts_with_client(
@@ -469,13 +495,13 @@ def _run_decision_seed(seed_file: Path) -> None:
         return
 
     try:
-        _bootstrap_nonebot()
+        bootstrap_nonebot()
     except Exception:
         print(_DECISION_SEED_UNAVAILABLE_MESSAGE, file=sys.stderr)  # noqa: T201
         return
 
     try:
-        counts = asyncio.run(_seed_database(prompt_values))
+        counts = asyncio.run(seed_decision_prompt_database(prompt_values))
     except Exception:
         print(_DECISION_SEED_UNAVAILABLE_MESSAGE, file=sys.stderr)  # noqa: T201
         return

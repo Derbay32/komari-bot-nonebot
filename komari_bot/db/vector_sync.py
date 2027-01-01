@@ -19,7 +19,6 @@ import asyncio
 import sys
 from contextlib import suppress
 from dataclasses import dataclass
-from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from nonebot import logger
@@ -569,34 +568,22 @@ async def sync_managed_vector_tables(
                 )
 
 
-async def _dispose_shared_orm_engine_if_created() -> None:
-    try:
-        from nonebot_plugin_orm import get_session
-    except ImportError:
-        return
-    try:
-        session = get_session()
-    except Exception:
-        return
-    bind = getattr(session, "bind", None)
-    dispose = getattr(bind, "dispose", None)
-    if callable(dispose):
-        result = dispose()
-        if isawaitable(result):
-            await result
-
-
 async def _run_cli_sync(*, dry_run: bool) -> list[VectorSyncTableResult]:
-    from komari_bot.db.orm_connection import get_shared_orm_connection_pool
+    from komari_bot.db.orm_connection import (
+        dispose_shared_orm_engine,
+        get_shared_orm_connection_pool,
+    )
 
+    # 启动配置非法时就地失败：不建连接池、也不需要释放共享引擎。
     startup_config = load_embedding_startup_config()
-    pool = get_shared_orm_connection_pool()
-    async with pool.acquire() as conn:
-        tuning_config = await load_embedding_tuning_from_connection(conn)
-
-    resolved_config = merge_embedding_config(startup_config, tuning_config)
-    service = EmbeddingService(resolved_config)
+    service: EmbeddingService | None = None
     try:
+        pool = get_shared_orm_connection_pool()
+        async with pool.acquire() as conn:
+            tuning_config = await load_embedding_tuning_from_connection(conn)
+
+        resolved_config = merge_embedding_config(startup_config, tuning_config)
+        service = EmbeddingService(resolved_config)
         return await sync_managed_vector_tables(
             pool=pool,
             startup_config=startup_config,
@@ -604,8 +591,12 @@ async def _run_cli_sync(*, dry_run: bool) -> list[VectorSyncTableResult]:
             dry_run=dry_run,
         )
     finally:
-        await service.cleanup()
-        await _dispose_shared_orm_engine_if_created()
+        # 事件循环退出前确定性收尾：先停自有服务，再释放共享引擎。
+        try:
+            if service is not None:
+                await service.cleanup()
+        finally:
+            await dispose_shared_orm_engine()
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:

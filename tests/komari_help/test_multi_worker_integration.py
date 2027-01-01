@@ -8,9 +8,6 @@ plugin_name 并清理写入的 help 行与扫描租约。
 from __future__ import annotations
 
 import asyncio
-import os
-from contextlib import suppress
-from urllib.parse import urlparse
 from uuid import uuid4
 
 import asyncpg
@@ -18,57 +15,26 @@ import pytest
 
 from komari_bot.db.pgvector_schema import get_vector_column_dimension
 from komari_bot.plugins.komari_help.engine import HelpEngine
-
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
-
-
-def _configured_database_url() -> str:
-    from nonebot import get_driver
-
-    return str(getattr(get_driver().config, "sqlalchemy_database_url", "") or "")
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
-def _asyncpg_url() -> str:
-    return POSTGRES_URL.replace("postgresql+asyncpg://", "postgresql://")
-
-
-async def _reset_shared_orm_engine() -> None:
-    from nonebot import require
-
-    require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
-
-    engines = getattr(orm_module, "_engines", None)
-    if not engines:
-        return
-    for engine in list(engines.values()):
-        with suppress(Exception):
-            await engine.dispose()
+from tests.pg_support import (
+    POSTGRES_URL,
+    require_postgres,
+    reset_shared_orm_engine,
+    to_asyncpg_url,
+)
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_help_scan_lease_and_auto_sync_are_multi_worker_safe() -> None:
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 
     run_id = uuid4().hex
     plugin_name = f"demo_plugin_{run_id}"
     worker_tokens = [f"worker-1-{run_id}", f"worker-2-{run_id}"]
     pool = get_shared_orm_connection_pool()
-    admin = await asyncpg.connect(_asyncpg_url())
+    admin = await asyncpg.connect(to_asyncpg_url())
     try:
         dimension = await get_vector_column_dimension(
             pool,
@@ -135,4 +101,4 @@ async def test_help_scan_lease_and_auto_sync_are_multi_worker_safe() -> None:
             plugin_name,
         )
         await admin.close()
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()

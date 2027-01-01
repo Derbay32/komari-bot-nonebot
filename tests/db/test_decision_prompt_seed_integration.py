@@ -9,16 +9,20 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import asyncpg
 import pytest
 import yaml
 
 from komari_bot.config.typed_config import ensure_typed_prompt_model
-from komari_bot.db.seed_bootstrap import DEFAULT_DECISION_SEED_FILE
+from komari_bot.db.seed_bootstrap import (
+    DEFAULT_DECISION_SEED_FILE,
+    seed_decision_prompt_database,
+)
 from tests.db.tsk197_gate_support import (
     POSTGRES_URL,
     SKIP_NO_POSTGRES,
@@ -26,9 +30,12 @@ from tests.db.tsk197_gate_support import (
     drop_scratch_database,
     recreate_scratch_database,
     run_bootstrap,
-    same_database,
     scratch_url,
 )
+from tests.pg_support import same_database
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CLI_MODULE = "komari_bot.db.seed_bootstrap"
@@ -53,98 +60,6 @@ LEGACY_UPDATED_AT = datetime(2024, 1, 1, tzinfo=UTC)
 
 #: Prompt 强类型表继承自 ``TypedPromptModel`` 的存储专用字段（非正文）。
 PROMPT_STORAGE_FIELDS = frozenset({"id", "revision", "updated_at"})
-
-#: 外部故障注入驱动：只包装共享连接池边界，仍然调用真实的
-#: ``seed_bootstrap.main``（不重实现 CLI），也不 patch 任何播种/校验/业务
-#: 逻辑。代理把每条 SQL 原样转发给真实 asyncpg 连接；仅当租约实际观察到
-#: 判定 Prompt 查询、且底层真实 ``acquire`` 上下文已退出（连接已归还真实
-#: 池）之后，才抛出带哨兵的合成归还异常。
-RELEASE_PROBE_DRIVER = '''
-"""外部故障注入驱动（集成测试写到临时目录后以子进程运行）。"""
-
-from __future__ import annotations
-
-import os
-import sys
-from contextlib import asynccontextmanager
-from typing import Any
-
-from komari_bot.config.typed_config import ensure_typed_prompt_model
-from komari_bot.db import orm_connection
-
-SENTINEL = os.environ["TSK182_RELEASE_SENTINEL"]
-
-DECISION_TABLE = str(ensure_typed_prompt_model("komari_decision").__tablename__)
-
-_real_get_pool = orm_connection.get_shared_orm_connection_pool
-
-
-class SyntheticReleaseError(RuntimeError):
-    """模拟可选租约归还（release）阶段的外部故障。"""
-
-
-class _ProbeConnection:
-    """真实 asyncpg 连接的透明代理：只观察判定 Prompt 查询，其余原样转发。"""
-
-    def __init__(self, raw: Any, observed: list[str]) -> None:
-        self._raw = raw
-        self._observed = observed
-
-    def _note(self, sql: object) -> None:
-        # 只记录**第一条**实际发往判定 Prompt 表的查询（即该租约确实观察到了
-        # 可选查询），不改变任何 SQL 语义。
-        if DECISION_TABLE in str(sql) and not self._observed:
-            self._observed.append(str(sql))
-
-    async def fetchrow(self, sql: str, *args: Any) -> Any:
-        self._note(sql)
-        return await self._raw.fetchrow(sql, *args)
-
-    async def fetchval(self, sql: str, *args: Any) -> Any:
-        self._note(sql)
-        return await self._raw.fetchval(sql, *args)
-
-    async def fetch(self, sql: str, *args: Any) -> Any:
-        self._note(sql)
-        return await self._raw.fetch(sql, *args)
-
-    async def execute(self, sql: str, *args: Any) -> Any:
-        self._note(sql)
-        return await self._raw.execute(sql, *args)
-
-    def transaction(self, *args: Any, **kwargs: Any) -> Any:
-        return self._raw.transaction(*args, **kwargs)
-
-
-class _ProbePool:
-    """共享连接池代理：只包装 ``acquire``，其余属性转发真实池。"""
-
-    def __init__(self, real: Any) -> None:
-        self._real = real
-
-    @asynccontextmanager
-    async def acquire(self):
-        observed: list[str] = []
-        async with self._real.acquire() as raw:
-            yield _ProbeConnection(raw, observed)
-        # 底层真实 acquire 上下文已退出（连接已归还真实池）之后才注入故障。
-        if observed:
-            raise SyntheticReleaseError(f"release failed [{SENTINEL}]")
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._real, name)
-
-
-def _probe_pool() -> _ProbePool:
-    return _ProbePool(_real_get_pool())
-
-
-orm_connection.get_shared_orm_connection_pool = _probe_pool
-
-from komari_bot.db import seed_bootstrap  # noqa: E402
-
-sys.exit(seed_bootstrap.main(sys.argv[1:]) or 0)
-'''
 
 pytestmark = [
     SKIP_NO_POSTGRES,
@@ -193,30 +108,6 @@ def _run_seed_cli(
         cli_args.extend(["--agent-seed-file", str(PROJECT_ROOT / ".nonexistent-agent-seed.yaml")])
     return subprocess.run(
         [sys.executable, "-m", CLI_MODULE, *cli_args],
-        cwd=PROJECT_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=300,
-    )
-
-
-def _run_release_probe_cli(
-    url: str,
-    driver: Path,
-    *args: str,
-) -> subprocess.CompletedProcess[str]:
-    """以子进程运行故障注入驱动（真实 ``seed_bootstrap.main`` + 真实库）。"""
-    env = os.environ.copy()
-    env["SQLALCHEMY_DATABASE_URL"] = url
-    env["PYTHONPATH"] = str(PROJECT_ROOT)
-    env["TSK182_RELEASE_SENTINEL"] = RELEASE_SENTINEL
-    cli_args = list(args)
-    if "--agent-seed-file" not in cli_args:
-        cli_args.extend(["--agent-seed-file", str(PROJECT_ROOT / ".nonexistent-agent-seed.yaml")])
-    return subprocess.run(
-        [sys.executable, str(driver), *cli_args],
         cwd=PROJECT_ROOT,
         env=env,
         capture_output=True,
@@ -541,40 +432,67 @@ async def test_optional_write_failure_rolls_back_only_optional_work(
         await drop_scratch_database(str(scratch["database"]))
 
 
+class _SyntheticReleaseError(RuntimeError):
+    """模拟可选租约归还（release）阶段的外部故障。"""
+
+
+class _ReleaseProbePool:
+    """最小归还故障注入池：真实 ``acquire`` 上下文退出后才抛合成异常。"""
+
+    def __init__(self, real: asyncpg.Pool) -> None:
+        self._real = real
+        self.acquire_calls = 0
+        self.release_failures = 0
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[Any]:
+        async with self._real.acquire() as connection:
+            self.acquire_calls += 1
+            yield connection
+        # 底层真实 acquire 已退出（连接已归还真实池）之后才注入故障。
+        self.release_failures += 1
+        raise _SyntheticReleaseError(RELEASE_SENTINEL)
+
+    async def close(self) -> None:
+        await self._real.close()
+
+
 async def test_optional_lease_release_failure_after_mandatory_commit_is_isolated(
-    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """可选租约归还失败（提交后）：命令不阻止独立服务，诊断固定、无异常外泄。
+    """可选租约归还失败（提交后）：诊断固定、无异常外泄、写入不被撤销。
 
-    真实隔离库 + 真实 CLI 入口，只在共享连接池边界注入外部故障：实际
-    观察到判定 Prompt 查询的那次租约在底层真实 acquire 上下文结束之后
-    抛出带哨兵的合成归还异常（真实 SQL 与事务不变）。可选阶段属于可选
-    错误边界，因此不得让独立服务的启动变成失败，也不得
-    把原始异常回显给用户。
+    真实隔离库 + 真实播种 seam：把一条真实 ``asyncpg`` 连接池包进最小探针
+    池，只在该次租约的底层 ``acquire`` 上下文退出之后抛出带哨兵的合成归还
+    异常（真实 SQL 与事务不变）。可选阶段属于可选错误边界，因此不得让独立
+    服务的启动变成失败，也不得把原始异常回显给用户。
     """
-    scratch, url = await _prepare_head_scratch("_tsk182_decision_seed_release")
+    scratch, _url = await _prepare_head_scratch("_tsk182_decision_seed_release")
+    values = _sentinel_values()
+    real_pool = await asyncpg.create_pool(**scratch, min_size=1, max_size=2)
+    probe_pool = _ReleaseProbePool(real_pool)
     try:
-        driver = tmp_path / "release_probe_driver.py"
-        driver.write_text(RELEASE_PROBE_DRIVER, encoding="utf-8")
-        decision_path = _write_decision_seed_file(
-            tmp_path / "decision-with-sentinel.yaml",
-            _sentinel_values(),
-        )
+        counts = await seed_decision_prompt_database(values, pool=probe_pool)
+        captured = capsys.readouterr()
 
-        result = _run_release_probe_cli(
-            url,
-            driver,
-            "--decision-seed-file",
-            str(decision_path),
-        )
-        output = _combined(result)
+        assert counts is None
+        assert probe_pool.acquire_calls == 1
+        assert probe_pool.release_failures == 1
+        assert captured.out == ""
+        assert captured.err.count(OPTIONAL_UNAVAILABLE_MESSAGE) == 1, captured.err
+        assert RELEASE_SENTINEL not in captured.err, "归还失败的原始异常不得外泄"
+        assert SENTINEL not in captured.err, "可选失败诊断不得回显判定正文"
+        assert "Traceback" not in captured.err, captured.err
 
-        # 提交后发生的归还失败不证明可选写入被撤销：不据此断言判定行
-        # 缺失，也不回滚/删除已经持久化的可选行。
-        assert result.returncode == 0, output
-        assert output.count(OPTIONAL_UNAVAILABLE_MESSAGE) == 1, output
-        assert RELEASE_SENTINEL not in output, "归还失败的原始异常不得外泄"
-        assert SENTINEL not in output, "可选失败诊断不得回显判定正文"
-        assert "Traceback" not in output, output
+        # 提交后发生的归还失败不证明可选写入被撤销：行必须已经持久化。
+        connection = await asyncpg.connect(**scratch)
+        try:
+            row = await _fetch_decision_row(connection)
+        finally:
+            await connection.close()
+        assert row is not None, "提交后的归还失败不得回滚已写入的判定行"
+        for field, text in values.items():
+            assert row[field] == text
     finally:
+        await probe_pool.close()
         await drop_scratch_database(str(scratch["database"]))

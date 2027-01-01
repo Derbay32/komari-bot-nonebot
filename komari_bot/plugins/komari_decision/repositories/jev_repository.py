@@ -38,10 +38,10 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from sqlalchemy.orm import aliased
 from sqlmodel import col
 
+from komari_bot.db.orm_connection import get_shared_orm_engine
 from komari_bot.decision.jev import EventIdentity
 from komari_bot.plugins.komari_decision.config_schema import (
     KomariDecisionConfigSchema,
@@ -55,6 +55,8 @@ from komari_bot.plugins.komari_decision.orm_models import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
+
+    from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 SCHEDULER_LOCK_NAMESPACE: Final = 1262765379
 """与迁移的停用触发器共用的 advisory lock 命名空间。"""
@@ -662,19 +664,8 @@ class JevDecisionRepository:
 
     async def _open_ownership_connection(self) -> AsyncConnection:
         """从共享 ORM 绑定的公开 API 取得一条**自有**专用连接。"""
-        session = self._session_factory()
-        try:
-            bind = session.bind
-        finally:
-            await session.close()
-        if isinstance(bind, AsyncEngine):
-            return await bind.connect()
-        if isinstance(bind, AsyncConnection):
-            # 会话绑定在调用方自有连接上：从它的公开 engine 另取一条，
-            # 绝不借用（更不会关闭）调用方的连接。
-            return await bind.engine.connect()
-        msg = "判定存储无法从会话绑定取得异步引擎"
-        raise RuntimeError(msg)
+        engine = await get_shared_orm_engine(self._session_factory)
+        return await engine.connect()
 
     async def _reconcile_dead_owners(self, session: AsyncSession) -> None:
         """探测已停止实例：**取得**其会话锁才算已死，活着的一律不动。"""

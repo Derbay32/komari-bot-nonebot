@@ -25,9 +25,10 @@ import asyncpg
 import pytest
 from asyncpg.exceptions import InsufficientPrivilegeError
 
+from tests.pg_support import POSTGRES_URL, to_asyncpg_url
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
 SQLALCHEMY_URL = os.getenv("SQLALCHEMY_DATABASE_URL", "")
 
 #: 无门控数据库时跳过集成测试（两个 gate 共用同一守卫）。
@@ -37,20 +38,9 @@ SKIP_NO_POSTGRES = pytest.mark.skipif(
 )
 
 
-def same_database(left: str, right: str) -> bool:
-    """两个连接串是否指向同一个数据库（主机/端口/库名一致）。"""
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
 def parse_dsn(url: str) -> dict[str, Any]:
     """把 asyncpg/SQLAlchemy 连接串解析为 asyncpg 连接参数。"""
-    parsed = urlparse(url.replace("postgresql+asyncpg://", "postgresql://"))
+    parsed = urlparse(to_asyncpg_url(url))
     return {
         "host": parsed.hostname,
         "port": parsed.port or 5432,

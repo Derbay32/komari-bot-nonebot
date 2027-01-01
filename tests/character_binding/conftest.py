@@ -2,48 +2,18 @@
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
 from uuid import uuid4
 
 import pytest
 
 from komari_bot.plugins.character_binding.manager import CharacterBindingManager
-from tests.pg_support import reset_shared_orm_engine
+
+#: 本包内多个真实库用例的共享守卫（实现只有 ``tests.pg_support`` 一处）。
+from tests.pg_support import require_postgres, reset_shared_orm_engine
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-
-POSTGRES_URL = os.environ.get("KOMARI_TEST_POSTGRES_URL", "")
-
-
-def _configured_database_url() -> str:
-    """读取 NoneBot 实际传给 ORM driver 的连接串。"""
-    from nonebot import get_driver
-
-    return str(getattr(get_driver().config, "sqlalchemy_database_url", "") or "")
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
-def require_postgres() -> None:
-    """对每个真实库测试显式执行连接配置与同库守卫。"""
-    if not POSTGRES_URL:
-        pytest.skip("未配置真实 PostgreSQL 测试连接")
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip(
-            "KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致"
-        )
-
 
 @pytest.fixture
 def app_id() -> str:

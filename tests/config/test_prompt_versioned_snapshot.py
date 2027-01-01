@@ -13,9 +13,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
-from contextlib import suppress
-from urllib.parse import urlparse
 
 import pytest
 from sqlalchemy import delete
@@ -29,8 +26,10 @@ from komari_bot.config.prompt_storage import (
 from komari_bot.plugins.komari_decision.prompt_schema import (
     RESOURCE_ID as DECISION_RESOURCE_ID,
 )
-
-POSTGRES_URL = os.getenv("KOMARI_TEST_POSTGRES_URL", "")
+from tests.pg_support import (
+    require_postgres,
+    reset_shared_orm_engine,
+)
 
 #: 与 Schema 字段集一致的手写字面量顺序（不读取生产默认值当期望答案）。
 DECISION_FIELDS = (
@@ -46,45 +45,6 @@ DECISION_FIELDS = (
     "summary_request_criteria_true",
     "summary_request_criteria_false",
 )
-
-
-def _configured_database_url() -> str:
-    from nonebot import get_driver
-
-    return str(getattr(get_driver().config, "sqlalchemy_database_url", "") or "")
-
-
-def _same_database(left: str, right: str) -> bool:
-    left_parsed = urlparse(left)
-    right_parsed = urlparse(right)
-    return (
-        left_parsed.hostname == right_parsed.hostname
-        and (left_parsed.port or 5432) == (right_parsed.port or 5432)
-        and left_parsed.path == right_parsed.path
-    )
-
-
-def _require_gate() -> None:
-    if not POSTGRES_URL:
-        pytest.skip("未设置 KOMARI_TEST_POSTGRES_URL，跳过集成测试")
-    if not _same_database(POSTGRES_URL, _configured_database_url()):
-        pytest.skip("KOMARI_TEST_POSTGRES_URL 与 nonebot sqlalchemy_database_url 不一致")
-
-
-async def _reset_shared_orm_engine() -> None:
-    """pytest-asyncio 每个用例一个事件循环：先释放共享引擎连接池。"""
-
-    from nonebot import require
-
-    require("nonebot_plugin_orm")
-    import nonebot_plugin_orm as orm_module
-
-    engines = getattr(orm_module, "_engines", None)
-    if not engines:
-        return
-    for engine in list(engines.values()):
-        with suppress(Exception):
-            await engine.dispose()
 
 
 def _prompt_data(revision_marker: str) -> dict[str, str]:
@@ -146,8 +106,8 @@ def _assert_snapshot_consistent(snapshot: StoredPrompt, marker: str) -> None:
 @pytest.mark.asyncio
 async def test_snapshot_returns_stored_text_with_matching_revision() -> None:
     """AC：一次读取同时得到正文、修订号与写入时间。"""
-    _require_gate()
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     try:
         await _drop_prompt_row()
         assert await _write_revision(0, "rev-1") == 1
@@ -161,14 +121,14 @@ async def test_snapshot_returns_stored_text_with_matching_revision() -> None:
         assert snapshot.updated_at == written.updated_at
     finally:
         await _drop_prompt_row()
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.asyncio
 async def test_returned_snapshot_is_unchanged_by_later_refresh() -> None:
     """AC：已返回的快照是防御性副本，后续修订不改写它。"""
-    _require_gate()
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     try:
         await _drop_prompt_row()
         assert await _write_revision(0, "rev-1") == 1
@@ -186,14 +146,14 @@ async def test_returned_snapshot_is_unchanged_by_later_refresh() -> None:
         assert first.prompt_data is not second.prompt_data
     finally:
         await _drop_prompt_row()
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
 
 
 @pytest.mark.asyncio
 async def test_concurrent_revisions_never_mix_text_and_revision() -> None:
     """AC：并发刷新下，任一次读取的正文与修订号必须来自同一次存储读取。"""
-    _require_gate()
-    await _reset_shared_orm_engine()
+    require_postgres()
+    await reset_shared_orm_engine()
     try:
         await _drop_prompt_row()
         assert await _write_revision(0, "rev-1") == 1
@@ -228,4 +188,4 @@ async def test_concurrent_revisions_never_mix_text_and_revision() -> None:
         assert max(seen) >= 2
     finally:
         await _drop_prompt_row()
-        await _reset_shared_orm_engine()
+        await reset_shared_orm_engine()
