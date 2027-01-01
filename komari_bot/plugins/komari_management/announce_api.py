@@ -7,7 +7,7 @@ import json
 import math
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, Protocol
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException
@@ -432,6 +432,45 @@ async def _cancel_unstarted_claim(
         return False
 
 
+@dataclass(slots=True)
+class _ClaimAttempt:
+    """一次公告请求的幂等占坑生命周期状态。
+
+    ``started`` 只在第一条平台发送真正开始前一刻置位；``claim_released`` 记录
+    未开始占坑是否已从账本删除。终止分支据两者决定回滚占坑还是标记人工对账。
+    """
+
+    request_id: str
+    owner_token: str
+    started: bool = False
+    claim_released: bool = False
+
+
+async def _abort_unstarted_claim(
+    *,
+    dispatches: AnnouncementDispatchProtocol,
+    attempt: _ClaimAttempt,
+    status_code: int,
+    detail: str,
+    release_failed_detail: str,
+) -> NoReturn:
+    """释放尚未开始的占坑，并抛出对应的发送前错误。
+
+    释放成功时抛业务状态码（403/503），释放失败时统一改报 503 并提示人工核对。
+    两条分支都已尝试过释放，因此 ``attempt.claim_released`` 准确反映账本终态，
+    外层 ``except BaseException`` 不会重复写对账。
+    """
+    released = await _cancel_unstarted_claim(
+        dispatches=dispatches,
+        request_id=attempt.request_id,
+        owner_token=attempt.owner_token,
+    )
+    if not released:
+        raise HTTPException(status_code=503, detail=release_failed_detail)
+    attempt.claim_released = True
+    raise HTTPException(status_code=status_code, detail=detail)
+
+
 def _adjudicate_target(group_id: int) -> _GroupAdmissionVerdict:
     """对单个公告目标执行一次 BUSINESS 裁决（效果前最后一个同步步骤）。
 
@@ -595,56 +634,41 @@ def create_announce_router(
                 case "claimed":
                     pass
 
-            bots = get_bots()
-            if not bots:
-                released = await _cancel_unstarted_claim(
-                    dispatches=dispatches,
-                    request_id=request_id,
-                    owner_token=owner_token,
-                )
-                if not released:
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Bot 不在线，且公告账本释放失败，请人工核对后再试",
-                    )
-                raise HTTPException(status_code=503, detail="Bot 不在线，无法发送消息")
-
+            # 从读取 Bot 集合到 complete() 的全部步骤共用一个失败保护范围：
+            # 任何发送前异常或取消都先撤销未开始占坑，只有真正开始发送或释放
+            # 失败才落人工对账（ADR-0012「裁决是效果前的最后一个同步步骤」）。
+            attempt = _ClaimAttempt(request_id=request_id, owner_token=owner_token)
             try:
-                snapshot = await _discover_bot_group_routes(bots)
-            except Exception as exc:
-                logger.error(
-                    "[Komari Management] 在线群路由探测失败: error_type={}",
-                    type(exc).__name__,
-                )
-                released = await _cancel_unstarted_claim(
-                    dispatches=dispatches,
-                    request_id=request_id,
-                    owner_token=owner_token,
-                )
-                if not released:
-                    raise HTTPException(
+                bots = get_bots()
+                if not bots:
+                    await _abort_unstarted_claim(
+                        dispatches=dispatches,
+                        attempt=attempt,
                         status_code=503,
-                        detail=(
+                        detail="Bot 不在线，无法发送消息",
+                        release_failed_detail=(
+                            "Bot 不在线，且公告账本释放失败，请人工核对后再试"
+                        ),
+                    )
+
+                try:
+                    snapshot = await _discover_bot_group_routes(bots)
+                except Exception as exc:
+                    logger.error(
+                        "[Komari Management] 在线群路由探测失败: error_type={}",
+                        type(exc).__name__,
+                    )
+                    await _abort_unstarted_claim(
+                        dispatches=dispatches,
+                        attempt=attempt,
+                        status_code=503,
+                        detail="在线群路由探测失败，未发送任何消息",
+                        release_failed_detail=(
                             "在线群路由探测失败，且公告账本释放失败，"
                             "请人工核对后再试"
                         ),
-                    ) from exc
-                raise HTTPException(
-                    status_code=503,
-                    detail="在线群路由探测失败，未发送任何消息",
-                ) from exc
-            except BaseException:
-                # 尚未发出任何消息就被取消：尽力释放未开始占坑后传播取消。
-                await _cancel_unstarted_claim(
-                    dispatches=dispatches,
-                    request_id=request_id,
-                    owner_token=owner_token,
-                )
-                raise
+                    )
 
-            claim_released = False
-            started = False
-            try:
                 results: list[AnnounceResult] = []
                 admitted_count = 0
                 for index, group_id in enumerate(payload.group_ids):
@@ -662,9 +686,8 @@ def create_announce_router(
                         # ADR-0012：受限目标静默跳过，不产生结果、不计失败。
                         continue
                     if verdict == "unavailable":
-                        # 这些 raise 必须在 try 内：共享的 BaseException 分支
-                        # 才能把「已开始发送」或「释放失败」转为人工对账。
-                        if started:
+                        if attempt.started:
+                            # 已发出部分目标：禁止回滚，转人工对账并中止剩余。
                             audit.metadata["reconciliation_required"] = True
                             raise HTTPException(  # noqa: TRY301
                                 status_code=503,
@@ -673,21 +696,15 @@ def create_announce_router(
                                     "已中止剩余发送并标记人工对账"
                                 ),
                             )
-                        claim_released = await _cancel_unstarted_claim(
+                        await _abort_unstarted_claim(
                             dispatches=dispatches,
-                            request_id=request_id,
-                            owner_token=owner_token,
-                        )
-                        if claim_released:
-                            message = "群准入运行时不可用"
-                        else:
-                            message = (
+                            attempt=attempt,
+                            status_code=503,
+                            detail="群准入运行时不可用",
+                            release_failed_detail=(
                                 "群准入运行时不可用，且公告账本释放失败，"
                                 "请人工核对后再试"
-                            )
-                        raise HTTPException(  # noqa: TRY301
-                            status_code=503,
-                            detail=message,
+                            ),
                         )
                     admitted_count += 1
                     candidates = snapshot.routes.get(group_id, ())
@@ -703,7 +720,7 @@ def create_announce_router(
                         )
                     else:
                         # 裁决与平台发送之间不得插入无关 await。
-                        started = True
+                        attempt.started = True
                         results.append(
                             await _send_group_announcement(
                                 group_id=group_id,
@@ -718,23 +735,15 @@ def create_announce_router(
                         await asyncio.sleep(announce_send_interval_seconds)
 
                 if admitted_count == 0:
-                    claim_released = await _cancel_unstarted_claim(
+                    await _abort_unstarted_claim(
                         dispatches=dispatches,
-                        request_id=request_id,
-                        owner_token=owner_token,
-                    )
-                    if claim_released:
-                        status_code = 403
-                        message = "全部目标群处于受限状态"
-                    else:
-                        status_code = 503
-                        message = (
+                        attempt=attempt,
+                        status_code=403,
+                        detail="全部目标群处于受限状态",
+                        release_failed_detail=(
                             "全部目标群处于受限状态，且公告账本释放失败，"
                             "请人工核对后再试"
-                        )
-                    raise HTTPException(  # noqa: TRY301
-                        status_code=status_code,
-                        detail=message,
+                        ),
                     )
 
                 success_count = sum(
@@ -759,19 +768,29 @@ def create_announce_router(
                 )
                 _require_completed_dispatch(completed=completed)
             except BaseException:
-                # 已释放未开始占坑时不再写对账（DELETE 后的 UPDATE 不会复活行）；
-                # 释放失败或已有目标开始发送时标记对账，禁止重放重复发送。
-                if not claim_released:
-                    try:
-                        await dispatches.mark_reconciliation_required(
-                            request_id=request_id,
-                            owner_token=owner_token,
-                        )
-                    except Exception as exc:
-                        logger.critical(
-                            "[Komari Management] 公告对账状态写入失败: error_type={}",
-                            type(exc).__name__,
-                        )
+                # 已释放未开始占坑时不再写对账（DELETE 后的 UPDATE 不会复活行）。
+                if attempt.claim_released:
+                    raise
+                if not attempt.started:
+                    # 尚未发出任何消息却仍持有占坑：先撤销占坑；只有撤销失败才
+                    # 需要人工对账，避免把可重试的请求永久卡在 409。
+                    attempt.claim_released = await _cancel_unstarted_claim(
+                        dispatches=dispatches,
+                        request_id=request_id,
+                        owner_token=owner_token,
+                    )
+                    if attempt.claim_released:
+                        raise
+                try:
+                    await dispatches.mark_reconciliation_required(
+                        request_id=request_id,
+                        owner_token=owner_token,
+                    )
+                except Exception as exc:
+                    logger.critical(
+                        "[Komari Management] 公告对账状态写入失败: error_type={}",
+                        type(exc).__name__,
+                    )
                 raise
 
             audit.metadata.update(

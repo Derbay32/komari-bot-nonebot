@@ -17,6 +17,7 @@ ID 可正常重试；已有目标群开始发送后再遇准入 503 时立即中
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from uuid import uuid4
 
@@ -416,6 +417,209 @@ async def test_announce_partial_send_then_unavailable_marks_reconciliation(
 
     assert replayed.status_code == 409, "部分已发后重放必须被拒绝"
     assert _sent_group_ids(bot) == [group_ids[0]], "重放不得造成重复发送"
+
+
+class _RecordingDispatchRepository(InMemoryAnnouncementDispatchRepository):
+    """记录占坑释放与对账写入的内存账本（可脚本化释放结果）。"""
+
+    def __init__(
+        self,
+        *,
+        release_result: bool = True,
+        release_error: Exception | None = None,
+    ) -> None:
+        super().__init__()
+        self.release_result = release_result
+        self.release_error = release_error
+        self.cancel_calls: list[str] = []
+        self.reconciliation_calls: list[str] = []
+
+    async def cancel_unstarted(
+        self,
+        *,
+        request_id: str,
+        owner_token: str,
+    ) -> bool:
+        self.cancel_calls.append(request_id)
+        if self.release_error is not None:
+            raise self.release_error
+        if not self.release_result:
+            return False
+        return await super().cancel_unstarted(
+            request_id=request_id,
+            owner_token=owner_token,
+        )
+
+    async def mark_reconciliation_required(
+        self,
+        *,
+        request_id: str,
+        owner_token: str,
+    ) -> None:
+        self.reconciliation_calls.append(request_id)
+        await super().mark_reconciliation_required(
+            request_id=request_id,
+            owner_token=owner_token,
+        )
+
+
+async def test_announce_bot_lookup_error_releases_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bot 集合读取异常发生在发送前，同样先释放未开始占坑以便重试。
+
+    未预期的内部异常仍原样上抛（500），但不得让幂等占坑永久卡在 409。
+    """
+    scripted = ScriptedAdjudicate("admitted")
+    install_scripted(monkeypatch, scripted)
+    bot = FakeBot()
+    repo = _RecordingDispatchRepository()
+    request_id = "announce-bot-lookup-error"
+    group_ids = [int(ALLOWED_GROUP_ID)]
+    lookup = {"fails": True}
+
+    def _bots() -> dict[str, FakeBot]:
+        if lookup["fails"]:
+            raise RuntimeError("Bot 集合不可用")  # noqa: TRY003
+        return {"bot": bot}
+
+    monkeypatch.setattr("nonebot.get_bots", _bots)
+    AUDIT.clear()
+
+    async with asgi_client(_build_app(repo)) as client:
+        with pytest.raises(RuntimeError, match="Bot 集合不可用"):
+            await client.post(
+                f"{API_PREFIX}/maintenance",
+                headers=_headers(request_id),
+                json=_payload(group_ids),
+            )
+        assert repo.reconciliation_calls == [], "未开始占坑不应标记人工对账"
+        assert repo.cancel_calls == [request_id], "未开始占坑未被释放"
+        assert bot.sent_messages == []
+
+        lookup["fails"] = False
+        retried = await client.post(
+            f"{API_PREFIX}/maintenance",
+            headers=_headers(request_id),
+            json=_payload(group_ids),
+        )
+
+    assert retried.status_code == 200, "未开始占坑未释放，重试被卡死"
+    assert _sent_group_ids(bot) == group_ids
+
+
+async def test_announce_cancel_during_interval_releases_unstarted_claim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """发送前取消（首个目标不可达）必须释放未开始占坑，而非标记人工对账。"""
+    from komari_bot.plugins.komari_management import announce_api
+
+    scripted = ScriptedAdjudicate("admitted")
+    install_scripted(monkeypatch, scripted)
+    # 目标群都不在 Bot 的群列表里：首个目标只记为 unreachable，未开始发送。
+    bot = FakeBot(groups=[{"group_id": 10999, "group_name": "旁人群", "member_count": 1}])
+    monkeypatch.setattr("nonebot.get_bots", lambda: {"bot": bot})
+    repo = _RecordingDispatchRepository()
+    request_id = "announce-cancel-during-interval"
+    group_ids = [int(ALLOWED_GROUP_ID), int(RESTRICTED_GROUP_ID)]
+    cancelled = {"armed": True}
+
+    async def _sleep(_delay: float) -> None:
+        if cancelled["armed"]:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(announce_api.asyncio, "sleep", _sleep)
+    AUDIT.clear()
+
+    async with asgi_client(_build_app(repo, send_interval_seconds=2.5)) as client:
+        with pytest.raises(asyncio.CancelledError):
+            await client.post(
+                f"{API_PREFIX}/maintenance",
+                headers=_headers(request_id),
+                json=_payload(group_ids),
+            )
+        assert bot.sent_messages == [], "取消前不得发出任何消息"
+        assert repo.cancel_calls == [request_id], "未开始占坑未被释放"
+        assert repo.reconciliation_calls == [], "未开始占坑不应标记人工对账"
+
+        cancelled["armed"] = False
+        retried = await client.post(
+            f"{API_PREFIX}/maintenance",
+            headers=_headers(request_id),
+            json=_payload(group_ids),
+        )
+
+    assert retried.status_code == 200, "未开始占坑未释放，重试被卡死"
+
+
+_DEPLOYED_PRE_SEND_PATHS = ("offline", "probe_error", "all_restricted")
+_RELEASE_FAILURES = ("returns_false", "raises")
+
+
+def _install_pre_send_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> FakeBot:
+    """按发送前失败点装配脚本化准入、Bot 与路由探测。"""
+    from komari_bot.plugins.komari_management import announce_api
+
+    bot = FakeBot()
+    if path == "offline":
+        install_scripted(monkeypatch, ScriptedAdjudicate("admitted"))
+        monkeypatch.setattr("nonebot.get_bots", dict)
+        return bot
+
+    install_scripted(
+        monkeypatch,
+        ScriptedAdjudicate("restricted" if path == "all_restricted" else "admitted"),
+    )
+    monkeypatch.setattr("nonebot.get_bots", lambda: {"bot": bot})
+    if path == "probe_error":
+        async def _probe(_bots: Any) -> Any:
+            raise RuntimeError("在线群路由探测失败")
+
+        monkeypatch.setattr(announce_api, "_discover_bot_group_routes", _probe)
+    return bot
+
+
+@pytest.mark.parametrize("release_failure", _RELEASE_FAILURES)
+@pytest.mark.parametrize("path", _DEPLOYED_PRE_SEND_PATHS)
+async def test_announce_failed_release_marks_reconciliation_uniformly(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    release_failure: str,
+) -> None:
+    """发送前各路径的占坑释放失败一律回落到人工对账，重放被拒绝。"""
+    bot = _install_pre_send_failure(monkeypatch, path)
+    repo = _RecordingDispatchRepository(
+        release_result=release_failure != "returns_false",
+        release_error=(
+            RuntimeError("账本不可写") if release_failure == "raises" else None
+        ),
+    )
+    request_id = f"announce-release-failure-{path}-{release_failure}"
+    group_ids = [int(ALLOWED_GROUP_ID)]
+    AUDIT.clear()
+
+    async with asgi_client(_build_app(repo)) as client:
+        failed = await client.post(
+            f"{API_PREFIX}/maintenance",
+            headers=_headers(request_id),
+            json=_payload(group_ids),
+        )
+        assert failed.status_code == 503
+        assert "公告账本释放失败" in failed.json()["detail"]
+        assert bot.sent_messages == [], "释放失败路径不得发出任何消息"
+        assert repo.reconciliation_calls == [request_id]
+        assert repo.cancel_calls, "释放失败前必须先尝试释放未开始占坑"
+
+        replayed = await client.post(
+            f"{API_PREFIX}/maintenance",
+            headers=_headers(request_id),
+            json=_payload(group_ids),
+        )
+
+    assert replayed.status_code == 409, "释放失败的占坑必须转为人工对账并拒绝重放"
 
 
 async def test_announce_each_target_adjudicated_with_business_intent(
