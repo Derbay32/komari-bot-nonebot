@@ -15,18 +15,18 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from komari_bot.plugins.group_admission import (
+    AdmissionQualification,
     QQAdmissionToken,
+    QQAuthorityAdapter,
     QQBindClaim,
     QQEffectDecision,
     QQInitialBindRequest,
     QQVerifiedBindingSession,
     adjudicate,
+    clear_qq_authority,
     get_runtime_state,
+    install_qq_authority,
     recheck_qq_effect,
-    register_qq_ban_checker,
-    register_qq_binding_session_resolver,
-    register_qq_group_resolver,
-    register_qq_initial_bind_claimer,
 )
 
 from .reply_evidence import (
@@ -103,72 +103,26 @@ class QQBindingCoordinator:
             and self._claims.get(record.claim.session_code) is record
         )
 
-    @staticmethod
-    def _positive_int(value: object) -> int | None:
-        if isinstance(value, bool):
-            return None
-        if isinstance(value, int) and value > 0:
-            return value
-        if isinstance(value, str) and value.strip().isdigit():
-            parsed = int(value.strip())
-            return parsed if parsed > 0 else None
-        return None
-
-    async def _resolve_group(
-        self,
-        app_id: str,
-        group_openid: str,
-    ) -> tuple[int | None, bool]:
-        try:
-            raw_group_id = await self._group_resolver(app_id, group_openid)
-        except Exception:
-            return None, False
-        group_id = self._positive_int(raw_group_id)
-        if raw_group_id is not None and group_id is None:
-            return None, False
-        return group_id, True
-
-    async def _claim_authority(
-        self,
-        request: QQInitialBindRequest,
-    ) -> bool:
-        group_id, resolver_ok = await self._resolve_group(
-            request.app_id,
-            request.group_openid,
-        )
-        if not resolver_ok:
-            return False
-        if group_id is None:
-            return get_runtime_state().effective_revision is not None
-        decision = adjudicate([group_id])
-        return (
-            decision.qualification.value == "business"
-            and decision.effective_revision is not None
-        )
-
-    async def _is_banned(self, member_qq: int) -> bool | None:
-        if self._ban_checker is None:
-            return False
-        try:
-            return await self._ban_checker(member_qq, "command")
-        except Exception:
-            return None
-
     async def start(self) -> None:
         if self._active:
             return
+        ban_checker = self._ban_checker
+        if ban_checker is None:
+            # A missing ban authority is a wiring error, not a fail-open mode.
+            raise ValueError("ban_checker is required")  # noqa: TRY003
         self._active = True
         set_runtime_collectors(self._collectors)
-        register_qq_group_resolver(
-            self._group_resolver,
-            member_resolver=self._member_resolver,
+        install_qq_authority(
+            QQAuthorityAdapter(
+                resolve_group=self._group_resolver,
+                claim_initial_bind=self.claim_initial_bind,
+                resolve_binding_session=self.resolve_verified_binding_session,
+                is_command_banned=ban_checker,
+                claim_is_current=self._claim_is_current,
+                binding_session_is_current=self._binding_session_is_current,
+                resolve_member=self._member_resolver,
+            )
         )
-        register_qq_initial_bind_claimer(
-            self.claim_initial_bind,
-            validator=self._validate_challenge_token,
-        )
-        register_qq_binding_session_resolver(self.resolve_verified_binding_session)
-        register_qq_ban_checker(self._ban_checker)
         register_evidence_receiver(self.accept_reply_evidence)
 
     async def close(self) -> None:
@@ -176,10 +130,7 @@ class QQBindingCoordinator:
         self._active = False
         if should_reset:
             self.reset_generation()
-        register_qq_group_resolver(None)
-        register_qq_initial_bind_claimer(None)
-        register_qq_binding_session_resolver(None)
-        register_qq_ban_checker(None)
+        clear_qq_authority()
         register_evidence_receiver(None)
         set_runtime_collectors(())
 
@@ -212,15 +163,16 @@ class QQBindingCoordinator:
             or not request.qq_message_id
         ):
             return None
-        authority_ok = await self._claim_authority(request)
-        if not authority_ok or not self._active or generation != self._generation:
-            return None
         key = self._key(request)
         async with self._lock_for(key):
             if not self._active or generation != self._generation:
                 return None
-            authority_ok = await self._claim_authority(request)
-            if not authority_ok or not self._active or generation != self._generation:
+            # One authority read, inside the lock: the lock is the last step
+            # before the mutation, so a pre-lock probe would add nothing but a
+            # second cross-plugin round trip.
+            if not await self._claim_authority(request):
+                return None
+            if not self._active or generation != self._generation:
                 return None
             return self._claim_initial_bind_locked(
                 request=request,
@@ -228,6 +180,32 @@ class QQBindingCoordinator:
                 key=key,
                 generation=generation,
             )
+
+    async def _claim_authority(
+        self,
+        request: QQInitialBindRequest,
+    ) -> bool:
+        """Ask group_admission whether an initial /bind claim may be opened.
+
+        ``group_admission`` is the only interpreter of the admission policy
+        (ADR-0012); this coordinator only supplies the group mapping it already
+        owns.  An unmapped group may challenge only while an effective policy
+        revision exists.
+        """
+        try:
+            mapped_group_id = await self._group_resolver(
+                request.app_id,
+                request.group_openid,
+            )
+        except Exception:
+            return False
+        if mapped_group_id is None:
+            return get_runtime_state().effective_revision is not None
+        decision = adjudicate([mapped_group_id])
+        return (
+            decision.qualification is AdmissionQualification.BUSINESS
+            and decision.effective_revision is not None
+        )
 
     def _claim_initial_bind_locked(
         self,
@@ -278,29 +256,39 @@ class QQBindingCoordinator:
         self._claims[claim.session_code] = record
         return claim
 
-    async def _validate_challenge_token(self, token: QQAdmissionToken) -> bool:
+    def _claim_is_current(self, token: QQAdmissionToken) -> bool:
+        """Synchronous pure freshness predicate for one challenge claim.
+
+        Reads only this coordinator's own immutable records; it must never await
+        or do I/O (``QQAuthorityAdapter.claim_is_current`` contract).  It is what
+        replaces the former cross-plugin re-resolution round trip: freshness of a
+        claim this coordinator already owns is a local fact.
+        """
         claim = token.claim
         if claim is None:
             return False
         record = self._claims.get(claim.session_code)
         if record is None or not self._record_current(record):
             return False
-        if (
-            record.claim is not claim
-            or not claim.is_new
-            or token.qq_message_id != claim.qq_message_id
-        ):
-            return False
-        generation = self._generation
-        if not await self._claim_authority(record.request):
-            return False
         return (
-            self._active
-            and generation == self._generation
-            and token.app_id == record.claim.app_id
-            and token.group_openid == record.claim.group_openid
-            and token.member_openid == record.claim.member_openid
+            record.claim is claim
+            and claim.is_new
+            and token.qq_message_id == claim.qq_message_id
+            and token.app_id == claim.app_id
+            and token.group_openid == claim.group_openid
+            and token.member_openid == claim.member_openid
             and token.connection_generation == self._generation
+        )
+
+    def _binding_session_is_current(
+        self,
+        session: QQVerifiedBindingSession,
+    ) -> bool:
+        """Synchronous pure freshness predicate for one verified session."""
+        record = self._claims.get(session.session_code)
+        return (
+            record is not None
+            and record.verified is session
             and self._record_current(record)
         )
 
@@ -373,7 +361,7 @@ class QQBindingCoordinator:
             return None
         return group_id, member_qq
 
-    async def _authorize_evidence(
+    async def _authorize_evidence(  # noqa: PLR0911 — 每个失败分支都必须显式拒绝
         self,
         *,
         record: _BindingRecord,
@@ -381,28 +369,45 @@ class QQBindingCoordinator:
         group_id: int,
         member_qq: int,
     ) -> int | None:
-        mapped_group_id, resolver_ok = await self._resolve_group(
-            record.claim.app_id,
-            record.claim.group_openid,
-        )
+        """Re-read admission authority for evidence in the ADR-0012 order.
+
+        The mapped group must not conflict, the group must be admitted, the ban
+        authority gets one read, and the admission decision is the last
+        synchronous step after that await.
+        """
+        ban_checker = self._ban_checker
+        if ban_checker is None:
+            return None
+        try:
+            mapped_group_id = await self._group_resolver(
+                record.claim.app_id,
+                record.claim.group_openid,
+            )
+        except Exception:
+            return None
         if (
-            not resolver_ok
-            or (mapped_group_id is not None and mapped_group_id != group_id)
+            (mapped_group_id is not None and mapped_group_id != group_id)
             or not self._active
             or generation != self._generation
         ):
             return None
         decision = adjudicate([group_id])
-        if decision.qualification.value != "business" or decision.effective_revision is None:
+        if (
+            decision.qualification is not AdmissionQualification.BUSINESS
+            or decision.effective_revision is None
+        ):
             return None
-        banned = await self._is_banned(member_qq)
-        if banned is None or banned:
+        try:
+            banned = await ban_checker(member_qq, "command")
+        except Exception:
+            return None
+        if banned:
             return None
         decision = adjudicate([group_id])
         if (
             not self._active
             or generation != self._generation
-            or decision.qualification.value != "business"
+            or decision.qualification is not AdmissionQualification.BUSINESS
             or decision.effective_revision is None
         ):
             return None
@@ -425,6 +430,13 @@ class QQBindingCoordinator:
         *,
         effect: str,
     ) -> QQEffectDecision:
+        """Delegate one effect recheck to the shared admission authority.
+
+        The coordinator only contributes liveness: while it is closed nothing may
+        be admitted.  Claim/session freshness is already part of the atomic
+        adapter, so this is a single pass, not a coordinator pre-check followed by
+        the same check again inside ``group_admission``.
+        """
         scope: Literal["business", "binding_challenge", "binding"]
         match effect:
             case "business" | "binding_challenge" | "binding":
@@ -438,34 +450,6 @@ class QQBindingCoordinator:
                 reason_code="coordinator_closed",
                 effective_policy_revision=None,
             )
-        if scope == "binding_challenge" and not await self._validate_challenge_token(token):
-            return QQEffectDecision(
-                allowed=False,
-                effect="binding_challenge",
-                reason_code="challenge_unavailable",
-                effective_policy_revision=None,
-            )
-        if scope == "binding":
-            session = token.verified_session
-            if session is None:
-                return QQEffectDecision(
-                    allowed=False,
-                    effect="binding",
-                    reason_code="binding_unavailable",
-                    effective_policy_revision=None,
-                )
-            record = self._claims.get(session.session_code)
-            if (
-                record is None
-                or record.verified is not session
-                or not self._record_current(record)
-            ):
-                return QQEffectDecision(
-                    allowed=False,
-                    effect="binding",
-                    reason_code="binding_unavailable",
-                    effective_policy_revision=None,
-                )
         return await recheck_qq_effect(token, effect=scope)
 
 

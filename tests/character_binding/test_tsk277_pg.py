@@ -65,6 +65,7 @@ from tests.group_admission.qq_admission_support import (
     QQProbeBot,
     dispatch_qq,
     event_gate_context,
+    install_qq_authority_adapter,
     make_group_at,
 )
 from tests.group_admission.registry_isolation_support import registry_isolation_context
@@ -2153,7 +2154,7 @@ async def test_real_handler_denied_send_finally_revokes_completed_session(
                     async def resolve_group(_app_id: str, _group_openid: str) -> int:
                         return current.group_id
 
-                    admission.register_qq_group_resolver(resolve_group)
+                    install_qq_authority_adapter(resolve_group=resolve_group)
                     try:
                         bot = QQProbeBot(current.app_id)
                         await dispatch_qq(
@@ -2217,7 +2218,7 @@ async def test_real_handler_denied_send_finally_revokes_completed_session(
                         )
                     finally:
                         module.set_binding_wizard(None)
-                        admission.register_qq_group_resolver(None)
+                        admission.clear_qq_authority()
                         reply_evidence.set_runtime_collectors(())
         finally:
             await _cleanup(engine, current)

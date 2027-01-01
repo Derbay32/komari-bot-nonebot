@@ -52,6 +52,11 @@ async def _empty_fetcher(_message_id: int) -> dict[str, object]:
     return {}
 
 
+async def _never_banned(_member_qq: int, _scope: str) -> bool:
+    """装配协调器时的显式封禁权限：谁都没被封禁。"""
+    return False
+
+
 @contextmanager
 def _real_binding_package() -> Iterator[Any]:
     with registry_isolation_context(), _real_character_binding_package() as package:
@@ -115,6 +120,7 @@ def _build_coordinator(
     return package.QQBindingCoordinator(
         collectors=collectors,
         group_resolver=resolve_group,
+        ban_checker=_never_banned,
         clock=clock,
     )
 
@@ -131,9 +137,9 @@ async def test_real_coordinator_claim_is_one_shot_and_generation_bound(
     with _real_binding_package() as binding:
         admission = require_qq_contract(
             "QQInitialBindRequest",
-            "register_qq_group_resolver",
-            "register_qq_initial_bind_claimer",
-            "register_qq_binding_session_resolver",
+            "QQAuthorityAdapter",
+            "install_qq_authority",
+            "clear_qq_authority",
         )
         assert hasattr(binding, "QQBindingCoordinator")
         clock = FrozenClock()
@@ -229,6 +235,35 @@ async def test_inflight_old_generation_claim_cannot_survive_invalidation(
                 await coordinator.close()
 
     assert result is None
+
+
+@pytest.mark.asyncio
+async def test_claim_initial_bind_reads_group_authority_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """一次 /bind 认领只做一次群解析：锁内一次，不再锁前预读。"""
+    await _prepare_runtime(monkeypatch)
+    resolver_calls: list[str] = []
+
+    async def resolve_group(_app_id: str, group_openid: str) -> int | None:
+        resolver_calls.append(group_openid)
+        return None
+
+    with _real_binding_package() as binding:
+        admission = require_qq_contract("QQInitialBindRequest")
+        coordinator = _build_coordinator(
+            binding,
+            clock=FrozenClock(),
+            resolve_group=resolve_group,
+        )
+        await coordinator.start()
+        try:
+            claim = await coordinator.claim_initial_bind(_request(admission))
+        finally:
+            await coordinator.close()
+
+    assert claim is not None
+    assert resolver_calls == [GROUP_OPENID]
 
 
 @pytest.mark.asyncio

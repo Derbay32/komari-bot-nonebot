@@ -401,7 +401,7 @@ async def test_maintenance_admission_is_canonical_and_ignores_business_switch(
                     "a policy-revoked group must not advance"
                 )
     finally:
-        group_admission.register_qq_group_resolver(None)
+        group_admission.clear_qq_authority()
         await delete_roulette_config(harness.engine)
 
 
@@ -522,6 +522,9 @@ async def _installed_lifecycle_qq_authority(
     from komari_bot.plugins.config_manager import manager as manager_module
     from komari_bot.plugins.user_ban.service import UserBanService
     from tests.group_admission.management_support import prepare_control_plane
+    from tests.group_admission.qq_admission_support import (
+        install_qq_authority_adapter,
+    )
     from tests.group_admission.runtime_support import (
         AdmissionStorageFake,
         stored_policy,
@@ -565,10 +568,11 @@ async def _installed_lifecycle_qq_authority(
                 character_name="Seat 1",
                 bot_self_id="tsk279-test-bot",
             )
-            group_admission.register_qq_group_resolver(
-                resolve_group, member_resolver=resolve_member
+            install_qq_authority_adapter(
+                resolve_group=resolve_group,
+                member_resolver=resolve_member,
+                ban_checker=ban_checker,
             )
-            group_admission.register_qq_ban_checker(ban_checker)
             try:
                 async with lifecycle_context(monkeypatch) as ctx:
                     # Capture the real installed business gate without replacing
@@ -616,8 +620,7 @@ async def _installed_lifecycle_qq_authority(
                         business_gate=captured_gate["business_gate"],
                     )
             finally:
-                group_admission.register_qq_group_resolver(None)
-                group_admission.register_qq_ban_checker(None)
+                group_admission.clear_qq_authority()
     finally:
         manager_module.get_config_storage = original_get_config_storage
         with suppress(Exception):

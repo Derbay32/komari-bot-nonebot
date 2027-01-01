@@ -750,7 +750,7 @@ async def test_stop_while_owned_recovery_waits_on_group_lock_settles(
             assert ctx.scheduler.get_job(CLEANUP_JOB_ID) is None
             assert ctx.scheduler.get_job("foreign-other-plugin-job") is not None
     finally:
-        group_admission.register_qq_group_resolver(None)
+        group_admission.clear_qq_authority()
         await delete_roulette_config(harness.engine)
 
 

@@ -1,8 +1,14 @@
 """QQ group admission contract and effect recheck seam.
 
 The QQ adapter has a separate identity space from OneBot.  This module keeps
-that distinction explicit and exposes only callback seams to the binding and
-ban plugins; it never imports either plugin.
+that distinction explicit and exposes one atomic authority adapter to the
+binding and ban plugins; it never imports either plugin.
+
+The whole external authority surface is installed in one assignment
+(:func:`install_qq_authority`) and withdrawn in one (:func:`clear_qq_authority`),
+so a reader always sees a complete authority or none at all.  Policy stays here:
+no adapter member may interpret admission policy, and none of them may be
+skipped, because that is exactly how a half-wired seam silently admits effects.
 """
 
 from __future__ import annotations
@@ -29,7 +35,10 @@ type QQBindingSessionResolver = Callable[
 ]
 type QQBanChecker = Callable[[int, str], Awaitable[bool]]
 type QQMemberResolver = Callable[[str, str, str], Awaitable[int | None]]
-type QQClaimValidator = Callable[[QQAdmissionToken], Awaitable[bool]]
+#: 同步纯新鲜度谓词：只读调用方自己的不可变记录，禁止 await 或 I/O。
+type QQClaimValidator = Callable[[QQAdmissionToken], bool]
+#: 同步纯新鲜度谓词：只读调用方自己的不可变记录，禁止 await 或 I/O。
+type QQSessionValidator = Callable[[QQVerifiedBindingSession], bool]
 
 QQ_ADMISSION_STATE_KEY = "komari_bot.group_admission.qq_admission"
 
@@ -91,49 +100,58 @@ class QQEffectDecision:
     effective_policy_revision: int | None
 
 
-@dataclass(slots=True)
-class _QQCallbacks:
-    group_resolver: QQGroupResolver | None = None
-    initial_bind_claimer: QQInitialBindClaimer | None = None
-    binding_session_resolver: QQBindingSessionResolver | None = None
-    ban_checker: QQBanChecker | None = None
-    member_resolver: QQMemberResolver | None = None
-    claim_validator: QQClaimValidator | None = None
+@dataclass(frozen=True, slots=True, kw_only=True)
+class QQAuthorityAdapter:
+    """One atomic installation of every external QQ authority read.
+
+    ``group_admission`` never imports the binding or ban plugin; this object is
+    the whole dependency-inversion surface (ADR-0012).  Nothing here interprets
+    policy: every member is a read the admission runtime is not allowed to
+    perform itself, so the adapter can never grow an ``is_group_allowed``.
+
+    ``is_command_banned`` is required: a missing ban checker must be an
+    installation-time ``TypeError``, never a silent fail-open.  It is still
+    called only for evidence-proven numeric QQ ids, so an unmapped member is
+    never gated globally by ``openid``.
+
+    ``claim_is_current`` and ``binding_session_is_current`` are synchronous pure
+    freshness predicates over the caller's own immutable records.  They must not
+    await or do I/O: their only job is to let the caller re-publish a fact it
+    already owns after an awaited authority read, instead of a round-trip
+    re-resolution.  Both are re-evaluated *after* the last ``await`` of an effect
+    recheck, so a record invalidated while awaiting can never be admitted.
+    """
+
+    resolve_group: QQGroupResolver
+    claim_initial_bind: QQInitialBindClaimer
+    resolve_binding_session: QQBindingSessionResolver
+    is_command_banned: QQBanChecker
+    claim_is_current: QQClaimValidator
+    binding_session_is_current: QQSessionValidator
+    resolve_member: QQMemberResolver | None = None
 
 
-_callbacks = _QQCallbacks()
+#: One atomic slot: readers observe the previous complete adapter or this one.
+_authority: QQAuthorityAdapter | None = None
 
 
-def register_qq_group_resolver(
-    resolver: QQGroupResolver | None,
-    *,
-    member_resolver: QQMemberResolver | None = None,
-) -> None:
-    """Install the canonical app/group and optional member resolvers."""
-    _callbacks.group_resolver = resolver
-    _callbacks.member_resolver = member_resolver if resolver is not None else None
+def install_qq_authority(adapter: QQAuthorityAdapter) -> None:
+    """Atomically publish one complete QQ authority, replacing any previous.
+
+    A single frozen-adapter assignment is the atomicity: no observer can see a
+    half-wired surface.  ``None`` is rejected on purpose, so "no authority" can
+    only be expressed through :func:`clear_qq_authority`.
+    """
+    if not isinstance(adapter, QQAuthorityAdapter):
+        raise TypeError("install_qq_authority requires a QQAuthorityAdapter")  # noqa: TRY003
+    global _authority  # noqa: PLW0603
+    _authority = adapter
 
 
-def register_qq_initial_bind_claimer(
-    claimer: QQInitialBindClaimer | None,
-    *,
-    validator: QQClaimValidator | None = None,
-) -> None:
-    """Install the one-shot initial binding challenge claimer."""
-    _callbacks.initial_bind_claimer = claimer
-    _callbacks.claim_validator = validator if claimer is not None else None
-
-
-def register_qq_binding_session_resolver(
-    resolver: QQBindingSessionResolver | None,
-) -> None:
-    """Install the evidence-backed temporary binding session resolver."""
-    _callbacks.binding_session_resolver = resolver
-
-
-def register_qq_ban_checker(checker: QQBanChecker | None) -> None:
-    """Install a checker that accepts only evidence-proven numeric QQ IDs."""
-    _callbacks.ban_checker = checker
+def clear_qq_authority() -> None:
+    """Atomically withdraw every QQ authority; idempotent and fail-closed."""
+    global _authority  # noqa: PLW0603
+    _authority = None
 
 
 def _now() -> datetime:
@@ -185,13 +203,14 @@ def _qq_app_id(bot: object) -> str | None:
     return app_id.strip()
 
 
-async def _current_group(app_id: str, group_openid: str) -> tuple[int | None, bool]:
+async def _current_group(
+    authority: QQAuthorityAdapter,
+    app_id: str,
+    group_openid: str,
+) -> tuple[int | None, bool]:
     """Return (group id, resolver succeeded).  ``None`` is a real miss."""
-    resolver = _callbacks.group_resolver
-    if resolver is None:
-        return None, False
     try:
-        group_id = await resolver(app_id, group_openid)
+        group_id = await authority.resolve_group(app_id, group_openid)
     except Exception:
         return None, False
     canonical = _positive_int(group_id)
@@ -210,12 +229,19 @@ def _policy_result(group_id: int) -> tuple[bool, int | None]:
     )
 
 
-async def _is_banned(member_qq: int | None) -> bool | None:
-    checker = _callbacks.ban_checker
-    if member_qq is None or checker is None:
+async def _is_banned(
+    authority: QQAuthorityAdapter,
+    member_qq: int | None,
+) -> bool | None:
+    """Return ``None`` when the ban authority itself is unavailable.
+
+    ``member_qq is None`` means no evidence-proven numeric QQ, so the member is
+    never gated by ``openid``: that is ``False`` by design, not a fallback.
+    """
+    if member_qq is None:
         return False
     try:
-        return await checker(member_qq, "command")
+        return await authority.is_command_banned(member_qq, "command")
     except Exception:
         return None
 
@@ -239,6 +265,7 @@ def _valid_verified_session(
 
 
 async def _qualify_mapped_group(
+    authority: QQAuthorityAdapter,
     app_id: str,
     group_openid: str,
     member_openid: str,
@@ -246,7 +273,7 @@ async def _qualify_mapped_group(
     group_id: int,
 ) -> QQAdmissionToken | None:
     member_qq: int | None = None
-    member_resolver = _callbacks.member_resolver
+    member_resolver = authority.resolve_member
     if member_resolver is not None:
         try:
             member_qq = _positive_int(
@@ -255,7 +282,7 @@ async def _qualify_mapped_group(
         except Exception:
             return None
     admitted, revision = _policy_result(group_id)
-    banned = await _is_banned(member_qq)
+    banned = await _is_banned(authority, member_qq)
     admitted_after, revision_after = _policy_result(group_id)
     if (
         not admitted
@@ -282,17 +309,19 @@ async def _qualify_mapped_group(
 
 
 async def _qualify_verified_session(
+    authority: QQAuthorityAdapter,
     app_id: str,
     group_openid: str,
     member_openid: str,
     qq_message_id: str,
 ) -> tuple[bool, QQAdmissionToken | None]:
     """Return whether a missing binding session may continue to challenge."""
-    resolver = _callbacks.binding_session_resolver
-    if resolver is None:
-        return True, None
     try:
-        verified = await resolver(app_id, group_openid, member_openid)
+        verified = await authority.resolve_binding_session(
+            app_id,
+            group_openid,
+            member_openid,
+        )
     except Exception:
         return False, None
     if verified is None:
@@ -304,7 +333,7 @@ async def _qualify_verified_session(
         member_openid=member_openid,
     )
     admitted, revision = _policy_result(verified.group_id)
-    banned = await _is_banned(verified.member_qq)
+    banned = await _is_banned(authority, verified.member_qq)
     admitted_after, revision_after = _policy_result(verified.group_id)
     if (
         not valid_session
@@ -335,6 +364,7 @@ async def _qualify_verified_session(
 
 
 async def _qualify_challenge(
+    authority: QQAuthorityAdapter,
     app_id: str,
     group_openid: str,
     member_openid: str,
@@ -344,8 +374,7 @@ async def _qualify_challenge(
     if command != "/bind":
         return None
     revision = _runtime_module._runtime.get_state().effective_revision
-    claimer = _callbacks.initial_bind_claimer
-    if revision is None or claimer is None:
+    if revision is None:
         return None
     request = QQInitialBindRequest(
         app_id=app_id,
@@ -355,7 +384,7 @@ async def _qualify_challenge(
         command=command,
     )
     try:
-        claim = await claimer(request)
+        claim = await authority.claim_initial_bind(request)
     except Exception:
         return None
     revision = _runtime_module._runtime.get_state().effective_revision
@@ -394,14 +423,16 @@ async def qualify_qq_event(
         return None
     app_id = _qq_app_id(bot)
     values = _event_values(event)
-    if app_id is None or values is None:
+    authority = _authority
+    if app_id is None or values is None or authority is None:
         return None
     group_openid, member_openid, qq_message_id, command = values
-    group_id, resolver_ok = await _current_group(app_id, group_openid)
+    group_id, resolver_ok = await _current_group(authority, app_id, group_openid)
     if not resolver_ok:
         return None
     if group_id is not None:
         return await _qualify_mapped_group(
+            authority,
             app_id,
             group_openid,
             member_openid,
@@ -409,6 +440,7 @@ async def qualify_qq_event(
             group_id,
         )
     continue_to_challenge, token = await _qualify_verified_session(
+        authority,
         app_id,
         group_openid,
         member_openid,
@@ -417,6 +449,7 @@ async def qualify_qq_event(
     if token is not None or not continue_to_challenge:
         return token
     return await _qualify_challenge(
+        authority,
         app_id,
         group_openid,
         member_openid,
@@ -438,7 +471,15 @@ async def recheck_qq_effect(
     *,
     effect: QQScope,
 ) -> QQEffectDecision:
-    """Re-read all authority needed immediately before a QQ-side effect."""
+    """Re-read all authority needed immediately before a QQ-side effect.
+
+    The installed adapter is captured once per call: an install that happens
+    while this call is awaiting is observed by the next call, never halfway
+    through this one.  Every branch performs each asynchronous cross-plugin read
+    at most once and finishes with the synchronous admission decision, so the
+    effect is always judged against the policy that is current at the moment of
+    the effect (ADR-0012).
+    """
     if effect not in {"business", "binding_challenge", "binding"}:
         return QQEffectDecision(
             allowed=False,
@@ -455,102 +496,46 @@ async def recheck_qq_effect(
             effective_policy_revision=_runtime_module._runtime.get_state().effective_revision,
         )
 
+    authority = _authority
+    if authority is None:
+        return reject("authority_unavailable")
     if not isinstance(token, QQAdmissionToken) or token.scope != effect:
         return reject("scope_mismatch")
     if effect == "binding_challenge":
-        return await _recheck_challenge(token, effect, reject)
-    return await _recheck_authorized_effect(token, effect, reject)
-
-
-async def _recheck_authorized_effect(
-    token: QQAdmissionToken,
-    effect: QQScope,
-    reject: Callable[[str], QQEffectDecision],
-) -> QQEffectDecision:
-    group_id, member_qq, identity_error = await _resolve_effect_identity(
-        token,
-        effect,
-    )
-    if identity_error is not None or group_id is None:
-        return reject(identity_error or "group_unavailable")
-    banned = await _is_banned(member_qq)
-    ban_error = "ban_unavailable" if banned is None else "user_banned" if banned else None
-    if ban_error is not None:
-        return reject(ban_error)
+        return await _recheck_challenge(authority, token, effect, reject)
     if effect == "binding":
-        binding_error = await _recheck_binding_authority(
-            token,
-            group_id,
-            member_qq,
-        )
-        if binding_error is not None:
-            return reject(binding_error)
+        return await _recheck_binding(authority, token, effect, reject)
+    return await _recheck_business(authority, token, effect, reject)
+
+
+def _policy_decision(effect: QQScope, group_id: int) -> QQEffectDecision:
+    """Final synchronous admission step for one already-authorized effect."""
     admitted, revision = _policy_result(group_id)
-    if not admitted:
-        return QQEffectDecision(
-            allowed=False,
-            effect=effect,
-            reason_code="policy_restricted",
-            effective_policy_revision=revision,
-        )
     return QQEffectDecision(
-        allowed=True,
+        allowed=admitted,
         effect=effect,
-        reason_code="policy_admitted",
+        reason_code="policy_admitted" if admitted else "policy_restricted",
         effective_policy_revision=revision,
     )
 
 
-async def _recheck_challenge(
+async def _recheck_business(
+    authority: QQAuthorityAdapter,
     token: QQAdmissionToken,
     effect: QQScope,
     reject: Callable[[str], QQEffectDecision],
 ) -> QQEffectDecision:
-    validator = _callbacks.claim_validator
-    if validator is None:
-        return reject("challenge_unavailable")
-    try:
-        valid = await validator(token)
-    except Exception:
-        return reject("challenge_unavailable")
-    revision = _runtime_module._runtime.get_state().effective_revision
-    if (
-        not valid
-        or token.claim is None
-        or token.claim.expires_at <= _now()
-        or revision is None
-    ):
-        return reject("challenge_expired")
-    return QQEffectDecision(
-        allowed=True,
-        effect=effect,
-        reason_code="binding_challenge_allowed",
-        effective_policy_revision=revision,
-    )
-
-
-async def _resolve_effect_identity(
-    token: QQAdmissionToken,
-    effect: QQScope,
-) -> tuple[int | None, int | None, str | None]:
-    if effect == "business":
-        return await _resolve_business_identity(token)
-    return await _resolve_binding_identity(token)
-
-
-async def _resolve_business_identity(
-    token: QQAdmissionToken,
-) -> tuple[int | None, int | None, str | None]:
     group_id, resolver_ok = await _current_group(
+        authority,
         token.app_id,
         token.group_openid,
     )
     if not resolver_ok or group_id is None:
-        return None, None, "group_unavailable"
+        return reject("group_unavailable")
     if token.group_id != group_id:
-        return None, None, "scope_mismatch"
+        return reject("scope_mismatch")
     member_qq = token.member_qq
-    member_resolver = _callbacks.member_resolver
+    member_resolver = authority.resolve_member
     if member_resolver is not None:
         try:
             member_qq = _positive_int(
@@ -561,86 +546,111 @@ async def _resolve_business_identity(
                 )
             )
         except Exception:
-            return None, None, "member_unavailable"
-    return group_id, member_qq, None
+            return reject("member_unavailable")
+    banned = await _is_banned(authority, member_qq)
+    if banned is None:
+        return reject("ban_unavailable")
+    if banned:
+        return reject("user_banned")
+    return _policy_decision(effect, group_id)
 
 
-async def _resolve_binding_identity(
+async def _recheck_binding(  # noqa: PLR0911 — 每个失败分支都必须显式拒绝
+    authority: QQAuthorityAdapter,
     token: QQAdmissionToken,
-) -> tuple[int | None, int | None, str | None]:
-    resolver = _callbacks.binding_session_resolver
-    if resolver is None:
-        return None, None, "binding_unavailable"
+    effect: QQScope,
+    reject: Callable[[str], QQEffectDecision],
+) -> QQEffectDecision:
+    """One pass: resolve session, formal group, ban, then sync freshness."""
     try:
-        session = await resolver(
+        session = await authority.resolve_binding_session(
             token.app_id,
             token.group_openid,
             token.member_openid,
         )
     except Exception:
-        return None, None, "binding_unavailable"
+        return reject("binding_unavailable")
     if session is None or not _valid_verified_session(
         session,
         app_id=token.app_id,
         group_openid=token.group_openid,
         member_openid=token.member_openid,
     ):
-        return None, None, "binding_expired"
+        return reject("binding_expired")
     if (
         token.verified_session is not session
         or session.connection_generation != token.connection_generation
         or token.group_id != session.group_id
         or token.member_qq != session.member_qq
     ):
-        return None, None, "scope_mismatch"
-    return session.group_id, session.member_qq, None
-
-
-async def _recheck_binding_authority(
-    token: QQAdmissionToken,
-    group_id: int,
-    member_qq: int | None,
-) -> str | None:
-    formal_error = await _check_binding_formal_group(token, group_id)
-    if formal_error is not None:
-        return formal_error
-    latest_group_id, latest_member_qq, latest_error = (
-        await _resolve_binding_identity(token)
-    )
-    if latest_error is not None:
-        return latest_error
-    if latest_group_id != group_id or latest_member_qq != member_qq:
-        return "scope_mismatch"
-    return None
-
-
-async def _check_binding_formal_group(
-    token: QQAdmissionToken,
-    group_id: int,
-) -> str | None:
+        return reject("scope_mismatch")
     formal_group_id, resolver_ok = await _current_group(
+        authority,
         token.app_id,
         token.group_openid,
     )
     if not resolver_ok:
-        return "group_unavailable"
-    if formal_group_id is not None and formal_group_id != group_id:
-        return "scope_mismatch"
-    return None
+        return reject("group_unavailable")
+    if formal_group_id is not None and formal_group_id != session.group_id:
+        return reject("scope_mismatch")
+    banned = await _is_banned(authority, session.member_qq)
+    if banned is None:
+        return reject("ban_unavailable")
+    if banned:
+        return reject("user_banned")
+    # The freshness predicate is synchronous and free, but it must run after the
+    # last await: cancelling, resetting or closing the owning coordinator while
+    # the ban authority was in flight still has to reject this effect.
+    if not authority.binding_session_is_current(session):
+        return reject("binding_expired")
+    return _policy_decision(effect, session.group_id)
+
+
+async def _recheck_challenge(
+    authority: QQAuthorityAdapter,
+    token: QQAdmissionToken,
+    effect: QQScope,
+    reject: Callable[[str], QQEffectDecision],
+) -> QQEffectDecision:
+    """One pass: local claim freshness, one group read, freshness again."""
+    if not authority.claim_is_current(token):
+        return reject("challenge_unavailable")
+    claim = token.claim
+    if claim is None or claim.expires_at <= _now():
+        return reject("challenge_expired")
+    group_id, resolver_ok = await _current_group(
+        authority,
+        token.app_id,
+        token.group_openid,
+    )
+    if not resolver_ok:
+        return reject("group_unavailable")
+    revision = _runtime_module._runtime.get_state().effective_revision
+    if revision is None or not authority.claim_is_current(token):
+        return reject("challenge_expired")
+    if group_id is not None:
+        # A group mapped after the challenge was minted is judged by its current
+        # policy: an unknown group may challenge, a restricted one may not.
+        return _policy_decision(effect, group_id)
+    return QQEffectDecision(
+        allowed=True,
+        effect=effect,
+        reason_code="binding_challenge_allowed",
+        effective_policy_revision=revision,
+    )
 
 
 __all__ = [
     "QQ_ADMISSION_STATE_KEY",
     "QQAdmissionToken",
+    "QQAuthorityAdapter",
     "QQBindClaim",
     "QQEffectDecision",
     "QQInitialBindRequest",
     "QQVerifiedBindingSession",
+    "clear_qq_authority",
     "get_qq_admission_token",
+    "install_qq_authority",
     "qualify_qq_event",
     "recheck_qq_effect",
-    "register_qq_ban_checker",
-    "register_qq_binding_session_resolver",
-    "register_qq_group_resolver",
-    "register_qq_initial_bind_claimer",
 ]

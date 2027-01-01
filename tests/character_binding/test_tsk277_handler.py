@@ -41,6 +41,7 @@ from tests.group_admission.qq_admission_support import (
     QQProbeBot,
     dispatch_qq,
     event_gate_context,
+    install_qq_authority_adapter,
     make_c2c,
     make_group_at,
     make_plain_group,
@@ -170,15 +171,15 @@ async def _fake_coordinator_env(
             )
             module.set_binding_wizard(wizard)
             admission = importlib.import_module("komari_bot.plugins.group_admission")
-            admission.register_qq_group_resolver(
-                group_resolver,
+            install_qq_authority_adapter(
+                resolve_group=group_resolver,
                 member_resolver=member_resolver,
             )
             try:
                 yield {"module": module, "wizard": wizard}
             finally:
                 module.set_binding_wizard(None)
-                admission.register_qq_group_resolver(None)
+                admission.clear_qq_authority()
                 reply_evidence.set_runtime_collectors(())
 
 

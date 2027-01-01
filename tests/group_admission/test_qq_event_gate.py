@@ -21,6 +21,7 @@ from tests.group_admission.qq_admission_support import (
     QQProbeBot,
     dispatch_qq,
     event_gate_context,
+    install_qq_authority_adapter,
     make_c2c,
     make_direct_message,
     make_group_at,
@@ -53,20 +54,18 @@ def _registered_qq_contract(
     session_resolver: Callable[[str, str, str], Awaitable[Any]] | None = None,
     ban_checker: Callable[[int, str], Awaitable[bool]] | None = None,
 ) -> Iterator[None]:
-    package.register_qq_group_resolver(
-        group_resolver,
+    """Install the whole QQ authority for one case; withdraw it on exit."""
+    install_qq_authority_adapter(
+        resolve_group=group_resolver,
         member_resolver=member_resolver,
+        claimer=claimer,
+        session_resolver=session_resolver,
+        ban_checker=ban_checker,
     )
-    package.register_qq_initial_bind_claimer(claimer)
-    package.register_qq_binding_session_resolver(session_resolver)
-    package.register_qq_ban_checker(ban_checker)
     try:
         yield
     finally:
-        package.register_qq_group_resolver(None)
-        package.register_qq_initial_bind_claimer(None)
-        package.register_qq_binding_session_resolver(None)
-        package.register_qq_ban_checker(None)
+        package.clear_qq_authority()
 
 
 async def _prepare_runtime(
@@ -116,9 +115,8 @@ async def test_mapped_admitted_group_is_business_without_member_binding(
     )
     package = require_qq_contract(
         "qualify_qq_event",
-        "register_qq_group_resolver",
-        "register_qq_initial_bind_claimer",
-        "register_qq_binding_session_resolver",
+        "install_qq_authority",
+        "clear_qq_authority",
     )
     claimer_calls: list[Any] = []
 
@@ -158,7 +156,7 @@ async def test_mapped_admitted_group_uses_canonical_member_qq_for_ban_check(
         monkeypatch,
         policy={"mode": "blacklist", "group_ids": []},
     )
-    package = require_qq_contract("qualify_qq_event", "register_qq_group_resolver")
+    package = require_qq_contract("qualify_qq_event", "install_qq_authority")
     ban_calls: list[tuple[int, str]] = []
     member_openid = "123456789"
 

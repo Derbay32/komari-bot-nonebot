@@ -20,6 +20,7 @@ from tests.group_admission.qq_admission_support import (
     MEMBER_OPENID,
     MEMBER_QQ,
     QQ_MESSAGE_ID,
+    install_qq_authority_adapter,
     require_qq_contract,
 )
 from tests.group_admission.registry_isolation_support import (
@@ -85,7 +86,7 @@ async def test_business_recheck_rejects_policy_revocation_during_await(
     package = require_qq_contract(
         "QQAdmissionToken",
         "QQEffectDecision",
-        "register_qq_group_resolver",
+        "install_qq_authority",
         "recheck_qq_effect",
     )
     resolver_started = asyncio.Event()
@@ -97,7 +98,7 @@ async def test_business_recheck_rejects_policy_revocation_during_await(
         return GROUP_ID
 
     with registry_isolation_context():
-        package.register_qq_group_resolver(resolve_group)
+        install_qq_authority_adapter(resolve_group=resolve_group)
         task: asyncio.Task[Any] | None = None
         try:
             task = asyncio.create_task(
@@ -116,7 +117,7 @@ async def test_business_recheck_rejects_policy_revocation_during_await(
             if task is not None:
                 with suppress(asyncio.CancelledError):
                     await asyncio.wait_for(task, timeout=1)
-            package.register_qq_group_resolver(None)
+            package.clear_qq_authority()
 
     assert isinstance(decision, package.QQEffectDecision)
     assert decision.allowed is False
@@ -136,12 +137,15 @@ async def test_binding_recheck_rejects_policy_revocation_during_await(
         "QQAdmissionToken",
         "QQVerifiedBindingSession",
         "QQEffectDecision",
-        "register_qq_binding_session_resolver",
+        "install_qq_authority",
         "recheck_qq_effect",
     )
     resolver_started = asyncio.Event()
     release_resolver = asyncio.Event()
     token = _binding_token(package)
+
+    async def resolve_current_group(_app_id: str, _group_openid: str) -> int:
+        return GROUP_ID
 
     async def resolve_session(
         _app_id: str,
@@ -153,7 +157,11 @@ async def test_binding_recheck_rejects_policy_revocation_during_await(
         return token.verified_session
 
     with registry_isolation_context():
-        package.register_qq_binding_session_resolver(resolve_session)
+        install_qq_authority_adapter(
+            resolve_group=resolve_current_group,
+            session_resolver=resolve_session,
+            binding_session_is_current=lambda _session: True,
+        )
         task: asyncio.Task[Any] | None = None
         try:
             task = asyncio.create_task(
@@ -172,7 +180,7 @@ async def test_binding_recheck_rejects_policy_revocation_during_await(
             if task is not None:
                 with suppress(asyncio.CancelledError):
                     await asyncio.wait_for(task, timeout=1)
-            package.register_qq_binding_session_resolver(None)
+            package.clear_qq_authority()
 
     assert isinstance(decision, package.QQEffectDecision)
     assert decision.allowed is False
@@ -190,8 +198,7 @@ async def test_business_recheck_rechecks_authoritative_member_identity(
     await prepare_control_plane(monkeypatch, storage)
     package = require_qq_contract(
         "QQEffectDecision",
-        "register_qq_group_resolver",
-        "register_qq_ban_checker",
+        "install_qq_authority",
         "recheck_qq_effect",
     )
     token = _business_token(package, member_qq=MEMBER_QQ)
@@ -213,16 +220,15 @@ async def test_business_recheck_rechecks_authoritative_member_identity(
         return member_qq == MEMBER_QQ + 1
 
     with registry_isolation_context():
-        package.register_qq_group_resolver(
-            resolve_group,
+        install_qq_authority_adapter(
+            resolve_group=resolve_group,
             member_resolver=resolve_member,
+            ban_checker=ban_checker,
         )
-        package.register_qq_ban_checker(ban_checker)
         try:
             decision = await package.recheck_qq_effect(token, effect="business")
         finally:
-            package.register_qq_group_resolver(None)
-            package.register_qq_ban_checker(None)
+            package.clear_qq_authority()
 
     assert isinstance(decision, package.QQEffectDecision)
     assert decision.allowed is False
@@ -240,8 +246,7 @@ async def test_business_recheck_rejects_policy_revocation_during_ban_await(
     await prepare_control_plane(monkeypatch, storage)
     package = require_qq_contract(
         "QQEffectDecision",
-        "register_qq_group_resolver",
-        "register_qq_ban_checker",
+        "install_qq_authority",
         "recheck_qq_effect",
     )
     ban_started = asyncio.Event()
@@ -257,8 +262,10 @@ async def test_business_recheck_rejects_policy_revocation_during_ban_await(
 
     task: asyncio.Task[Any] | None = None
     with registry_isolation_context():
-        package.register_qq_group_resolver(resolve_group)
-        package.register_qq_ban_checker(ban_checker)
+        install_qq_authority_adapter(
+            resolve_group=resolve_group,
+            ban_checker=ban_checker,
+        )
         try:
             task = asyncio.create_task(
                 package.recheck_qq_effect(
@@ -279,8 +286,7 @@ async def test_business_recheck_rejects_policy_revocation_during_ban_await(
             if task is not None:
                 with suppress(asyncio.CancelledError):
                     await asyncio.wait_for(task, timeout=1)
-            package.register_qq_group_resolver(None)
-            package.register_qq_ban_checker(None)
+            package.clear_qq_authority()
 
     assert isinstance(decision, package.QQEffectDecision)
     assert decision.allowed is False
@@ -299,13 +305,15 @@ async def test_binding_recheck_rejects_policy_revocation_during_ban_await(
     package = require_qq_contract(
         "QQEffectDecision",
         "QQVerifiedBindingSession",
-        "register_qq_binding_session_resolver",
-        "register_qq_ban_checker",
+        "install_qq_authority",
         "recheck_qq_effect",
     )
     token = _binding_token(package)
     ban_started = asyncio.Event()
     release_ban = asyncio.Event()
+
+    async def resolve_current_group(_app_id: str, _group_openid: str) -> int:
+        return GROUP_ID
 
     async def resolve_session(
         _app_id: str,
@@ -321,8 +329,12 @@ async def test_binding_recheck_rejects_policy_revocation_during_ban_await(
 
     task: asyncio.Task[Any] | None = None
     with registry_isolation_context():
-        package.register_qq_binding_session_resolver(resolve_session)
-        package.register_qq_ban_checker(ban_checker)
+        install_qq_authority_adapter(
+            resolve_group=resolve_current_group,
+            session_resolver=resolve_session,
+            ban_checker=ban_checker,
+            binding_session_is_current=lambda _session: True,
+        )
         try:
             task = asyncio.create_task(
                 package.recheck_qq_effect(token, effect="binding")
@@ -340,8 +352,7 @@ async def test_binding_recheck_rejects_policy_revocation_during_ban_await(
             if task is not None:
                 with suppress(asyncio.CancelledError):
                     await asyncio.wait_for(task, timeout=1)
-            package.register_qq_binding_session_resolver(None)
-            package.register_qq_ban_checker(None)
+            package.clear_qq_authority()
 
     assert isinstance(decision, package.QQEffectDecision)
     assert decision.allowed is False
@@ -361,6 +372,9 @@ async def test_binding_challenge_recheck_rejects_when_group_becomes_restricted(
 
     async def resolve_group(_app_id: str, _group_openid: str) -> int | None:
         return GROUP_ID if group_mapped else None
+
+    async def not_banned(_member_qq: int, _scope: str) -> bool:
+        return False
 
     async def fetch_message(_message_id: int) -> dict[str, object]:
         return {}
@@ -390,6 +404,7 @@ async def test_binding_challenge_recheck_rejects_when_group_becomes_restricted(
                 ),
             ),
             group_resolver=resolve_group,
+            ban_checker=not_banned,
             clock=clock,
         )
         await coordinator.start()
@@ -604,9 +619,7 @@ async def test_binding_recheck_applies_current_formal_group_mapping(
 
     package = require_qq_contract(
         "QQEffectDecision",
-        "register_qq_ban_checker",
-        "register_qq_binding_session_resolver",
-        "register_qq_group_resolver",
+        "install_qq_authority",
         "recheck_qq_effect",
     )
     token = _binding_token(package)
@@ -631,15 +644,16 @@ async def test_binding_recheck_applies_current_formal_group_mapping(
         return False
 
     with registry_isolation_context():
-        package.register_qq_group_resolver(resolve_group)
-        package.register_qq_binding_session_resolver(resolve_session)
-        package.register_qq_ban_checker(ban_checker)
+        install_qq_authority_adapter(
+            resolve_group=resolve_group,
+            session_resolver=resolve_session,
+            ban_checker=ban_checker,
+            binding_session_is_current=lambda _session: True,
+        )
         try:
             decision = await package.recheck_qq_effect(token, effect="binding")
         finally:
-            package.register_qq_group_resolver(None)
-            package.register_qq_binding_session_resolver(None)
-            package.register_qq_ban_checker(None)
+            package.clear_qq_authority()
 
     assert isinstance(decision, package.QQEffectDecision)
     assert decision.allowed is (mapping in {"none", "same"})
