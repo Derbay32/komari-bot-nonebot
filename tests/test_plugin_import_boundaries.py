@@ -1,4 +1,4 @@
-"""ADR-0006 / ADR-0020 静态导入边界：知识库与帮助插件。
+"""ADR-0006 / ADR-0020 静态与导入边界：知识库与帮助插件。
 
 两个插件都必须遵守同一组边界：
 
@@ -7,20 +7,53 @@
 - 不深导入配置管理插件的内部子模块（ADR-0006），尤其是
   ``komari_bot.plugins.config_manager.storage``；
 - 引擎模块（``engine.py``）保持零 NoneBot 依赖，运行期依赖由插件入口或
-  显式独立工厂注入。
+  显式独立工厂注入；
+- 插件包入口在干净 Python 进程（未执行 ``nonebot.init()``）里被导入时不得
+  触发 ``require()`` / ``get_driver()`` / 启动钩子注册。
 """
 
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 PLUGINS_ROOT = Path(__file__).resolve().parents[1] / "komari_bot" / "plugins"
 PLUGIN_PACKAGES = ("komari_help", "komari_knowledge")
+PROJECT_ROOT = PLUGINS_ROOT.parents[1]
 FRAMEWORK_IMPORT_PREFIX = "nonebot"
 CONFIG_MANAGER_PACKAGE = "komari_bot.plugins.config_manager"
+
+CLEAN_IMPORT_CODE = """
+import nonebot
+
+from komari_bot.plugins.komari_knowledge.engine import (
+    KnowledgeEngine,
+    create_standalone_knowledge_engine,
+)
+from komari_bot.plugins.komari_help.engine import (
+    HelpEngine,
+    create_standalone_help_engine,
+)
+
+assert callable(KnowledgeEngine)
+assert callable(create_standalone_knowledge_engine)
+assert callable(HelpEngine)
+assert callable(create_standalone_help_engine)
+
+# 导入过程绝不能初始化 NoneBot Driver（否则就是隐式框架依赖）。
+try:
+    nonebot.get_driver()
+except ValueError:
+    pass
+else:
+    raise AssertionError("clean import must not initialize a NoneBot driver")
+
+print("clean-import-ok")
+"""
 
 
 def _module_paths(package: str) -> list[Path]:
@@ -83,3 +116,22 @@ def test_engine_module_stays_free_of_framework_and_config_manager(package: str) 
         name == CONFIG_MANAGER_PACKAGE or name.startswith(f"{CONFIG_MANAGER_PACKAGE}.")
         for name in imported
     ), sorted(imported)
+
+
+def test_engine_modules_import_in_a_clean_process() -> None:
+    """零 ``nonebot.init()`` 的干净子进程里两个引擎模块必须能直接导入。
+
+    这条用例固定 ADR-0020 的独立非 NoneBot 运行契约：导入
+    ``komari_knowledge.engine`` / ``komari_help.engine`` 会先执行插件包
+    ``__init__``，包入口不得因此调用 ``require()`` 或 ``get_driver()``。
+    """
+    completed = subprocess.run(
+        [sys.executable, "-c", CLEAN_IMPORT_CODE],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "clean-import-ok"

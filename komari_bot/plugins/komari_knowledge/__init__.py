@@ -7,7 +7,7 @@ Komari Knowledge 常识库插件。
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from nonebot import get_driver, logger
 from nonebot.plugin import PluginMetadata, require
@@ -31,16 +31,24 @@ from .models import KnowledgeCategory, KnowledgeEntry, KnowledgeListResponse
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-# 依赖其他插件
-require("config_manager")
-require("embedding_provider")
+# 依赖装配只在 NoneBot 运行时发生：插件包在干净 Python 进程里被导入（例如
+# ADR-0020 的独立非 NoneBot 调用方导入 ``komari_knowledge.engine``）时不得
+# 触发 ``require()`` / ``get_driver()``。运行期依赖与配置管理器一律按需
+# 装配，引擎模块本身不探测框架状态。
+try:
+    driver = get_driver()
+except ValueError:
+    driver = None
+    config_manager: Any | None = None
+else:
+    require("config_manager")
+    require("embedding_provider")
 
-from komari_bot.plugins import config_manager as config_manager_plugin
+    from komari_bot.plugins import config_manager as config_manager_plugin
 
-# 获取配置管理器
-config_manager = config_manager_plugin.get_config_manager(
-    "komari_knowledge", DynamicConfigSchema
-)
+    config_manager = config_manager_plugin.get_config_manager(
+        "komari_knowledge", DynamicConfigSchema
+    )
 
 __plugin_meta__ = PluginMetadata(
     name="komari-knowledge",
@@ -68,8 +76,23 @@ __all__ = [
     "update_knowledge",
 ]
 
+_UNCONFIGURED_MESSAGE = "Komari Knowledge 只能在 NoneBot 运行时读取动态配置"
 
-driver = get_driver()
+
+def _require_config_manager() -> Any:
+    """返回运行期装配的配置管理器；未装配时明确失败（不做静默回退）。
+
+    NoneBot 运行期由本模块入口在 ``driver`` 就绪后注入；独立非 NoneBot 运行
+    期改用 ``create_standalone_knowledge_engine`` 直接传入配置对象。
+    """
+    if config_manager is None:
+        raise RuntimeError(_UNCONFIGURED_MESSAGE)
+    return config_manager
+
+
+def _read_config() -> DynamicConfigSchema:
+    """读取当前知识库动态配置（同步读取器，供共享检索存储调用）。"""
+    return cast("DynamicConfigSchema", _require_config_manager().get())
 
 
 def _build_runtime_engine() -> KnowledgeEngine:
@@ -85,17 +108,21 @@ def _build_runtime_engine() -> KnowledgeEngine:
         descriptor=KNOWLEDGE_RETRIEVAL_DESCRIPTOR,
         pool=get_shared_orm_connection_pool(),
         embed=embedding_provider.embed,
-        config_reader=lambda: cast("DynamicConfigSchema", config_manager.get()),
+        config_reader=_read_config,
         expected_dimension_reader=embedding_provider.get_embedding_dimension,
         logger=logging.getLogger("komari_knowledge"),
     )
     return KnowledgeEngine(store=store)
 
 
-@driver.on_startup
 async def on_startup() -> None:
-    """Bot 启动时初始化常识库引擎。"""
-    config = cast("DynamicConfigSchema", await config_manager.get_async())
+    """Bot 启动时初始化常识库引擎。
+
+    守卫顺序：插件开关 → ``SQLALCHEMY_DATABASE_URL`` 预检 → 单飞初始化。
+    本函数是普通模块级协程，只有 NoneBot 运行时才会注册为启动钩子，因此
+    测试可以直接调用而不必重载模块。
+    """
+    config = cast("DynamicConfigSchema", await _require_config_manager().get_async())
 
     if not config.knowledge_enabled:
         logger.info("[Komari Knowledge] 知识库未启用，跳过初始化")
@@ -115,13 +142,17 @@ async def on_startup() -> None:
         logger.error(f"[Komari Knowledge] 初始化失败: {e}")
 
 
-@driver.on_shutdown
 async def on_shutdown() -> None:
     """Bot 关闭时清理资源。"""
     engine = get_engine()
     if engine:
         await engine.close()
         logger.info("[Komari Knowledge] 插件已关闭")
+
+
+if driver is not None:
+    driver.on_startup(on_startup)
+    driver.on_shutdown(on_shutdown)
 
 
 async def search_knowledge(
@@ -145,7 +176,11 @@ async def search_knowledge(
         logger.warning("[Komari Knowledge] 引擎未初始化")
         return []
 
-    config = cast("DynamicConfigSchema", config_manager.get())
+    if config_manager is None:
+        logger.warning("[Komari Knowledge] 动态配置未装配，跳过检索")
+        return []
+
+    config = _read_config()
     if not config.knowledge_enabled:
         return []
 
@@ -165,7 +200,11 @@ async def search_by_keyword(keyword: str) -> list[SearchResult]:
         logger.warning("[Komari Knowledge] 引擎未初始化")
         return []
 
-    config = cast("DynamicConfigSchema", config_manager.get())
+    if config_manager is None:
+        logger.warning("[Komari Knowledge] 动态配置未装配，跳过检索")
+        return []
+
+    config = _read_config()
     if not config.knowledge_enabled:
         return []
 

@@ -1,13 +1,14 @@
-"""HelpEngine 测试接缝：真实构造函数 + 轻量假嵌入服务。
+"""HelpEngine 测试接缝：真实构造函数 + 共享轻量假嵌入服务。
 
 测试只通过公开构造注入连接池、嵌入适配器与配置对象，不再改写引擎私有
-连接池、私有向量方法或全局运行模式标志（ADR-0020）。
+连接池、私有向量方法或全局运行模式标志（ADR-0020）。嵌入替身与确定性
+向量来自共享测试支持模块（``tests/db/hybrid_retrieval_support.py``），
+知识库插件复用同一份。
 """
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from komari_bot.db.hybrid_retrieval import HybridRetrievalStore
 from komari_bot.plugins.komari_help.config_schema import DynamicConfigSchema
@@ -15,45 +16,20 @@ from komari_bot.plugins.komari_help.engine import (
     HELP_RETRIEVAL_DESCRIPTOR,
     HelpEngine,
 )
+from tests.db.hybrid_retrieval_support import (
+    EMBEDDING_DIMENSION,
+    RecordingEmbeddingService,
+    deterministic_vector,
+)
 
-if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
-
-EMBEDDING_DIMENSION = 3
-
-
-def deterministic_vector(
-    text: str, dimension: int = EMBEDDING_DIMENSION
-) -> list[float]:
-    """按输入文本确定性生成测试向量。"""
-    import hashlib
-
-    digest = hashlib.sha256(text.encode("utf-8")).digest()
-    return [digest[index % len(digest)] / 255.0 for index in range(dimension)]
-
-
-class RecordingEmbeddingService:
-    """同时充当嵌入适配器与独立嵌入服务的测试替身。"""
-
-    def __init__(
-        self,
-        *,
-        dimension: int = EMBEDDING_DIMENSION,
-        on_embed: "Callable[[str], Awaitable[None]] | None" = None,
-    ) -> None:
-        self.config = SimpleNamespace(embedding_dimension=dimension)
-        self.embed_calls: list[str] = []
-        self.cleaned = False
-        self.on_embed = on_embed
-
-    async def embed(self, text: str) -> list[float]:
-        self.embed_calls.append(text)
-        if self.on_embed is not None:
-            await self.on_embed(text)
-        return deterministic_vector(text, int(self.config.embedding_dimension))
-
-    async def cleanup(self) -> None:
-        self.cleaned = True
+__all__ = [
+    "EMBEDDING_DIMENSION",
+    "RecordingEmbeddingService",
+    "build_help_engine",
+    "configured_help_schema",
+    "deterministic_vector",
+    "help_row",
+]
 
 
 def configured_help_schema(**overrides: Any) -> DynamicConfigSchema:

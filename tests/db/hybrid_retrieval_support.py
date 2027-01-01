@@ -1,8 +1,10 @@
-"""共享混合检索深模块的测试替身（假连接池、探针表描述符）。
+"""共享混合检索深模块的测试替身（假连接池、探针表描述符、嵌入替身）。
 
 本模块只提供测试用实现：``FakePool`` 按语句种类路由到测试预置结果并
 记录租约与语句，``PROBE_DESCRIPTOR`` 描述一张虚构的探针表，用于验证
-共享模块的公开构造与公开行为，不依赖任何真实数据库。
+共享模块的公开构造与公开行为，不依赖任何真实数据库；
+``RecordingEmbeddingService`` / ``deterministic_vector`` 是两个插件无数据库
+测试共用的同一份嵌入替身（知识库与帮助不再各自维护副本）。
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from __future__ import annotations
 import hashlib
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from komari_bot.db.hybrid_retrieval import (
@@ -24,7 +27,45 @@ from komari_bot.llm.content_budget import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+
+EMBEDDING_DIMENSION = 3
+"""知识库 / 帮助无数据库测试使用的确定性向量维度。"""
+
+
+def deterministic_vector(text: str, dimension: int = EMBEDDING_DIMENSION) -> list[float]:
+    """按输入文本确定性生成测试向量。"""
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    return [digest[index % len(digest)] / 255.0 for index in range(dimension)]
+
+
+class RecordingEmbeddingService:
+    """同时充当嵌入适配器与独立嵌入服务的测试替身。
+
+    只替换远程 embedding 端口：每次调用都被记录（可选回调在调用时观察
+    调用方是否仍持有数据库连接），向量由 :func:`deterministic_vector` 生成。
+    """
+
+    def __init__(
+        self,
+        *,
+        dimension: int = EMBEDDING_DIMENSION,
+        on_embed: "Callable[[str], Awaitable[None]] | None" = None,
+    ) -> None:
+        self.config = SimpleNamespace(embedding_dimension=dimension)
+        self.embed_calls: list[str] = []
+        self.cleaned = False
+        self.on_embed = on_embed
+
+    async def embed(self, text: str) -> list[float]:
+        self.embed_calls.append(text)
+        if self.on_embed is not None:
+            await self.on_embed(text)
+        return deterministic_vector(text, int(self.config.embedding_dimension))
+
+    async def cleanup(self) -> None:
+        self.cleaned = True
+
 
 PROBE_TABLE = "komari_probe_entries"
 PROBE_INDEX = "komari_probe_entries"
@@ -62,7 +103,6 @@ def probe_vector(text: str) -> list[float]:
     """按输入文本确定性生成探针向量。"""
     digest = hashlib.sha256(text.encode("utf-8")).digest()
     return [digest[index] / 255.0 for index in range(PROBE_DIMENSION)]
-
 
 def build_probe_keyword_entries(
     rows: "Sequence[Mapping[str, Any]]",

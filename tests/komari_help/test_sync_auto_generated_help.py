@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from komari_bot.plugins.komari_help import engine as help_engine_module
 from komari_bot.plugins.komari_help.scanner import (
     HelpScanAlreadyRunningError,
     scan_and_sync,
@@ -21,6 +22,13 @@ from tests.komari_help.help_engine_support import (
 
 if TYPE_CHECKING:
     from komari_bot.plugins.komari_help.engine import HelpEngine
+
+
+@pytest.fixture(autouse=True)
+def _inject_config_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    """进程级配置读取器由插件入口显式装配；测试同模式显式注入。"""
+    config = configured_help_schema()
+    monkeypatch.setattr(help_engine_module.state, "config_reader", lambda: config)
 
 
 class _FakeScanLeaseEngine:

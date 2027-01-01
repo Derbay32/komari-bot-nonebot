@@ -23,9 +23,9 @@ plugin_name，不 TRUNCATE 任何表）。
 
 替换缝（完整列出，不是只有前两类）
 ----------------------------------
-* embedding 端口：测试注入的 ``_RecordingEmbeddingService.embed`` 输出本地
-  确定性 512 维向量；真实 SQL 检索、真实关键词索引与真实渲染仍执行
-  （不是"假 LLM 固定答案"）；
+* embedding 端口：测试注入共享的 ``RecordingEmbeddingService.embed``（
+  ``tests/db/hybrid_retrieval_support.py``）输出本地确定性 512 维向量；
+  真实 SQL 检索、真实关键词索引与真实渲染仍执行（不是"假 LLM 固定答案"）；
 * 帮助配置：``engine.get_config`` / ``rendering.get_config`` 换成本用例的
   ``DynamicConfigSchema`` 缺省实例（与既有 ``tests/komari_help`` 测试同一
   模式）；
@@ -46,7 +46,6 @@ seam 确实拦得住真实调用。
 
 from __future__ import annotations
 
-import hashlib
 import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -77,6 +76,7 @@ from komari_bot.plugins.komari_roulette import (
     RouletteCommandService,
 )
 from komari_bot.plugins.komari_roulette.qq.handler import RouletteQQHandler
+from tests.db.hybrid_retrieval_support import RecordingEmbeddingService
 from tests.db.tsk197_gate_support import (
     parse_dsn,
     run_bootstrap,
@@ -199,30 +199,6 @@ _ROULETTE_BOUNDARIES: tuple[tuple[type, str], ...] = (
     (PostgresRouletteStorage, "create_waiting"),
     (PostgresRouletteStorage, "save_transition"),
 )
-
-
-class _RecordingEmbeddingService:
-    """本地确定性 embedding 端口（测试替换缝）。
-
-    只替换远程 embedding 端口；``HelpEngine`` 的检索 / 关键词索引 / 真实
-    SQL 检索 / 结果构建全部走生产实现，并记录每次 embedding 调用以证明真实
-    查询路径确实走到了向量层。
-    """
-
-    def __init__(self) -> None:
-        self.config = SimpleNamespace(embedding_dimension=_EMBEDDING_DIMENSION)
-        self.embed_calls: list[str] = []
-
-    async def embed(self, text: str) -> list[float]:
-        self.embed_calls.append(text)
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        return [
-            digest[index % len(digest)] / 255.0
-            for index in range(_EMBEDDING_DIMENSION)
-        ]
-
-    async def cleanup(self) -> None:
-        return None
 
 
 class _SqlRecorder:
@@ -623,7 +599,9 @@ async def test_real_help_query_hits_roulette_usage_without_roulette_effects(
                 "get_shared_orm_engine",
                 _scratch_shared_engine,
             )
-            help_embedding_service = _RecordingEmbeddingService()
+            help_embedding_service = RecordingEmbeddingService(
+                dimension=_EMBEDDING_DIMENSION
+            )
             help_engine = await create_standalone_help_engine(
                 pool=_RecordingPool(adapter, recorder),
                 config=config,

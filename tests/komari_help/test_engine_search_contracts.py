@@ -1,16 +1,28 @@
-"""HelpEngine 检索与更新契约的无数据库（非 PG）验收测试。
+"""HelpEngine 检索与写入契约的无数据库（非 PG）验收测试。
 
-共享混合检索深模块自带生命周期/早退/准入/并发更新的单元覆盖；本文件只
-固定帮助插件适配层的对外契约：帮助表关键词索引（标题 + 插件名 + 关键词
-分词）、``limit <= 0`` 早退、向量化前的准入拦截、原文检索、预算先于外部
-向量化，以及 ``xmin::text`` 安全更新。
+共享混合检索深模块自身的生命周期、``limit <= 0`` 早退、``embedding_guard``
+拦截、``xmin::text`` 并发重试与通用 CRUD 语义由
+``tests/db/test_hybrid_retrieval.py`` 覆盖。本文件只固定帮助插件适配层的
+对外契约：
+
+- 帮助表关键词索引（标题 + 插件名 + 关键词分词，且索引全部行）；
+- ``title\\ncontent`` 向量编码文本（新增与部分更新都重新编码）；
+- 帮助插件自己的 ``limit <= 0`` 早退；
+- 公开 ``search_help`` 的 ``embedding_guard`` 转发（阻断向量层仍保留关键词命中）；
+- 预算校验先于外部向量化；
+- 自动生成帮助条目的插件级清理。
 """
 
 from __future__ import annotations
 
+import inspect
+from types import SimpleNamespace
+
 import pytest
 
+import komari_bot.plugins.komari_help as help_plugin
 from komari_bot.llm.content_budget import ContentValidationError
+from komari_bot.plugins.komari_help import engine as help_engine_module
 from tests.db.hybrid_retrieval_support import FakePool
 from tests.komari_help.help_engine_support import (
     RecordingEmbeddingService,
@@ -48,99 +60,6 @@ async def test_search_returns_early_for_non_positive_limit() -> None:
     # 早退必须发生在改写、索引版本轮询与向量化之前。
     assert pool.statements == []
     assert service.embed_calls == []
-
-
-async def test_embedding_guard_blocks_vector_layer_before_embedding() -> None:
-    service = RecordingEmbeddingService()
-    pool = FakePool()
-    engine = build_help_engine(
-        pool=pool,
-        embedding_service=service,
-        config=configured_help_schema(layer1_limit=0, layer2_limit=2),
-    )
-    await engine.initialize()
-    pool.statements.clear()
-    guard_calls: list[str] = []
-
-    def _deny() -> bool:
-        guard_calls.append("called")
-        return False
-
-    assert await engine.search("帮助", limit=3, embedding_guard=_deny) == []
-
-    assert guard_calls == ["called"]
-    assert service.embed_calls == []
-    assert pool.vector_queries == []
-
-
-async def test_embedding_guard_exception_fails_closed() -> None:
-    service = RecordingEmbeddingService()
-    pool = FakePool()
-    engine = build_help_engine(
-        pool=pool,
-        embedding_service=service,
-        config=configured_help_schema(layer1_limit=0, layer2_limit=2),
-    )
-    await engine.initialize()
-    pool.statements.clear()
-
-    def _raise() -> bool:
-        raise RuntimeError("admission unavailable")  # noqa: TRY003
-
-    assert await engine.search("帮助", limit=3, embedding_guard=_raise) == []
-    assert service.embed_calls == []
-    assert pool.vector_queries == []
-
-
-async def test_supplied_query_vector_needs_no_embedding_guard() -> None:
-    service = RecordingEmbeddingService()
-    pool = FakePool()
-    engine = build_help_engine(
-        pool=pool,
-        embedding_service=service,
-        config=configured_help_schema(layer1_limit=0, layer2_limit=2),
-    )
-    await engine.initialize()
-    pool.statements.clear()
-    guard_calls: list[str] = []
-
-    def _deny() -> bool:
-        guard_calls.append("called")
-        return False
-
-    assert (
-        await engine.search(
-            "帮助",
-            limit=3,
-            query_vec=[1.0, 0.0, 0.0],
-            embedding_guard=_deny,
-        )
-        == []
-    )
-
-    assert guard_calls == []
-    assert service.embed_calls == []
-    assert len(pool.vector_queries) == 1
-
-
-async def test_raw_query_skips_rewrite_rules() -> None:
-    service = RecordingEmbeddingService()
-    engine = build_help_engine(
-        pool=FakePool(),
-        embedding_service=service,
-        config=configured_help_schema(
-            query_rewrite_rules={"帮助": "文档"},
-            layer1_limit=0,
-            layer2_limit=2,
-        ),
-    )
-    await engine.initialize()
-
-    await engine.search("帮助", limit=3, raw_query=True)
-    assert service.embed_calls == ["帮助"]
-
-    await engine.search("帮助", limit=3)
-    assert service.embed_calls == ["帮助", "文档"]
 
 
 async def test_keyword_layer_indexes_title_and_plugin_name_without_keywords() -> None:
@@ -183,31 +102,62 @@ async def test_keyword_layer_indexes_title_and_plugin_name_without_keywords() ->
     ]
     assert loader_statements, pool.statements
     # 帮助表必须索引全部行：自动生成条目常常没有 keywords。
-    assert all(
-        "array_length" not in statement for statement in loader_statements
-    ), loader_statements
-    assert any("ORDER BY created_at DESC" in statement for statement, _ in pool.statements)
+    assert all("array_length" not in statement for statement in loader_statements), (
+        loader_statements
+    )
+    assert any(
+        "ORDER BY created_at DESC" in statement for statement, _ in pool.statements
+    )
 
 
-async def test_search_by_keyword_is_an_exact_token_lookup() -> None:
+async def test_search_help_wrapper_forwards_embedding_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """公开 ``search_help`` 必须把准入回调转发到向量化之前，并保留关键词命中。"""
+    service = RecordingEmbeddingService()
     pool = FakePool(
         keyword_index_rows=[
-            {
-                "id": 7,
-                "title": "帮助命令",
-                "plugin_name": None,
-                "keywords": ["docs"],
-            }
+            {"id": 7, "title": "帮助命令", "plugin_name": None, "keywords": ["帮助"]}
         ],
-        keyword_rows=[help_row(help_id=7, title="帮助命令", content="输入 .docs")],
+        keyword_rows=[
+            help_row(help_id=7, title="帮助命令", content="输入 .docs 查询使用说明")
+        ],
     )
-    engine = build_help_engine(pool=pool)
+    engine = build_help_engine(
+        pool=pool,
+        embedding_service=service,
+        config=configured_help_schema(layer1_limit=1, layer2_limit=1, total_limit=2),
+    )
     await engine.initialize()
+    monkeypatch.setattr(help_engine_module.state, "engine", engine)
+    monkeypatch.setattr(
+        help_plugin,
+        "config_manager",
+        SimpleNamespace(get=lambda: configured_help_schema(help_enabled=True)),
+    )
+    pool.statements.clear()
+    guard_calls: list[str] = []
 
-    hits = await engine.search_by_keyword("docs")
+    def _deny() -> bool:
+        guard_calls.append("called")
+        return False
+
+    hits = await help_plugin.search_help("帮助", 2, embedding_guard=_deny)
+
     assert [hit.id for hit in hits] == [7]
+    assert hits[0].source == "keyword"
+    assert guard_calls == ["called"]
+    assert service.embed_calls == []
+    assert pool.vector_queries == []
 
-    assert await engine.search_by_keyword("不存在") == []
+
+def test_search_help_is_keyword_only_without_raw_query_option() -> None:
+    """``raw_query`` 是知识库专属开关，帮助插件顶层接口不得暴露它。"""
+    assert "raw_query" not in inspect.signature(help_plugin.search_help).parameters
+    assert (
+        "raw_query"
+        not in inspect.signature(help_engine_module.HelpEngine.search).parameters
+    )
 
 
 async def test_add_help_embeds_title_and_content_outside_any_lease() -> None:
@@ -259,7 +209,7 @@ async def test_add_help_rejects_budget_before_embedding() -> None:
     assert pool.statements == []
 
 
-async def test_update_help_embeds_after_releasing_connection_and_guards_with_xmin() -> (
+async def test_partial_update_reembeds_title_and_content_after_releasing_connection() -> (
     None
 ):
     pool = FakePool(snapshot_rows=[dict(_SNAPSHOT)], update_results=[11])
@@ -277,6 +227,7 @@ async def test_update_help_embeds_after_releasing_connection_and_guards_with_xmi
 
     assert await engine.update_help(11, title="  新标题  ") is True
 
+    # 只改标题也必须按 ``title\ncontent`` 重新编码，且编码发生在连接租约之外。
     assert observed_leases == [0]
     assert pool.peak_leases == 1
     assert service.embed_calls == ["新标题\n旧内容"]
@@ -293,55 +244,6 @@ async def test_update_help_embeds_after_releasing_connection_and_guards_with_xmi
     ((statement, args),) = pool.update_statements
     assert "xmin::text = $2" in statement
     assert args[:2] == (11, "100")
-
-
-async def test_update_help_retries_after_a_version_conflict() -> None:
-    pool = FakePool(
-        snapshot_rows=[dict(_SNAPSHOT), dict(_SNAPSHOT)],
-        update_results=[None, 12],
-    )
-    service = RecordingEmbeddingService()
-    engine = build_help_engine(pool=pool, embedding_service=service)
-    await engine.initialize()
-
-    assert await engine.update_help(11, title="新标题") is True
-
-    assert len(pool.update_statements) == 2
-    assert service.embed_calls == ["新标题\n旧内容", "新标题\n旧内容"]
-
-
-async def test_update_help_raises_after_retry_exhaustion() -> None:
-    pool = FakePool(
-        snapshot_rows=[dict(_SNAPSHOT)] * 5,
-        update_results=[None] * 5,
-    )
-    service = RecordingEmbeddingService()
-    engine = build_help_engine(pool=pool, embedding_service=service)
-    await engine.initialize()
-
-    with pytest.raises(RuntimeError, match="并发修改次数过多"):
-        await engine.update_help(11, notes="备注")
-
-    assert len(pool.update_statements) == 5
-    assert service.embed_calls == []
-
-
-async def test_update_help_returns_false_when_row_is_gone() -> None:
-    pool = FakePool(snapshot_rows=[None])
-    service = RecordingEmbeddingService()
-    engine = build_help_engine(pool=pool, embedding_service=service)
-    await engine.initialize()
-
-    assert await engine.update_help(11, title="新标题") is False
-    assert service.embed_calls == []
-    assert pool.update_statements == []
-
-
-async def test_update_help_requires_at_least_one_field() -> None:
-    engine = build_help_engine(pool=FakePool())
-
-    with pytest.raises(ValueError, match="至少提供一个要更新的字段"):
-        await engine.update_help(11)
 
 
 async def test_delete_auto_generated_help_counts_command_tag() -> None:

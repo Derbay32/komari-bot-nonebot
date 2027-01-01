@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -25,6 +24,8 @@ from komari_bot.db.hybrid_retrieval import (
     UNSET,
     HybridRetrievalDescriptor,
     HybridRetrievalStore,
+    LoopBoundLock,
+    RetrievalSource,
     UpdateField,
 )
 from komari_bot.db.orm_connection import get_shared_orm_connection_pool
@@ -67,6 +68,8 @@ class PluginState:
 
     def __init__(self) -> None:
         self.engine: HelpEngine | None = None
+        # 全局单飞初始化锁：绑定当前事件循环，换循环时重建（LoopBoundLock）。
+        self.initialize_lock = LoopBoundLock()
         # 共享层与本模块统一使用标准库 logging：NoneBot 已经把 stdlib 日志
         # 重定向到 loguru，因此既保持无框架依赖又沿用既有日志出口。
         self.logger: logging.Logger = logging.getLogger("komari_help")
@@ -166,7 +169,7 @@ def _match_keyword_entries(entries: KeywordIndexEntries, query: str) -> set[int]
 
 def _build_search_result(
     row: Mapping[str, Any],
-    source: str,
+    source: RetrievalSource,
 ) -> HelpSearchResult:
     """把数据库行映射为帮助检索结果。"""
     return HelpSearchResult(
@@ -176,7 +179,7 @@ def _build_search_result(
         title=str(row["title"]),
         content=str(row["content"]),
         similarity=1.0 if source == "keyword" else float(row["similarity"]),
-        source="keyword" if source == "keyword" else "vector",
+        source=source,
     )
 
 
@@ -242,7 +245,9 @@ def _build_list_filter(
 
 
 def _normalize_update_title(value: object) -> object:
-    assert isinstance(value, str), "title 更新值必须是字符串"
+    if not isinstance(value, str):
+        msg = "title 更新值必须是字符串"
+        raise TypeError(msg)
     return normalize_required_text(
         value,
         label="帮助标题",
@@ -251,7 +256,9 @@ def _normalize_update_title(value: object) -> object:
 
 
 def _normalize_update_content(value: object) -> object:
-    assert isinstance(value, str), "content 更新值必须是字符串"
+    if not isinstance(value, str):
+        msg = "content 更新值必须是字符串"
+        raise TypeError(msg)
     return normalize_required_text(
         value,
         label="帮助内容",
@@ -260,17 +267,23 @@ def _normalize_update_content(value: object) -> object:
 
 
 def _normalize_update_keywords(value: object) -> object:
-    assert isinstance(value, list), "keywords 更新值必须是字符串列表"
+    if not isinstance(value, list):
+        msg = "keywords 更新值必须是字符串列表"
+        raise TypeError(msg)
     return normalize_keywords(value, require_nonempty=False)
 
 
 def _normalize_update_category(value: object) -> object:
-    assert isinstance(value, str), "category 更新值必须是字符串"
+    if not isinstance(value, str):
+        msg = "category 更新值必须是字符串"
+        raise TypeError(msg)
     return cast("HelpCategory", value)
 
 
 def _normalize_update_plugin_name(value: object) -> object:
-    assert value is None or isinstance(value, str), "plugin_name 更新值必须是字符串或 None"
+    if value is not None and not isinstance(value, str):
+        msg = "plugin_name 更新值必须是字符串或 None"
+        raise TypeError(msg)
     return normalize_optional_text(
         value,
         label="插件名",
@@ -279,7 +292,9 @@ def _normalize_update_plugin_name(value: object) -> object:
 
 
 def _normalize_update_notes(value: object) -> object:
-    assert value is None or isinstance(value, str), "notes 更新值必须是字符串或 None"
+    if value is not None and not isinstance(value, str):
+        msg = "notes 更新值必须是字符串或 None"
+        raise TypeError(msg)
     return normalize_optional_text(
         value,
         label="备注",
@@ -521,15 +536,17 @@ class HelpEngine:
         query_vec: list[float] | None = None,
         *,
         embedding_guard: Callable[[], bool] | None = None,
-        raw_query: bool = False,
     ) -> list[HelpSearchResult]:
-        """混合检索：关键词层优先，向量层在剩余预算内补漏。"""
+        """混合检索：关键词层优先，向量层在剩余预算内补漏。
+
+        ``embedding_guard`` 只保护需要即时生成查询向量的调用方；帮助插件
+        不提供原文检索开关（``raw_query`` 仅属知识库领域）。
+        """
         return await self._store.search(
             query,
             limit,
             query_vec,
             embedding_guard=embedding_guard,
-            raw_query=raw_query,
         )
 
     async def search_by_keyword(self, keyword: str) -> list[HelpSearchResult]:
@@ -734,19 +751,7 @@ class HelpEngine:
 
     async def get_help(self, hid: int) -> HelpEntry | None:
         """按 ID 获取单条帮助条目。"""
-        async with self._store.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                SELECT id, category, plugin_name, keywords, title, content, notes,
-                       is_auto_generated, created_at, updated_at
-                FROM komari_help
-                WHERE id = $1
-                """,
-                hid,
-            )
-        if row is None:
-            return None
-        return _build_help_entry(dict(row))
+        return await self._store.get_by_id(hid)
 
     async def list_help(
         self,
@@ -795,14 +800,7 @@ class HelpEngine:
 
     async def delete_help(self, hid: int) -> bool:
         """删除帮助条目。"""
-        pool = self._store.pool
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow("SELECT id FROM komari_help WHERE id = $1", hid)
-            if row is None:
-                return False
-            await conn.execute("DELETE FROM komari_help WHERE id = $1", hid)
-        await self._store.rebuild_keyword_index()
-        return True
+        return await self._store.delete_by_id(hid)
 
     async def update_help(
         self,
@@ -891,7 +889,7 @@ async def initialize_engine(
     Returns:
         引擎实例
     """
-    async with _get_engine_initialize_lock():
+    async with state.initialize_lock.get():
         if state.engine is None:
             engine = build_engine()
             try:
@@ -910,17 +908,3 @@ async def _discard_failed_engine(engine: HelpEngine) -> None:
         await engine.close()
     except Exception:
         state.logger.exception("[Komari Help] 初始化失败后的清理失败")
-
-
-_engine_initialize_lock: asyncio.Lock | None = None
-_engine_initialize_lock_loop: asyncio.AbstractEventLoop | None = None
-
-
-def _get_engine_initialize_lock() -> asyncio.Lock:
-    """获取绑定当前事件循环的全局初始化锁。"""
-    global _engine_initialize_lock, _engine_initialize_lock_loop  # noqa: PLW0603
-    loop = asyncio.get_running_loop()
-    if _engine_initialize_lock is None or _engine_initialize_lock_loop is not loop:
-        _engine_initialize_lock = asyncio.Lock()
-        _engine_initialize_lock_loop = loop
-    return _engine_initialize_lock

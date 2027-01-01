@@ -8,16 +8,14 @@ SDK/DB/embedding boundaries are substituted.
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
-from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+import komari_bot.plugins.komari_knowledge as knowledge_plugin
 from komari_bot.db import versioned_keyword_index as versioned_keyword_index_module
 from komari_bot.plugins.komari_chat.services.dsh_chat_service import (
     ChatSubmissionAdmissionError,
@@ -60,50 +58,20 @@ def _config(**overrides: Any) -> DynamicConfigSchema:
     return configured_schema(**values)
 
 
-class _DriverStub:
-    """NoneBot driver substitute for loading the real public wrapper module."""
-
-    def on_startup(self, callback: Any) -> Any:
-        return callback
-
-    def on_shutdown(self, callback: Any) -> Any:
-        return callback
-
-
-def _load_public_wrapper(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Execute the real package entry module without plugin-startup side effects."""
-    import nonebot
-
-    monkeypatch.setattr(nonebot, "get_driver", lambda: _DriverStub())
-    package_dir = (
-        Path(__file__).resolve().parents[2]
-        / "komari_bot"
-        / "plugins"
-        / "komari_knowledge"
+def _install_public_config(monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> None:
+    """给真实 ``komari_knowledge`` 顶层包装面装配动态配置替身。"""
+    monkeypatch.setattr(
+        knowledge_plugin,
+        "config_manager",
+        SimpleNamespace(get=lambda: _config(**overrides)),
     )
-    package_name = "komari_bot.plugins.komari_knowledge"
-    previous_package = sys.modules.get(package_name)
-    spec = importlib.util.spec_from_file_location(
-        package_name,
-        package_dir / "__init__.py",
-        submodule_search_locations=[str(package_dir)],
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[package_name] = module
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        if previous_package is None:
-            sys.modules.pop(package_name, None)
-        else:
-            sys.modules[package_name] = previous_package
-    return module
 
 
 @pytest.fixture
 def actual_wrapper(monkeypatch: pytest.MonkeyPatch) -> Any:
-    return _load_public_wrapper(monkeypatch)
+    """真实的 ``komari_knowledge`` 顶层包装面（已装配动态配置替身）。"""
+    _install_public_config(monkeypatch)
+    return knowledge_plugin
 
 
 async def _build_engine(
@@ -316,7 +284,8 @@ async def _run_chat_knowledge_turn(
 
     admission = ScriptedAdjudicate("admitted")
     install_scripted_adjudicate(monkeypatch, admission)
-    actual_wrapper = _load_public_wrapper(monkeypatch)
+    _install_public_config(monkeypatch)
+    actual_wrapper = knowledge_plugin
     embedding_calls: list[str] = []
     pool = FakePool(vector_rows=[_KNOWLEDGE_ROW])
     engine = await _build_engine(embedding_calls=embedding_calls, pool=pool)

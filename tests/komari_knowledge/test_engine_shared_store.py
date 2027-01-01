@@ -37,6 +37,103 @@ async def test_add_knowledge_with_existing_source_key_skips_embedding() -> None:
     assert not any("INSERT INTO komari_knowledge" in sql for sql, _ in pool.statements)
 
 
+@pytest.mark.parametrize("blank_source_key", ["", "   ", "\t\n"])
+async def test_add_knowledge_stores_blank_source_key_as_sql_null(
+    blank_source_key: str,
+) -> None:
+    """空白来源键归一为 ``NULL``：既不预查也不写入部分唯一索引。"""
+    pool = FakePool(statement_results={"INSERT INTO komari_knowledge": 9})
+    service = RecordingEmbeddingService()
+    engine = build_knowledge_engine(pool=pool, embedding_service=service)
+    await engine.initialize()
+    pool.statements.clear()
+
+    kid = await engine.add_knowledge(
+        "空白来源键知识",
+        ["空白"],
+        source_key=blank_source_key,
+    )
+
+    assert kid == 9
+    assert service.embed_calls == ["空白来源键知识"]
+    assert not any("WHERE source_key = $1" in sql for sql, _ in pool.statements)
+    ((_, insert_args),) = [
+        (sql, args)
+        for sql, args in pool.statements
+        if "INSERT INTO komari_knowledge" in sql
+    ]
+    assert insert_args[5] is None
+
+
+async def test_add_knowledge_trims_source_key_before_lookup_and_insert() -> None:
+    """非空来源键先去首尾空白，预查与写入使用同一个归一值。"""
+    pool = FakePool(statement_results={"INSERT INTO komari_knowledge": 9})
+    service = RecordingEmbeddingService()
+    engine = build_knowledge_engine(pool=pool, embedding_service=service)
+    await engine.initialize()
+    pool.statements.clear()
+
+    kid = await engine.add_knowledge(
+        "归一来源键知识",
+        ["归一"],
+        source_key="  proposal:7  ",
+    )
+
+    assert kid == 9
+    lookup = [
+        args for sql, args in pool.statements if "WHERE source_key = $1" in sql
+    ]
+    assert lookup == [("proposal:7",)]
+    ((_, insert_args),) = [
+        (sql, args)
+        for sql, args in pool.statements
+        if "INSERT INTO komari_knowledge" in sql
+    ]
+    assert insert_args[5] == "proposal:7"
+
+
+async def test_add_knowledge_short_circuits_on_trimmed_source_key() -> None:
+    """带空白的既有来源键同样命中短路，零外部向量化。"""
+    pool = FakePool(statement_results={"WHERE source_key = $1": 5})
+    service = RecordingEmbeddingService()
+    engine = build_knowledge_engine(pool=pool, embedding_service=service)
+    await engine.initialize()
+    pool.statements.clear()
+
+    kid = await engine.add_knowledge(
+        "幂等知识内容",
+        ["幂等"],
+        source_key="  komari_custom:proposal:1  ",
+    )
+
+    assert kid == 5
+    assert service.embed_calls == []
+    lookup = [
+        args for sql, args in pool.statements if "WHERE source_key = $1" in sql
+    ]
+    assert lookup == [("komari_custom:proposal:1",)]
+
+
+async def test_add_knowledge_without_source_key_skips_lookup() -> None:
+    """未提供来源键时不预查，直接插入 ``NULL``。"""
+    pool = FakePool(statement_results={"INSERT INTO komari_knowledge": 9})
+    service = RecordingEmbeddingService()
+    engine = build_knowledge_engine(pool=pool, embedding_service=service)
+    await engine.initialize()
+    pool.statements.clear()
+
+    kid = await engine.add_knowledge("无来源键知识", ["无来源键"])
+
+    assert kid == 9
+    assert not any("WHERE source_key = $1" in sql for sql, _ in pool.statements)
+    ((_, insert_args),) = [
+        (sql, args)
+        for sql, args in pool.statements
+        if "INSERT INTO komari_knowledge" in sql
+    ]
+    assert insert_args[5] is None
+
+
 async def test_add_knowledge_embeds_without_holding_a_connection() -> None:
     pool = FakePool(statement_results={"INSERT INTO komari_knowledge": 9})
     observed_leases: list[int] = []

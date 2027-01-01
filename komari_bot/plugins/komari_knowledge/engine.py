@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Final
@@ -24,12 +23,15 @@ from komari_bot.db.hybrid_retrieval import (
     UNSET,
     HybridRetrievalDescriptor,
     HybridRetrievalStore,
+    LoopBoundLock,
+    RetrievalSource,
     UpdateField,
 )
 from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 from komari_bot.db.sql_like_utils import escape_like_pattern
 from komari_bot.llm.content_budget import (
     CONTENT_TEXT_BUDGET,
+    IDENTIFIER_TEXT_BUDGET,
     NOTES_TEXT_BUDGET,
     QUERY_TEXT_BUDGET,
     normalize_keywords,
@@ -62,6 +64,8 @@ class PluginState:
 
     def __init__(self) -> None:
         self.engine: KnowledgeEngine | None = None
+        # 全局单飞初始化锁：绑定当前事件循环，换循环时重建（LoopBoundLock）。
+        self.initialize_lock = LoopBoundLock()
         # 共享层与本模块统一使用标准库 logging：NoneBot 已经把 stdlib 日志
         # 重定向到 loguru，因此既保持无框架依赖又沿用既有日志出口。
         self.logger: logging.Logger = logging.getLogger("komari_knowledge")
@@ -98,14 +102,14 @@ def _match_keyword_entries(entries: KeywordIndexEntries, query: str) -> set[int]
     return matched_ids
 
 
-def _build_search_result(row: Mapping[str, Any], source: str) -> SearchResult:
+def _build_search_result(row: Mapping[str, Any], source: RetrievalSource) -> SearchResult:
     """把数据库行映射为检索结果。"""
     return SearchResult(
         id=int(row["id"]),
         category=row["category"],
         content=str(row["content"]),
         similarity=1.0 if source == "keyword" else row["similarity"],
-        source="keyword" if source == "keyword" else "vector",
+        source=source,
     )
 
 
@@ -166,7 +170,9 @@ def _build_list_filter(
 
 
 def _normalize_update_content(value: object) -> object:
-    assert isinstance(value, str), "content 更新值必须是字符串"
+    if not isinstance(value, str):
+        msg = "content 更新值必须是字符串"
+        raise TypeError(msg)
     return normalize_required_text(
         value,
         label="知识内容",
@@ -175,17 +181,23 @@ def _normalize_update_content(value: object) -> object:
 
 
 def _normalize_update_keywords(value: object) -> object:
-    assert isinstance(value, list), "keywords 更新值必须是字符串列表"
+    if not isinstance(value, list):
+        msg = "keywords 更新值必须是字符串列表"
+        raise TypeError(msg)
     return normalize_keywords(value, require_nonempty=True)
 
 
 def _normalize_update_category(value: object) -> object:
-    assert isinstance(value, str), "category 更新值必须是字符串"
+    if not isinstance(value, str):
+        msg = "category 更新值必须是字符串"
+        raise TypeError(msg)
     return value
 
 
 def _normalize_update_notes(value: object) -> object:
-    assert value is None or isinstance(value, str), "notes 更新值必须是字符串或 None"
+    if value is not None and not isinstance(value, str):
+        msg = "notes 更新值必须是字符串或 None"
+        raise TypeError(msg)
     return normalize_optional_text(
         value,
         label="备注",
@@ -318,8 +330,9 @@ class KnowledgeEngine:
     ) -> int:
         """添加知识到数据库。
 
-        预算校验先于一切数据库与外网访问；非空 ``source_key`` 在发起外部
-        向量化之前先查既有行，命中即零嵌入直接返回既有标识。
+        预算校验先于一切数据库与外网访问；``source_key`` 先按统一可选文本
+        规范归一（空白归 ``None``），只有归一后非空的来源键才会在发起外部
+        向量化之前预查既有行，命中即零嵌入直接返回既有标识。
         """
         content = normalize_required_text(
             content,
@@ -334,11 +347,16 @@ class KnowledgeEngine:
         )
 
         pool = self._store.pool
-        if source_key:
+        normalized_source_key = normalize_optional_text(
+            source_key,
+            label="来源键",
+            budget=IDENTIFIER_TEXT_BUDGET,
+        )
+        if normalized_source_key is not None:
             async with pool.acquire() as conn:
                 existing_id = await conn.fetchval(
                     "SELECT id FROM komari_knowledge WHERE source_key = $1",
-                    source_key,
+                    normalized_source_key,
                 )
             if existing_id is not None:
                 state.logger.info(
@@ -365,7 +383,7 @@ class KnowledgeEngine:
                 category,
                 str(embedding),
                 notes,
-                source_key,
+                normalized_source_key,
             )
 
         await self._store.rebuild_keyword_index()
@@ -395,26 +413,7 @@ class KnowledgeEngine:
 
     async def get_knowledge(self, kid: int) -> KnowledgeEntry | None:
         """按 ID 获取单条知识。"""
-        async with self._store.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                SELECT
-                    id,
-                    category,
-                    keywords,
-                    content,
-                    notes,
-                    created_at,
-                    updated_at
-                FROM komari_knowledge
-                WHERE id = $1
-                """,
-                kid,
-            )
-
-        if row is None:
-            return None
-        return _build_knowledge_entry(dict(row))
+        return await self._store.get_by_id(kid)
 
     async def list_knowledge(
         self,
@@ -441,20 +440,10 @@ class KnowledgeEngine:
         Returns:
             是否删除成功
         """
-        pool = self._store.pool
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT id FROM komari_knowledge WHERE id = $1", kid
-            )
-            if row is None:
-                return False
-
-            await conn.execute("DELETE FROM komari_knowledge WHERE id = $1", kid)
-
-        await self._store.rebuild_keyword_index()
-
-        state.logger.info(f"[Komari Knowledge] 删除知识: ID={kid}")
-        return True
+        deleted = await self._store.delete_by_id(kid)
+        if deleted:
+            state.logger.info(f"[Komari Knowledge] 删除知识: ID={kid}")
+        return deleted
 
     async def update_knowledge(
         self,
@@ -547,7 +536,7 @@ async def initialize_engine(
     Returns:
         引擎实例
     """
-    async with _get_engine_initialize_lock():
+    async with state.initialize_lock.get():
         if state.engine is None:
             engine = build_engine()
             try:
@@ -566,17 +555,3 @@ async def _discard_failed_engine(engine: KnowledgeEngine) -> None:
         await engine.close()
     except Exception:
         state.logger.exception("[Komari Knowledge] 初始化失败后的清理失败")
-
-
-_engine_initialize_lock: asyncio.Lock | None = None
-_engine_initialize_lock_loop: asyncio.AbstractEventLoop | None = None
-
-
-def _get_engine_initialize_lock() -> asyncio.Lock:
-    """获取绑定当前事件循环的全局初始化锁。"""
-    global _engine_initialize_lock, _engine_initialize_lock_loop  # noqa: PLW0603
-    loop = asyncio.get_running_loop()
-    if _engine_initialize_lock is None or _engine_initialize_lock_loop is not loop:
-        _engine_initialize_lock = asyncio.Lock()
-        _engine_initialize_lock_loop = loop
-    return _engine_initialize_lock

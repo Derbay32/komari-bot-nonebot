@@ -81,7 +81,6 @@ def _ensure_package_shim(plugin_name: str) -> None:
 
 _ensure_package_shim("komari_context")
 _ensure_package_shim("komari_memory")
-_ensure_package_shim("komari_knowledge")
 _ensure_package_shim("komari_management")
 _ensure_package_shim("character_binding")
 _ensure_package_shim("komari_chat")
@@ -509,13 +508,6 @@ _inject_package_exports(
         "HindsightRecallSession": HindsightRecallSession,
         "HindsightRetainRequest": HindsightRetainRequest,
         "HindsightUnavailableError": HindsightUnavailableError,
-    },
-)
-_inject_package_exports(
-    "komari_knowledge",
-    {
-        "search_knowledge": _DummyKnowledgePlugin.search_knowledge,
-        "search_by_keyword": _DummyKnowledgePlugin.search_by_keyword,
     },
 )
 _inject_package_exports(
