@@ -198,6 +198,7 @@ def _prepare_with(
         (("image/png", b""), "trace-native-adapter-empty"),
         (("image/png", "not-bytes"), "trace-native-adapter-str"),
         (("image/png", bytearray(b"1234")), "trace-native-adapter-bytearray"),
+        ((["image/png"], b"1"), "trace-native-adapter-unhashable-media-type"),
         (b"\x89PNG\r\n\x1a\n", "trace-native-adapter-bare-bytes"),
     ],
 )

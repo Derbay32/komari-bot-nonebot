@@ -13,7 +13,7 @@ import asyncio
 import base64
 import hashlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from nonebot import logger
 
@@ -83,6 +83,28 @@ class ChatImageDescriptor:
             "byte_count": self.byte_count,
             "sha256": self.sha256,
         }
+
+
+def _validated_download_payload(
+    payload: object,
+) -> tuple[ImageMediaType, bytes] | None:
+    """Accept only an adapter's ``(canonical media type, raw bytes)`` pair.
+
+    Binary and media-type checks run here so an unhashable or non-string media
+    type fails as a clean validation miss instead of escaping as a ``TypeError``.
+    """
+    if not isinstance(payload, tuple) or len(payload) != 2:
+        return None
+    media_type: object = payload[0]
+    data: object = payload[1]
+    if (
+        not isinstance(media_type, str)
+        or media_type not in IMAGE_MEDIA_TYPES
+        or not isinstance(data, bytes)
+        or not data
+    ):
+        return None
+    return cast("ImageMediaType", media_type), data
 
 
 class _OwnedImage:
@@ -288,25 +310,15 @@ class NativeImageInput:
         # This module is the single authoritative Python validation point for a
         # descriptor, so an injected adapter can never smuggle in a pair that
         # would later fail as an invalid image on the Node side.
-        if not isinstance(payload, tuple) or len(payload) != 2:
+        validated = _validated_download_payload(payload)
+        if validated is None:
             logger.warning(
                 "[KomariChat] native image payload validation failed: index={} origin={}",
                 index,
                 origin,
             )
             return None
-        media_type, data = payload
-        if (
-            media_type not in IMAGE_MEDIA_TYPES
-            or not isinstance(data, bytes)
-            or not data
-        ):
-            logger.warning(
-                "[KomariChat] native image payload validation failed: index={} origin={}",
-                index,
-                origin,
-            )
-            return None
+        media_type, data = validated
         if len(data) > MAX_TRUSTED_IMAGE_BYTES:
             logger.warning(
                 "[KomariChat] native image exceeds source ceiling: index={} bytes={}",
