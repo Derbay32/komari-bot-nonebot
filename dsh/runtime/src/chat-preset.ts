@@ -11,7 +11,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-loop'
 import type {} from '@deepseek-ai/dsh-settings'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { CHAT_SAFETY_BOUNDARY, decodeChatTaskData } from './chat-input.js'
+import { CHAT_SAFETY_BOUNDARY } from './chat-input.js'
 import { registerChatQueryTools } from './chat-query-tools.js'
 import { PresetCompletionContract } from './preset-completion.js'
 import { isPlainObject, type JsonValue } from './protocol.js'
@@ -60,16 +60,16 @@ type ChatCompletionContract = PresetCompletionContract<ChatRequirement, ChatSubm
 const queryToolsRegistered = new WeakSet<Agent>()
 
 /**
- * Read the frozen task snapshot through the trusted agent/session seam and
- * declare only the query capability subset this task froze. Registration is
+ * Read the frozen capability snapshot decoded once at the cross-process task
+ * input boundary and declare only the query capability subset this task froze.
+ * The full payload is never decoded a second time here. Registration is
  * idempotent across the creation event and later pre-step events.
  */
 function registerFrozenQueryTools(ctx: Context, agent: Agent): void {
   if (queryToolsRegistered.has(agent)) return
-  const rawTaskData = ctx.komariAgent.getTaskData(agent)
-  if (rawTaskData === undefined) throw new Error('task_data_unavailable')
-  const taskData = decodeChatTaskData(rawTaskData)
-  registerChatQueryTools(ctx, agent, taskData.capabilities)
+  const capabilities = ctx.komariAgent.getChatCapabilities(agent)
+  if (capabilities === undefined) throw new Error('task_data_unavailable')
+  registerChatQueryTools(ctx, agent, capabilities)
   queryToolsRegistered.add(agent)
 }
 

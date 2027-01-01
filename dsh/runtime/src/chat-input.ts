@@ -56,7 +56,7 @@ export interface ChatTaskData {
   readonly knowledge: readonly UntrustedData[]
   readonly uid_knowledge: readonly UntrustedData[]
   readonly capabilities: ChatQueryCapabilities
-  readonly images: readonly ChatImageDescriptor[]
+  readonly images: ValidatedChatImageDescriptors
   readonly facts: {
     readonly bot_nickname: string
     readonly current_favorability: {
@@ -128,7 +128,13 @@ const CAPABILITIES_KEYS = ['knowledge', 'search', 'fetch'] as const
 const FAVORABILITY_KEYS = ['value', 'stage_index', 'stage_name', 'stage_prompt'] as const
 const VISIBLE_USER_KEYS = ['user_id', 'nickname', 'character_name'] as const
 const IMAGE_KEYS = ['index', 'origin', 'media_type', 'byte_count', 'sha256'] as const
-const IMAGE_MEDIA_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'] as const
+/** The one closed image media-type vocabulary of the chat image seam. */
+export const CHAT_IMAGE_MEDIA_TYPES: readonly ChatImageMediaType[] = Object.freeze([
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+])
 export const MAX_CHAT_IMAGES = 8
 export const MAX_CHAT_IMAGE_BYTES = 16 * 1024 * 1024
 export const MAX_CHAT_IMAGE_TOTAL_BYTES = 32 * 1024 * 1024
@@ -138,6 +144,17 @@ export class InvalidChatImageDescriptor extends Error {
     super('invalid_chat_image_descriptor')
     this.name = 'InvalidChatImageDescriptor'
   }
+}
+
+const VALIDATED_CHAT_IMAGES: unique symbol = Symbol('komari.validated-chat-images')
+
+/**
+ * Image descriptors accepted by the single cross-process validator. The brand
+ * stops unvalidated data from reaching attachment preparation, which performs
+ * no descriptor validation of its own.
+ */
+export type ValidatedChatImageDescriptors = readonly ChatImageDescriptor[] & {
+  readonly [VALIDATED_CHAT_IMAGES]: true
 }
 
 function invalid(): never {
@@ -171,7 +188,9 @@ function numberValue(value: unknown): number {
 }
 
 function integerValue(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value)) invalid()
+  // Reject negative zero: the Python producer can emit -0.0 for a numeric
+  // field, and no closed integer field of this contract accepts it.
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || Object.is(value, -0)) invalid()
   return value
 }
 
@@ -258,11 +277,11 @@ function decodeUntrustedList(value: unknown, expectedType: 'memory' | 'knowledge
 function decodeCapabilities(value: unknown): ChatQueryCapabilities {
   if (!isPlainObject(value)) invalid()
   exactKeys(value, CAPABILITIES_KEYS)
-  return {
+  return Object.freeze({
     knowledge: booleanValue(value.knowledge),
     search: booleanValue(value.search),
     fetch: booleanValue(value.fetch),
-  }
+  })
 }
 
 function decodeFacts(value: unknown): ChatTaskData['facts'] {
@@ -295,7 +314,7 @@ function decodeFacts(value: unknown): ChatTaskData['facts'] {
 }
 
 
-function decodeImagesInner(value: unknown): readonly ChatImageDescriptor[] {
+function validateImagesInner(value: unknown): ChatImageDescriptor[] {
   if (!Array.isArray(value) || value.length > MAX_CHAT_IMAGES) invalidImage()
   const images: ChatImageDescriptor[] = []
   let previousIndex = -1
@@ -310,7 +329,7 @@ function decodeImagesInner(value: unknown): readonly ChatImageDescriptor[] {
     if (origin !== 'quoted' && origin !== 'current') invalidImage()
     if (previousOrigin === 'current' && origin === 'quoted') invalidImage()
     const mediaType = stringValue(item.media_type)
-    if (!(IMAGE_MEDIA_TYPES as readonly string[]).includes(mediaType)) invalidImage()
+    if (!(CHAT_IMAGE_MEDIA_TYPES as readonly string[]).includes(mediaType)) invalidImage()
     const byteCount = integerValue(item.byte_count)
     if (byteCount <= 0 || byteCount > MAX_CHAT_IMAGE_BYTES) invalidImage()
     const sha256 = stringValue(item.sha256)
@@ -330,13 +349,26 @@ function decodeImagesInner(value: unknown): readonly ChatImageDescriptor[] {
   return images
 }
 
-function decodeImages(value: unknown): readonly ChatImageDescriptor[] {
+/**
+ * The single authoritative chat image descriptor validation point on the Node
+ * side of the Python cross-process seam. Every failure surfaces as
+ * `InvalidChatImageDescriptor`; every accepted descriptor and the returned
+ * collection are frozen so the decoded snapshot is immutable for the task.
+ */
+export function validateChatImageDescriptors(value: unknown): ValidatedChatImageDescriptors {
+  let images: ChatImageDescriptor[]
   try {
-    return decodeImagesInner(value)
+    images = validateImagesInner(value)
   } catch (error) {
     if (error instanceof InvalidChatImageDescriptor) throw error
     throw new InvalidChatImageDescriptor()
   }
+  for (const image of images) Object.freeze(image)
+  return Object.freeze(images) as ValidatedChatImageDescriptors
+}
+
+function decodeImages(value: unknown): ValidatedChatImageDescriptors {
+  return validateChatImageDescriptors(value)
 }
 
 export function decodeChatTaskData(value: unknown): ChatTaskData {

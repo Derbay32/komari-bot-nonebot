@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { startHost } from '../dist/host.js'
+import type { ChatQueryCapabilities } from '../dist/chat-input.js'
+import type KomariAgentRuntime from '../dist/business.js'
 import {
   ChatCallbackSimulator,
   chatSendFrame,
@@ -26,6 +28,7 @@ async function runChat(
   options: ChatSendFrameOptions & {
     readonly budget?: typeof BUDGET
     readonly data?: { readonly [key: string]: import('../dist/protocol.js').JsonValue }
+    readonly serviceSetup?: (service: KomariAgentRuntime) => void
   } = {},
 ): Promise<{
   readonly result: { readonly [key: string]: unknown }
@@ -54,6 +57,7 @@ async function runChat(
         },
       }),
     })
+    options.serviceSetup?.(runtimeRef.current.service)
     const result = await runtimeRef.current.service.runTask('chat-request', {
       task_id: 'chat-task',
       kind: 'chat',
@@ -123,6 +127,77 @@ test('frozen capability booleans determine the model-visible query whitelist', a
     'record_favorability_delta',
     'search_web',
   ])
+})
+
+test('chat preset reads the single decoded capability snapshot and never the raw task data', async () => {
+  let rawSnapshotReads = 0
+  const observed: ChatQueryCapabilities[] = []
+  const result = await runChat([
+    { kind: 'tool', name: 'final_response', args: { content: 'reply' } },
+    { kind: 'tool', name: 'record_favorability_delta', args: { delta: 0, reason: 'ok' } },
+  ], {
+    data: minimalChatTaskData({
+      text: 'capability pass-down',
+      capabilities: { knowledge: false, search: true, fetch: false },
+    }),
+    serviceSetup: (service) => {
+      const readCapabilities = service.getChatCapabilities.bind(service)
+      service.getChatCapabilities = (agent) => {
+        const capabilities = readCapabilities(agent)
+        if (capabilities !== undefined) observed.push(capabilities)
+        return capabilities
+      }
+      service.getTaskData = () => {
+        rawSnapshotReads += 1
+        throw new Error('the chat preset must not read the raw task snapshot')
+      }
+    },
+  })
+
+  assert.equal(result.result.content, 'reply')
+  assert.equal(rawSnapshotReads, 0)
+  assert.ok(observed.length > 0, 'the chat preset never asked for the decoded capability snapshot')
+  for (const capabilities of observed) {
+    assert.ok(Object.isFrozen(capabilities))
+    assert.deepEqual(capabilities, { knowledge: false, search: true, fetch: false })
+  }
+  assert.deepEqual(result.requests[0]?.body.tools?.map((tool) => tool.function?.name).sort(), [
+    'final_response',
+    'recall_memory',
+    'record_favorability_delta',
+    'search_web',
+  ])
+})
+
+test('chat preset fails closed when the decoded capability snapshot is unavailable', async () => {
+  const endpoint = await startModelEndpoint([
+    { kind: 'tool', name: 'final_response', args: { content: 'must not run' } },
+  ])
+  const root = mkdtempSync(join(tmpdir(), 'komari-chat-preset-unavailable-'))
+  const profile = writeTestProfile(root, endpoint.baseURL, { prompt: 'Frozen chat role.' })
+  const runtimeRef: { current?: Awaited<ReturnType<typeof startHost>> } = {}
+  try {
+    runtimeRef.current = await startHost({
+      profileDir: profile.profileDir,
+      installAnchor: DSH_PACKAGE,
+      baseConfig: DSH_BASE_CONFIG,
+      dshHome: join(root, 'home'),
+      attachmentRoot: join(root, 'attachments'),
+      sendFrame: chatSendFrame(runtimeRef, new ChatCallbackSimulator()),
+    })
+    runtimeRef.current.service.getChatCapabilities = () => undefined
+    await assert.rejects(runtimeRef.current.service.runTask('chat-request', {
+      task_id: 'chat-task',
+      kind: 'chat',
+      task_data: minimalChatTaskData({ text: 'unavailable capabilities' }),
+      budget: BUDGET,
+    }), /internal_error/)
+    assert.equal(endpoint.requests.length, 0, 'a chat task without capabilities must not reach the model')
+  } finally {
+    await runtimeRef.current?.close()
+    await endpoint.close()
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('query tool schemas are closed and the recall tool never exposes target fields', async () => {

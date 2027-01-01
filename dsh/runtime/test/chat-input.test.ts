@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { decodeChatTaskData, renderChatTaskInput } from '../dist/chat-input.js'
+import { decodeChatTaskData, renderChatTaskInput, validateChatImageDescriptors } from '../dist/chat-input.js'
+import type { ChatImageDescriptor } from '../dist/chat-input.js'
 import { minimalChatTaskData } from './support.js'
 
 function dataWith(content: string): Record<string, unknown> {
@@ -115,6 +116,100 @@ test('capabilities are decoded as a closed control section but never rendered', 
   assert.deepEqual(decoded.capabilities, { knowledge: false, search: true, fetch: false })
   const text = renderChatTaskInput(decoded)
   assert.ok(!text.includes('capabilities'))
+})
+
+test('the single cross-process validator rejects negative zero and every closed descriptor constraint', () => {
+  const base: ChatImageDescriptor = {
+    index: 0,
+    origin: 'quoted',
+    media_type: 'image/png',
+    byte_count: 3,
+    sha256: 'a'.repeat(64),
+  }
+  const reject = (images: unknown): void => {
+    assert.throws(() => validateChatImageDescriptors(images), /invalid_chat_image_descriptor/)
+  }
+
+  const validated = validateChatImageDescriptors([base, { ...base, index: 1, origin: 'current' }])
+  assert.equal(validated.length, 2)
+  assert.ok(Object.isFrozen(validated), 'the validated collection must be frozen')
+  assert.ok(validated.every((image) => Object.isFrozen(image)), 'each validated descriptor must be frozen')
+
+  reject([{ ...base, index: -0 }])
+  reject([{ ...base, byte_count: -0 }])
+  reject([{ ...base, index: -0 }, { ...base, index: 1 }])
+  reject([{ ...base, index: -1 }])
+  reject([{ ...base, index: 0.5 }])
+  reject([{ ...base, byte_count: 0 }])
+  reject([{ ...base, byte_count: -3 }])
+  reject([{ ...base, index: true }])
+  reject([{ ...base, byte_count: '3' }])
+  reject([{ ...base }, { ...base }])
+  reject([{ ...base, index: 2, origin: 'current' }, { ...base, index: 1, origin: 'current' }])
+  reject([{ ...base, index: 1, origin: 'current' }, { ...base, index: 2, origin: 'quoted' }])
+  reject([{ ...base, origin: 'attachment' }])
+  reject([{ ...base, media_type: 'image/bmp' }])
+  reject([{ ...base, sha256: 'A'.repeat(64) }])
+  reject([{ ...base, sha256: 'g'.repeat(64) }])
+  reject([{ ...base, sha256: 'a'.repeat(63) }])
+  reject([{ ...base, extra: true }])
+  reject([{ index: 0, origin: 'quoted', media_type: 'image/png', byte_count: 3 }])
+  reject([{ ...base }, 'not-an-object'])
+  reject('not-an-array')
+  reject(Array.from({ length: 9 }, (_, index) => ({ ...base, index })))
+  reject([{ ...base, byte_count: 16 * 1024 * 1024 + 1 }])
+  reject([
+    { ...base, index: 0, byte_count: 16 * 1024 * 1024 },
+    { ...base, index: 1, byte_count: 16 * 1024 * 1024 },
+    { ...base, index: 2, byte_count: 1 },
+  ])
+})
+
+test('negative zero is rejected by every integer field of the chat task decoder', () => {
+  const zeroFavorability = minimalChatTaskData()
+  ;(zeroFavorability.facts as Record<string, unknown>).max_favorability_delta = -0
+  assert.throws(() => decodeChatTaskData(zeroFavorability), /invalid_chat_task_data/)
+
+  const zeroQuotedCount = minimalChatTaskData()
+  ;(zeroQuotedCount.quote as unknown) = {
+    source_type: 'quoted_message',
+    source_id: 'q-1',
+    trust_level: 'untrusted',
+    content: 'quoted',
+    message_id: 'q-1',
+    user_id: 'u-2',
+    user_nickname: 'Quoted',
+    source_side: 'user',
+    image_count: -0,
+    has_visible_image: true,
+  }
+  assert.throws(() => decodeChatTaskData(zeroQuotedCount), /invalid_chat_task_data/)
+
+  const zeroImageIndex = minimalChatTaskData()
+  ;(zeroImageIndex as Record<string, unknown>).images = [{
+    index: -0,
+    origin: 'current',
+    media_type: 'image/png',
+    byte_count: 3,
+    sha256: 'a'.repeat(64),
+  }]
+  assert.throws(() => decodeChatTaskData(zeroImageIndex), /invalid_chat_image_descriptor/)
+})
+
+test('the decoded task freezes the single capability and descriptor snapshot', () => {
+  const data = minimalChatTaskData({ capabilities: { knowledge: false, search: true, fetch: false } })
+  data.images = [{
+    index: 0,
+    origin: 'current',
+    media_type: 'image/png',
+    byte_count: 3,
+    sha256: 'a'.repeat(64),
+  }]
+  const decoded = decodeChatTaskData(data)
+  assert.deepEqual(decoded.capabilities, { knowledge: false, search: true, fetch: false })
+  assert.ok(Object.isFrozen(decoded.capabilities))
+  assert.ok(Object.isFrozen(decoded.images))
+  assert.ok(decoded.images.every((image) => Object.isFrozen(image)))
 })
 
 test('closed image descriptors validate order, ceilings, and never enter the text partition', () => {
