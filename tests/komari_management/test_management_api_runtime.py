@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -24,12 +25,16 @@ from komari_bot.plugins.komari_management.config_schema import ManagementConfig
 from komari_bot.plugins.komari_management.managed_resources import (
     ManagedConfigResource,
 )
+from komari_bot.plugins.komari_roulette.management_api import (
+    register_roulette_management_api,
+)
 from komari_bot.plugins.komari_search.api import register_search_api
 from komari_bot.plugins.user_ban.api import register_user_ban_api
 from tests.config.prompt_field_contract import (
     make_managed_prompt_resource,
     prompt_display_name,
 )
+from tests.management.management_mounting_support import MANAGEMENT_PREFIXES
 
 if TYPE_CHECKING:
     from nonebug import App
@@ -167,6 +172,15 @@ def _build_components() -> ManagementApiComponents:
     )
 
 
+def _build_full_components() -> ManagementApiComponents:
+    """含真实轮盘控制面注册器的组件集合（十二个根本齐备）。"""
+    return replace(
+        _build_components(),
+        register_roulette_management_api=register_roulette_management_api,
+        roulette_observation_getter=_noop_roulette_observation_getter,
+    )
+
+
 @pytest.mark.asyncio
 async def test_register_management_api_for_fastapi_driver(app: App) -> None:
     api_app = _build_api_app()
@@ -218,6 +232,37 @@ async def test_register_management_api_for_fastapi_driver(app: App) -> None:
         for item in security_schemes.values()
     )
     assert logger.warning_messages == []
+
+
+@pytest.mark.asyncio
+async def test_startup_log_lists_all_mounted_management_prefixes() -> None:
+    """启动日志如实列出全部已挂载前缀，不再遗漏三个已生效入口。"""
+    api_app = _build_api_app()
+    logger = _FakeLogger()
+    config = ManagementConfig.model_validate(
+        {
+            "komari_management_api_enabled": True,
+            "komari_management_api_credentials": _credentials(),
+            "komari_management_api_allowed_origins": [],
+        }
+    )
+
+    assert register_management_api_for_driver(
+        driver=_FakeDriver("fastapi", api_app),
+        config=config,
+        component_loader=_build_full_components,
+        logger=logger,
+    )
+
+    registered_lines = [
+        message for message in logger.info_messages if "管理 API 已注册" in message
+    ]
+    assert len(registered_lines) == 1, logger.info_messages
+    line = registered_lines[0]
+    for prefix in MANAGEMENT_PREFIXES:
+        assert prefix in line, f"启动日志遗漏前缀: {prefix}"
+    assert line.count("/api/v2/") == len(MANAGEMENT_PREFIXES), line
+    assert any("管理文档入口" in message for message in logger.info_messages)
 
 
 @pytest.mark.asyncio

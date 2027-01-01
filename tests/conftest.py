@@ -527,6 +527,29 @@ _inject_package_exports(
 
 
 @pytest.fixture(autouse=True)
+def _redirect_default_management_audit_recorder(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """把共享默认管理审计记录器重定向到本次测试的临时目录。
+
+    生产默认记录器写 ``<repo>/logs/komari_management``。管理路由的缺省审计注入
+    （TSK-264 起包括群聊准入策略 PUT）会把真实 JSONL 落到工作树，使
+    ``pytest`` 在仓库里留下未跟踪的审计文件。重定向只改落盘目录，真实写盘与
+    事件内容不变，因此缺省审计行为仍被完整覆盖。
+    """
+    from komari_bot.management import management_audit
+
+    monkeypatch.setattr(
+        management_audit,
+        "default_management_audit_recorder",
+        management_audit.JsonlManagementAuditRecorder(
+            tmp_path / "management_audit",
+        ),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _isolate_event_gate_preprocessor(request: pytest.FixtureRequest) -> Iterator[None]:
     """隔离 ``group_admission`` 全局事件门禁前置处理器。
 

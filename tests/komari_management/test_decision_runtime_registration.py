@@ -471,7 +471,13 @@ async def management_env(
     monkeypatch.setattr(jev_runtime_module, "_runtime", runtime)
 
     audit = _AuditSink()
-    monkeypatch.setattr(decision_management_api, "record_management_audit_event", audit)
+    # TSK-264：判定适配器的审计记录器经共享挂载接缝解析，本用例把该接缝替
+    # 换为内存 sink（作用域仅限判定适配器，不影响其他管理路由的缺省审计）。
+    monkeypatch.setattr(
+        decision_management_api,
+        "resolve_management_audit_recorder",
+        lambda _recorder: audit,
+    )
     credentials = _CredentialSource(_initial_credentials())
 
     # 生产 loader（真实 komari_management 模块文件）产出的真实组件。

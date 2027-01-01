@@ -16,15 +16,14 @@ from pydantic import BaseModel, ConfigDict
 from komari_bot.management.management_api import (
     ManagementPrincipal,
     create_bearer_auth_dependency,
-    ensure_management_cors,
 )
 from komari_bot.management.management_audit import (
     hash_management_target,
     management_audit_span,
-    record_management_audit_event,
     require_management_change_reason,
     require_management_request_id,
 )
+from komari_bot.management.management_mounting import mount_management_router
 
 from .manager import BindingPersistenceError
 from .repair import (
@@ -37,7 +36,7 @@ from .repair import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from komari_bot.management.management_api import ManagementTokenSource
     from komari_bot.management.management_audit import (
@@ -134,32 +133,14 @@ def _require_repair_service(
     return service
 
 
-def register_character_binding_repair_api(
-    app: FastAPI,
+def _create_character_binding_repair_router(
     *,
-    api_token: ManagementTokenSource,
-    allowed_origins: Sequence[str],
-    service_getter: Callable[[], object] | None = None,
-    audit_recorder: ManagementAuditRecorder | None = None,
-) -> None:
-    """在统一管理应用上注册角色绑定修复 API（幂等）。"""
-    if getattr(app.state, "komari_character_binding_repair_api_registered", False):
-        return
-
-    ensure_management_cors(app, allowed_origins)
-    read_auth_dependency = create_bearer_auth_dependency(
-        api_token,
-        detail="未授权访问角色绑定修复接口",
-        required_permission="character_binding:read",
-    )
-    manage_auth_dependency = create_bearer_auth_dependency(
-        api_token,
-        detail="没有修改角色绑定关系的权限",
-        required_permission="character_binding:manage",
-    )
-    recorder = audit_recorder or record_management_audit_event
-    getter: Callable[[], object] = service_getter or get_binding_repair_service
-
+    read_auth_dependency: Callable[..., Awaitable[ManagementPrincipal]],
+    manage_auth_dependency: Callable[..., Awaitable[ManagementPrincipal]],
+    recorder: ManagementAuditRecorder,
+    getter: Callable[[], object],
+) -> APIRouter:
+    """构造受权修复路由；审计记录器由挂载接缝解析后注入。"""
     router = APIRouter(
         prefix=API_PREFIX,
         tags=["character-binding-repair"],
@@ -190,10 +171,7 @@ def register_character_binding_repair_api(
     @router.post(
         "/preview",
         response_model=RepairPreviewResponse,
-        dependencies=[
-            Depends(read_auth_dependency),
-            Depends(manage_auth_dependency),
-        ],
+        dependencies=[Depends(manage_auth_dependency)],
     )
     async def preview(
         payload: Annotated[RepairPreviewRequest, Body()],
@@ -261,10 +239,7 @@ def register_character_binding_repair_api(
     @router.post(
         "/confirm",
         response_model=RepairConfirmResultResponse,
-        dependencies=[
-            Depends(read_auth_dependency),
-            Depends(manage_auth_dependency),
-        ],
+        dependencies=[Depends(manage_auth_dependency)],
     )
     async def confirm(
         payload: Annotated[RepairConfirmRequest, Body()],
@@ -355,7 +330,42 @@ def register_character_binding_repair_api(
                 detail="审计记录暂不可用",
             ) from error
 
-    for route in router.routes:
-        app.router.routes.append(route)
-    app.openapi_schema = None
-    app.state.komari_character_binding_repair_api_registered = True
+    return router
+
+
+def register_character_binding_repair_api(
+    app: FastAPI,
+    *,
+    api_token: ManagementTokenSource,
+    allowed_origins: Sequence[str],
+    service_getter: Callable[[], object] | None = None,
+    audit_recorder: ManagementAuditRecorder | None = None,
+) -> None:
+    """在统一管理应用上注册角色绑定修复 API（幂等，经共享挂载接缝）。
+
+    ``character_binding:manage`` 蕴含预览/确认所需的读能力，写端点因此只执行
+    一次管理权限校验，不再叠加路由级/端点级读鉴权。
+    """
+    read_auth_dependency = create_bearer_auth_dependency(
+        api_token,
+        detail="未授权访问角色绑定修复接口",
+        required_permission="character_binding:read",
+    )
+    manage_auth_dependency = create_bearer_auth_dependency(
+        api_token,
+        detail="没有修改角色绑定关系的权限",
+        required_permission="character_binding:manage",
+    )
+    getter: Callable[[], object] = service_getter or get_binding_repair_service
+    mount_management_router(
+        app,
+        registration_id="character-binding-repair",
+        allowed_origins=allowed_origins,
+        audit_recorder=audit_recorder,
+        router_factory=lambda recorder: _create_character_binding_repair_router(
+            read_auth_dependency=read_auth_dependency,
+            manage_auth_dependency=manage_auth_dependency,
+            recorder=recorder,
+            getter=getter,
+        ),
+    )

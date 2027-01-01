@@ -7,10 +7,8 @@ from typing import TYPE_CHECKING, Annotated, Any, Protocol
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Response
 from starlette import status
 
-from komari_bot.management.management_api import (
-    create_bearer_auth_dependency,
-    ensure_management_cors,
-)
+from komari_bot.management.management_api import create_bearer_auth_dependency
+from komari_bot.management.management_mounting import mount_management_router
 
 from .engine import UNSET
 from .models import (
@@ -156,13 +154,15 @@ def create_knowledge_router(
         required_permission="knowledge:write",
     )
     engine_dependency = _build_engine_dependency(engine_getter)
-    router = APIRouter(
-        prefix=API_PREFIX,
-        dependencies=[Depends(auth_dependency)],
-        tags=["komari-knowledge"],
-    )
+    # 读鉴权逐端点声明：写端点只执行一次写鉴权（不再叠加路由级读鉴权）。
+    router = APIRouter(prefix=API_PREFIX, tags=["komari-knowledge"])
+    read_dependencies = [Depends(auth_dependency)]
 
-    @router.get("/knowledge", response_model=KnowledgeListResponse)
+    @router.get(
+        "/knowledge",
+        response_model=KnowledgeListResponse,
+        dependencies=read_dependencies,
+    )
     async def list_knowledge(
         engine: KnowledgeEngineProtocol = Depends(engine_dependency),  # noqa: FAST002
         q: Annotated[str | None, Query(min_length=1)] = None,
@@ -183,7 +183,11 @@ def create_knowledge_router(
             offset=offset,
         )
 
-    @router.get("/knowledge/{kid}", response_model=KnowledgeEntry)
+    @router.get(
+        "/knowledge/{kid}",
+        response_model=KnowledgeEntry,
+        dependencies=read_dependencies,
+    )
     async def get_knowledge(
         kid: int,
         engine: KnowledgeEngineProtocol = Depends(engine_dependency),  # noqa: FAST002
@@ -250,7 +254,11 @@ def create_knowledge_router(
             raise _not_found(kid)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
-    @router.post("/search", response_model=list[KnowledgeSearchHit])
+    @router.post(
+        "/search",
+        response_model=list[KnowledgeSearchHit],
+        dependencies=read_dependencies,
+    )
     async def search_knowledge(
         payload: KnowledgeSearchRequest,
         engine: KnowledgeEngineProtocol = Depends(engine_dependency),  # noqa: FAST002
@@ -268,16 +276,13 @@ def register_knowledge_api(
     allowed_origins: Sequence[str],
     engine_getter: Callable[[], KnowledgeEngineProtocol | None],
 ) -> None:
-    """注册知识库 REST API 与可选 CORS。"""
-    if getattr(app.state, "komari_knowledge_api_registered", False):
-        return
-
-    ensure_management_cors(app, allowed_origins)
-
-    app.include_router(
-        create_knowledge_router(
+    """注册知识库 REST API 与可选 CORS（幂等，经共享挂载接缝）。"""
+    mount_management_router(
+        app,
+        registration_id="komari-knowledge",
+        allowed_origins=allowed_origins,
+        router=create_knowledge_router(
             api_token=api_token,
             engine_getter=engine_getter,
-        )
+        ),
     )
-    app.state.komari_knowledge_api_registered = True

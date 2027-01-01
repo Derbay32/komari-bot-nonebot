@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from fastapi import FastAPI
+from fastapi.routing import APIRoute
 
 from komari_bot.plugins.character_binding import management_api
 from komari_bot.plugins.character_binding.repair import (
@@ -39,12 +40,33 @@ from tests.character_binding.tsk280_support import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from nonebug import App
 
     from komari_bot.management.management_audit import (
         ManagementAuditEvent,
         ManagementAuditRecorder,
     )
+
+
+def _iter_api_routes(routes: object) -> Iterator[APIRoute]:
+    """深度遍历路由树。
+
+    FastAPI 0.139 起 ``include_router`` 把子路由包进 ``_IncludedRouter``（
+    ``original_router.routes``）而不再平铺到父应用，浅遍历会漏掉真实路由。
+    """
+    for route in routes:  # type: ignore[union-attr]
+        if isinstance(route, APIRoute):
+            yield route
+            continue
+        nested = getattr(route, "routes", None)
+        if nested is None:
+            original_router = getattr(route, "original_router", None)
+            if original_router is not None:
+                nested = getattr(original_router, "routes", None)
+        if nested is not None:
+            yield from _iter_api_routes(nested)
 
 
 def _build_app(
@@ -601,10 +623,10 @@ def test_route_set_is_fixed_without_identity_repoint() -> None:
     repair_routes = {
         (
             ",".join(sorted(getattr(route, "methods", None) or [])),
-            getattr(route, "path", ""),
+            route.path,
         )
-        for route in app.routes
-        if str(getattr(route, "path", "")).startswith(management_api.API_PREFIX)
+        for route in _iter_api_routes(app.routes)
+        if route.path.startswith(management_api.API_PREFIX)
     }
     # 路由闭集与顺序无关：比较集合，避免把排序键（methods 优先）与
     # 路径字母序混在一起产生的伪失败。

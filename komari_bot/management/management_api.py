@@ -36,7 +36,6 @@ _READ_PERMISSION_IMPLICATIONS: Mapping[str, frozenset[str]] = {
     "config:read": frozenset({"config:write"}),
     "help:read": frozenset({"help:write"}),
     "knowledge:read": frozenset({"knowledge:write"}),
-    "memory:read": frozenset({"memory:write"}),
     "prompt:read": frozenset({"prompt:write"}),
     "roulette:read": frozenset({"roulette:manage"}),
     "user_ban:read": frozenset({"user_ban:write"}),

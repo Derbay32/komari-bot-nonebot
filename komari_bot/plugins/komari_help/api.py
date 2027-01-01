@@ -7,10 +7,8 @@ from typing import TYPE_CHECKING, Annotated, Any, Protocol, cast
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Response
 from starlette import status
 
-from komari_bot.management.management_api import (
-    create_bearer_auth_dependency,
-    ensure_management_cors,
-)
+from komari_bot.management.management_api import create_bearer_auth_dependency
+from komari_bot.management.management_mounting import mount_management_router
 
 from .engine import UNSET
 from .models import (
@@ -143,13 +141,15 @@ def create_help_router(
         required_permission="help:write",
     )
     engine_dependency = _build_engine_dependency(engine_getter)
-    router = APIRouter(
-        prefix=API_PREFIX,
-        dependencies=[Depends(auth_dependency)],
-        tags=["komari-help"],
-    )
+    # 读鉴权逐端点声明：写端点只执行一次写鉴权（不再叠加路由级读鉴权）。
+    router = APIRouter(prefix=API_PREFIX, tags=["komari-help"])
+    read_dependencies = [Depends(auth_dependency)]
 
-    @router.get("/help", response_model=HelpListResponse)
+    @router.get(
+        "/help",
+        response_model=HelpListResponse,
+        dependencies=read_dependencies,
+    )
     async def list_help(
         engine: HelpEngineProtocol = Depends(engine_dependency),  # noqa: FAST002
         q: Annotated[str | None, Query(min_length=1)] = None,
@@ -165,7 +165,11 @@ def create_help_router(
         )
         return HelpListResponse(items=items, total=total, limit=limit, offset=offset)
 
-    @router.get("/help/{hid}", response_model=HelpEntry)
+    @router.get(
+        "/help/{hid}",
+        response_model=HelpEntry,
+        dependencies=read_dependencies,
+    )
     async def get_help(
         hid: int,
         engine: HelpEngineProtocol = Depends(engine_dependency),  # noqa: FAST002
@@ -234,7 +238,11 @@ def create_help_router(
             raise _not_found(hid)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
-    @router.post("/search", response_model=list[HelpSearchResult])
+    @router.post(
+        "/search",
+        response_model=list[HelpSearchResult],
+        dependencies=read_dependencies,
+    )
     async def search_help(
         payload: HelpSearchRequest,
         engine: HelpEngineProtocol = Depends(engine_dependency),  # noqa: FAST002
@@ -268,14 +276,13 @@ def register_help_api(
     allowed_origins: Sequence[str],
     engine_getter: Callable[[], HelpEngineProtocol | None],
 ) -> None:
-    if getattr(app.state, "komari_help_api_registered", False):
-        return
-
-    ensure_management_cors(app, allowed_origins)
-    app.include_router(
-        create_help_router(
+    """注册帮助库 REST API 与共享 CORS（幂等，经共享挂载接缝）。"""
+    mount_management_router(
+        app,
+        registration_id="komari-help",
+        allowed_origins=allowed_origins,
+        router=create_help_router(
             api_token=api_token,
             engine_getter=engine_getter,
-        )
+        ),
     )
-    app.state.komari_help_api_registered = True

@@ -25,14 +25,16 @@ from komari_bot.management.management_api import (
     ManagementPrincipal,
     create_bearer_auth_dependency,
     create_validation_error_route_class,
-    ensure_management_cors,
 )
 from komari_bot.management.management_audit import (
     hash_management_target,
     management_audit_span,
-    record_management_audit_event,
     require_management_change_reason,
     resolve_management_request_id,
+)
+from komari_bot.management.management_mounting import (
+    mount_management_router,
+    resolve_management_audit_recorder,
 )
 
 if TYPE_CHECKING:
@@ -279,21 +281,30 @@ def create_prompt_router(
         detail="未授权修改 Komari Management Prompt",
         required_permission="prompt:write",
     )
-    recorder = audit_recorder or record_management_audit_event
+    recorder = resolve_management_audit_recorder(audit_recorder)
     resource_map = _get_resource_map(resources)
+    # 读鉴权逐端点声明：写端点只执行一次写鉴权（不再叠加路由级读鉴权）。
     router = APIRouter(
         prefix=API_PREFIX,
-        dependencies=[Depends(auth_dependency)],
         tags=["komari-management-prompt"],
         route_class=_PROMPT_VALIDATION_ROUTE_CLASS,
     )
+    read_dependencies = [Depends(auth_dependency)]
 
-    @router.get("/resources", response_model=PromptResourceListResponse)
+    @router.get(
+        "/resources",
+        response_model=PromptResourceListResponse,
+        dependencies=read_dependencies,
+    )
     async def list_prompt_resources() -> PromptResourceListResponse:
         items = [_build_resource_summary(resource) for resource in resources]
         return PromptResourceListResponse(items=items, total=len(items))
 
-    @router.get("/resources/{resource_id}", response_model=PromptResourceDetail)
+    @router.get(
+        "/resources/{resource_id}",
+        response_model=PromptResourceDetail,
+        dependencies=read_dependencies,
+    )
     async def get_prompt_resource(
         resource_id: Annotated[str, ApiPath(min_length=1)],
     ) -> PromptResourceDetail:
@@ -373,16 +384,15 @@ def register_prompt_api(
     resources: Sequence[ManagedPromptResource],
     audit_recorder: ManagementAuditRecorder | None = None,
 ) -> None:
-    """注册提示词管理 API。"""
-    if getattr(app.state, "komari_management_prompt_api_registered", False):
-        return
-
-    ensure_management_cors(app, allowed_origins)
-    app.include_router(
-        create_prompt_router(
+    """注册提示词管理 API（幂等，经共享挂载接缝）。"""
+    mount_management_router(
+        app,
+        registration_id="komari-management-prompt",
+        allowed_origins=allowed_origins,
+        audit_recorder=audit_recorder,
+        router_factory=lambda recorder: create_prompt_router(
             api_token=api_token,
             resources=resources,
-            audit_recorder=audit_recorder,
-        )
+            audit_recorder=recorder,
+        ),
     )
-    app.state.komari_management_prompt_api_registered = True

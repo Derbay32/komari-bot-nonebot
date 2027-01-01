@@ -8,21 +8,12 @@ from typing import TYPE_CHECKING, Any
 from fastapi import FastAPI
 
 from komari_bot.management.management_api import resolve_management_settings
+from komari_bot.management.management_mounting import mounted_management_prefixes
 
 from .announce_api import register_announce_api
 from .config_api import register_config_api
-from .dsh_api import API_PREFIX as AGENT_API_PREFIX
 from .dsh_api import register_dsh_management_api
 from .prompt_api import register_prompt_api
-
-KNOWLEDGE_API_PREFIX = "/api/v2/komari-knowledge"
-HELP_API_PREFIX = "/api/v2/komari-help"
-SEARCH_API_PREFIX = "/api/v2/komari-search"
-ANNOUNCE_API_PREFIX = "/api/v2/komari-announce"
-MANAGEMENT_CONFIG_API_PREFIX = "/api/v2/komari-management-config"
-MANAGEMENT_PROMPT_API_PREFIX = "/api/v2/komari-management-prompt"
-USER_BAN_API_PREFIX = "/api/v2/komari-user-bans"
-GROUP_ADMISSION_API_PREFIX = "/api/v2/group-admission"
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -160,14 +151,10 @@ def register_management_api_for_driver(
     )
     docs_url = getattr(server_app, "docs_url", None) or "未启用"
     openapi_url = getattr(server_app, "openapi_url", None) or "未启用"
+    # 前缀从真实挂载结果派生：不再维护重复字面量，也不会遗漏任何已生效入口。
     logger.info(
         "[Komari Management] 管理 API 已注册: "
-        f"{KNOWLEDGE_API_PREFIX}, {HELP_API_PREFIX}, "
-        f"{SEARCH_API_PREFIX}, "
-        f"{MANAGEMENT_CONFIG_API_PREFIX}, {MANAGEMENT_PROMPT_API_PREFIX}, {ANNOUNCE_API_PREFIX}, "
-        f"{AGENT_API_PREFIX}, "
-        f"{USER_BAN_API_PREFIX}, "
-        f"{GROUP_ADMISSION_API_PREFIX}"
+        f"{', '.join(mounted_management_prefixes(server_app))}"
     )
     logger.info(
         f"[Komari Management] 管理文档入口: docs={docs_url}, openapi={openapi_url}"

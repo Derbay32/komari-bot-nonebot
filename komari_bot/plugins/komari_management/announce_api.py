@@ -25,14 +25,16 @@ from komari_bot.llm.content_budget import (
 from komari_bot.management.management_api import (
     ManagementPrincipal,
     create_bearer_auth_dependency,
-    ensure_management_cors,
 )
 from komari_bot.management.management_audit import (
     hash_management_target,
     management_audit_span,
-    record_management_audit_event,
     require_management_change_reason,
     resolve_management_request_id,
+)
+from komari_bot.management.management_mounting import (
+    mount_management_router,
+    resolve_management_audit_recorder,
 )
 from komari_bot.onebot.onebot_messages import plain_text_message
 
@@ -472,14 +474,15 @@ def create_announce_router(
         detail="未授权发送维护通知",
         required_permission="announce:send",
     )
-    recorder = audit_recorder or record_management_audit_event
-    router = APIRouter(
-        prefix=API_PREFIX,
-        dependencies=[Depends(auth_dependency)],
-        tags=["komari-announce"],
-    )
+    recorder = resolve_management_audit_recorder(audit_recorder)
+    # 读鉴权逐端点声明：发送端点只执行一次发送权限校验。
+    router = APIRouter(prefix=API_PREFIX, tags=["komari-announce"])
 
-    @router.get("/groups", response_model=GroupListResponse)
+    @router.get(
+        "/groups",
+        response_model=GroupListResponse,
+        dependencies=[Depends(auth_dependency)],
+    )
     async def list_groups() -> GroupListResponse:
         """获取 Bot 加入的所有群列表。"""
         from nonebot import get_bots
@@ -798,20 +801,19 @@ def register_announce_api(
     audit_recorder: ManagementAuditRecorder | None = None,
     dispatch_repository: AnnouncementDispatchProtocol | None = None,
 ) -> None:
-    """注册维护通知 API。"""
-    if getattr(app.state, "komari_announce_api_registered", False):
-        return
-
-    ensure_management_cors(app, allowed_origins)
-    app.include_router(
-        create_announce_router(
+    """注册维护通知 API（幂等，经共享挂载接缝）。"""
+    mount_management_router(
+        app,
+        registration_id="komari-announce",
+        allowed_origins=allowed_origins,
+        audit_recorder=audit_recorder,
+        router_factory=lambda recorder: create_announce_router(
             api_token=api_token,
             status_page_url=status_page_url,
             announce_max_group_count=announce_max_group_count,
             announce_send_interval_seconds=announce_send_interval_seconds,
             announce_request_cooldown_seconds=announce_request_cooldown_seconds,
-            audit_recorder=audit_recorder,
+            audit_recorder=recorder,
             dispatch_repository=dispatch_repository,
-        )
+        ),
     )
-    app.state.komari_announce_api_registered = True

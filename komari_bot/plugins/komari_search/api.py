@@ -10,10 +10,8 @@ from fastapi import APIRouter, Depends, FastAPI
 from pydantic import BaseModel
 from pydantic_core import PydanticUndefined
 
-from komari_bot.management.management_api import (
-    create_bearer_auth_dependency,
-    ensure_management_cors,
-)
+from komari_bot.management.management_api import create_bearer_auth_dependency
+from komari_bot.management.management_mounting import mount_management_router
 
 from .config_schema import DynamicConfigSchema
 
@@ -137,15 +135,12 @@ def create_search_router(*, api_token: ManagementTokenSource) -> APIRouter:
         detail="未授权访问 Komari Search 管理接口",
         required_permission="search:read",
     )
-    router = APIRouter(
-        prefix=API_PREFIX,
-        dependencies=[Depends(auth_dependency)],
-        tags=["komari-search"],
-    )
+    router = APIRouter(prefix=API_PREFIX, tags=["komari-search"])
 
     @router.get(
         "/provider-descriptors",
         response_model=ProviderDescriptorsResponse,
+        dependencies=[Depends(auth_dependency)],
     )
     async def get_provider_descriptors() -> ProviderDescriptorsResponse:
         return _build_provider_descriptors()
@@ -159,13 +154,13 @@ def register_search_api(
     api_token: ManagementTokenSource,
     allowed_origins: Sequence[str],
 ) -> None:
-    """注册搜索提供者描述 API 与共享 CORS。"""
-    if getattr(app.state, "komari_search_api_registered", False):
-        return
-
-    ensure_management_cors(app, allowed_origins)
-    app.include_router(create_search_router(api_token=api_token))
-    app.state.komari_search_api_registered = True
+    """注册搜索提供者描述 API 与共享 CORS（幂等，经共享挂载接缝）。"""
+    mount_management_router(
+        app,
+        registration_id="komari-search",
+        allowed_origins=allowed_origins,
+        router=create_search_router(api_token=api_token),
+    )
 
 
 __all__ = [
