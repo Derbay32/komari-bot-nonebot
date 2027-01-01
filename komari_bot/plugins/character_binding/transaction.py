@@ -1,10 +1,18 @@
 # ruff: noqa: N806,TRY003,TRY301
 
-"""Caller-owned transaction facade for canonical character bindings.
+"""Canonical persistence for character bindings.
 
-The regular manager is a convenient OneBot-facing cache, while this facade is
-the narrow shared boundary used by a larger business transaction.  It never
-opens, commits, rolls back, or closes the supplied session.
+The regular manager is a convenient OneBot-facing cache, while
+:class:`BindingTransaction` is the narrow shared boundary used by a larger
+business transaction.  It never opens, commits, rolls back, or closes the
+supplied session.
+
+The module also owns the short-lived session helpers that back the snapshot and
+migration-candidate reads (:func:`new_session`, :func:`check_storage_ready`,
+:func:`load_binding_snapshot`, :func:`load_legacy_character_name`) and the
+lock-free canonical identity resolvers used by group admission.  Dependencies
+point one way only: this module imports the acyclic domain layer, never the
+manager.
 """
 
 from __future__ import annotations
@@ -12,12 +20,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 
 from komari_bot.db.group_transaction_locks import lock_group_scope
 
-from .manager import (
+from .domain import (
     BindingConflictError,
     BindingPersistenceError,
     GroupBindingRecord,
@@ -27,7 +35,7 @@ from .manager import (
 from .orm_models import CharacterBindingGroupRow, CharacterBindingMemberRow
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,6 +46,21 @@ _MEMBERS = CharacterBindingMemberRow.__table__
 
 def _binding_errors() -> tuple[type[RuntimeError], type[RuntimeError]]:
     return BindingConflictError, BindingPersistenceError
+
+
+def new_session() -> AsyncSession:
+    """Open the canonical nonebot-plugin-orm shared session.
+
+    The returned session is usable directly (``session.close()``) or as an
+    ``async with`` context manager, and never commits implicitly.
+    """
+
+    from nonebot import require
+
+    require("nonebot_plugin_orm")
+    from nonebot_plugin_orm import get_session
+
+    return get_session(expire_on_commit=False)
 
 
 class BindingTransaction:
@@ -476,9 +499,160 @@ def _member_record(row: Mapping[Any, Any]) -> GroupBindingRecord:
         ),
     )
 
+
+async def check_storage_ready(
+    *,
+    session_factory: Callable[[], AsyncSession] = new_session,
+) -> None:
+    """Confirm the binding storage is reachable with a single ``select(1)`` probe.
+
+    Migrations remain the only table-creation entry point; this probe only
+    proves a usable connection before a snapshot is published.
+    """
+
+    session = session_factory()
+    try:
+        await session.execute(select(1))
+    finally:
+        await session.close()
+
+
+async def load_binding_snapshot(
+    *,
+    session_factory: Callable[[], AsyncSession] = new_session,
+) -> list[dict[str, Any]]:
+    """Load the complete group/member relations for a manager snapshot."""
+
+    session = session_factory()
+    try:
+        statement = (
+            select(
+                _GROUPS.c.app_id,
+                _GROUPS.c.group_id,
+                _GROUPS.c.group_openid,
+                _MEMBERS.c.member_qq,
+                _MEMBERS.c.member_openid,
+                _MEMBERS.c.character_name,
+                _MEMBERS.c.character_name_key,
+            )
+            .select_from(
+                _GROUPS.join(
+                    _MEMBERS,
+                    (_GROUPS.c.app_id == _MEMBERS.c.app_id)
+                    & (_GROUPS.c.group_openid == _MEMBERS.c.group_openid),
+                    isouter=True,
+                )
+            )
+            .order_by(
+                _GROUPS.c.app_id,
+                _GROUPS.c.group_openid,
+                _MEMBERS.c.member_openid,
+            )
+        )
+        rows = (await session.execute(statement)).mappings().all()
+        return [dict(row) for row in rows if row["member_openid"] is not None]
+    finally:
+        await session.close()
+
+
+async def load_legacy_character_name(
+    user_id: str,
+    *,
+    session_factory: Callable[[], AsyncSession] = new_session,
+) -> str | None:
+    """Read one legacy global row for an explicit ``/bind`` migration only."""
+
+    session = session_factory()
+    try:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT character_name "
+                    "FROM komari_character_bindings "
+                    "WHERE user_id = :user_id"
+                ),
+                {"user_id": str(user_id)},
+            )
+        ).mappings().one_or_none()
+        return str(row["character_name"]) if row is not None else None
+    finally:
+        await session.close()
+
+
+def _positive_canonical_identity(raw_value: str, *, error_message: str) -> int:
+    try:
+        parsed = int(raw_value)
+    except (TypeError, ValueError):
+        raise RuntimeError(error_message) from None
+    if parsed <= 0:
+        raise RuntimeError(error_message)
+    return parsed
+
+
+async def resolve_canonical_group(app_id: str, group_openid: str) -> int | None:
+    """Resolve one canonical QQ group for admission via a lock-free committed read.
+
+    该解析器会被持组锁的 confirm 重审调用；若另开 session 再取同一 advisory
+    lock 会形成跨 session 自锁，因此 ``lock=False`` 只读取已提交 canonical 行。
+    """
+
+    session = new_session()
+    try:
+        async with session.begin():
+            group = await BindingTransaction(session).resolve_group(
+                app_id=str(app_id),
+                group_openid=str(group_openid),
+                lock=False,
+            )
+            if group is None:
+                return None
+            return _positive_canonical_identity(
+                group.group_id,
+                error_message="invalid canonical QQ group identity",
+            )
+    finally:
+        await session.close()
+
+
+async def resolve_canonical_member(
+    app_id: str,
+    group_openid: str,
+    member_openid: str,
+) -> int | None:
+    """Resolve the trusted numeric member identity via a lock-free read.
+
+    与 :func:`resolve_canonical_group` 相同：准入只读，不加组锁，只读取已提交
+    canonical 行；缺失表示尚未绑定。
+    """
+
+    session = new_session()
+    try:
+        async with session.begin():
+            member = await BindingTransaction(session).resolve_member(
+                app_id=str(app_id),
+                group_openid=str(group_openid),
+                member_openid=str(member_openid),
+                lock=False,
+            )
+            if member is None:
+                return None
+            return _positive_canonical_identity(
+                member.member_qq,
+                error_message="invalid canonical QQ member identity",
+            )
+    finally:
+        await session.close()
+
+
 __all__ = [
     "BindingConflictError",
     "BindingPersistenceError",
     "BindingTransaction",
     "GroupBindingGroup",
+    "check_storage_ready",
+    "load_binding_snapshot",
+    "load_legacy_character_name",
+    "new_session",
+    "resolve_canonical_group",
+    "resolve_canonical_member",
 ]
