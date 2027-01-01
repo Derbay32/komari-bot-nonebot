@@ -217,7 +217,7 @@ async def test_real_listener_delivers_accepted_evidence_to_coordinator(
                 clock=FrozenClock(BASE_TIME),
             )
             binding_public = cast("Any", binding)
-            coordinator = binding_public.QQBindingCoordinator(
+            coordinator = binding_public.QQBindingWorkflow(
                 collectors=(collector,),
                 group_resolver=resolve_group,
                 ban_checker=_never_banned,

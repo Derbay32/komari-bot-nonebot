@@ -117,7 +117,7 @@ def _build_coordinator(
         )
         for app_id in apps
     )
-    return package.QQBindingCoordinator(
+    return package.QQBindingWorkflow(
         collectors=collectors,
         group_resolver=resolve_group,
         ban_checker=_never_banned,
@@ -141,7 +141,7 @@ async def test_real_coordinator_claim_is_one_shot_and_generation_bound(
             "install_qq_authority",
             "clear_qq_authority",
         )
-        assert hasattr(binding, "QQBindingCoordinator")
+        assert hasattr(binding, "QQBindingWorkflow")
         clock = FrozenClock()
         coordinator = _build_coordinator(
             binding,
@@ -511,7 +511,7 @@ async def test_coordinator_rejects_expired_and_stale_binding_effects(
             "QQEffectDecision",
             "recheck_qq_effect",
         )
-        assert hasattr(binding, "QQBindingCoordinator")
+        assert hasattr(binding, "QQBindingWorkflow")
         clock = FrozenClock()
         coordinator = _build_coordinator(
             binding,
@@ -572,7 +572,7 @@ async def test_accepted_evidence_promotes_session_to_binding_without_qq_send(
 
     with _real_binding_package() as binding:
         admission = require_qq_contract("QQInitialBindRequest")
-        assert hasattr(binding, "QQBindingCoordinator")
+        assert hasattr(binding, "QQBindingWorkflow")
         from komari_bot.plugins.character_binding.reply_evidence import ReplyEvidence
 
         clock = FrozenClock()

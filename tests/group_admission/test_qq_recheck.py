@@ -394,7 +394,7 @@ async def test_binding_challenge_recheck_rejects_when_group_becomes_restricted(
             return datetime.now(UTC)
 
         binding_public = cast("Any", binding)
-        coordinator = binding_public.QQBindingCoordinator(
+        coordinator = binding_public.QQBindingWorkflow(
             collectors=(
                 ReplyEvidenceCollector(
                     app_id=APP_ID,
@@ -519,7 +519,7 @@ async def test_binding_recheck_rejects_after_lifecycle_invalidation_during_ban_a
             return datetime.now(UTC)
 
         binding_public = cast("Any", binding)
-        coordinator = binding_public.QQBindingCoordinator(
+        coordinator = binding_public.QQBindingWorkflow(
             collectors=(
                 ReplyEvidenceCollector(
                     app_id=APP_ID,

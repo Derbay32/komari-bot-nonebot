@@ -26,7 +26,11 @@ from nonebot.typing import T_State  # noqa: TC002 - NoneBot 运行时解析 DI �
 
 from komari_bot.plugins.group_admission import get_qq_admission_token
 
-from .wizard import WizardReply, bind_command_text, get_binding_wizard
+from .qq_workflow import (
+    WizardReply,
+    bind_command_text,
+    get_qq_binding_workflow,
+)
 
 bind_qq = on_message(priority=2, block=False)
 
@@ -84,14 +88,14 @@ async def handle_bind_qq(
     token = get_qq_admission_token(state)
     if token is None:
         return
-    wizard = get_binding_wizard()
-    if wizard is None:
+    workflow = get_qq_binding_workflow()
+    if workflow is None:
         return
-    reply = await wizard.handle_event(event, token)
+    reply = await workflow.handle_event(event, token)
     if reply is None:
         return
     try:
-        if not await wizard.authorize_send(token, reply):
+        if not await workflow.authorize_send(token, reply):
             return
         await bind_qq.send(_qq_message(reply))
     except Exception as error:
@@ -101,7 +105,7 @@ async def handle_bind_qq(
         )
     finally:
         # 发送尝试结束后才撤销临时会话，避免提前清理使成功回复的重审失效。
-        await wizard.finish_send(reply)
+        await workflow.finish_send(reply)
 
 
 __all__ = ["bind_qq"]

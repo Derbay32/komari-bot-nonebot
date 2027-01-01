@@ -1,17 +1,27 @@
 """TSK-277 绑定向导：视图、按钮、TTL、作用域、旧名与重审（非 PG）。
 
-所有断言只通过 wizard 公共 seam 观察：`handle_event` 返回的 `WizardReply`、
-`get_session` 的不可变视图、以及协调器端口上的调用记录。生产算法未落地时，
-`require_wizard_contract()` 给出明确业务 RED，而不是 import 崩溃。
+所有断言只经单一 ``QQBindingWorkflow`` 的公共入口观察：``handle_event`` 返回的
+``WizardReply``、``get_session`` 的不可变视图、真实 ``qualify_qq_event`` 取得的
+准入 token，以及底层真实 ``ReplyEvidenceCollector`` 的取证会话。没有任何平行
+于生产的假协调器或假会话状态。
 """
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from komari_bot.plugins.character_binding.reply_evidence import ReplyEvidence
+from tests.character_binding.qq_workflow_support import (
+    WorkflowWindow,
+    counting_claims,
+    open_workflow_window,
+    require_workflow_contract,
+)
 from tests.character_binding.tsk277_support import (
     APP_ID,
     BAD_COMMAND,
@@ -36,407 +46,469 @@ from tests.character_binding.tsk277_support import (
     REFILL_BUTTON,
     REUSE_BUTTON,
     SECOND_APP_ID,
+    SECOND_GROUP_ID,
     SECOND_GROUP_OPENID,
     SECOND_MEMBER_OPENID,
+    SECOND_MEMBER_QQ,
     SESSION_TTL,
     WRONG_GROUP,
     WRONG_STEP,
-    FakeCoordinator,
     FrozenClock,
     buttons_of,
-    make_claim,
     make_event,
-    make_token,
-    make_verified,
-    require_wizard_contract,
 )
 
-SESSION = "qq277-session"
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 
-def _scope(
-    module: Any,
-    *,
-    app_id: str = APP_ID,
-    group_openid: str = GROUP_OPENID,
-    member_openid: str = MEMBER_OPENID,
-) -> Any:
+@dataclass(frozen=True, slots=True)
+class _Target:
+    """一个 QQ 群成员作用域，同时用作 token 与视图键的来源。"""
+
+    app_id: str = APP_ID
+    group_openid: str = GROUP_OPENID
+    member_openid: str = MEMBER_OPENID
+
+
+SECOND_TARGET = _Target(member_openid=SECOND_MEMBER_OPENID)
+ALL_MEMBERS = {MEMBER_OPENID: MEMBER_QQ, SECOND_MEMBER_OPENID: SECOND_MEMBER_QQ}
+ALL_GROUPS = {
+    (APP_ID, GROUP_OPENID): GROUP_ID,
+    (APP_ID, SECOND_GROUP_OPENID): SECOND_GROUP_ID,
+    (SECOND_APP_ID, GROUP_OPENID): GROUP_ID,
+}
+
+
+def _view_key(module: Any, target: _Target) -> Any:
     return module.WizardScope(
-        app_id=app_id,
-        group_openid=group_openid,
-        member_openid=member_openid,
+        app_id=target.app_id,
+        group_openid=target.group_openid,
+        member_openid=target.member_openid,
     )
 
 
-class _UnexpectedSessionOpenError(RuntimeError):
-    """非 PG 用例不得打开数据库会话。"""
+def _event(target: _Target, content: str, message_id: str) -> Any:
+    return make_event(
+        content=content,
+        message_id=message_id,
+        group_openid=target.group_openid,
+        member_openid=target.member_openid,
+    )
 
 
-def _unused_factory() -> Any:
-    raise _UnexpectedSessionOpenError
-
-
-def _wizard(
-    module: Any,
+@asynccontextmanager
+async def _window(
+    monkeypatch: pytest.MonkeyPatch,
     *,
     clock: FrozenClock,
-    coordinator: FakeCoordinator,
+    groups: dict[tuple[str, str], int] | None = None,
+    members: dict[str, int] | None = None,
     legacy: str | None = None,
-    manager: Any = None,
-) -> Any:
+) -> AsyncIterator[WorkflowWindow]:
     async def legacy_loader(_member_qq: str) -> str | None:
         return legacy
 
-    return module.BindingWizard(
-        coordinator=coordinator,
-        session_factory=_unused_factory,
+    async with open_workflow_window(
+        monkeypatch,
         clock=clock,
-        manager=manager,
+        groups=groups,
+        members=members,
         legacy_loader=legacy_loader,
+        app_ids=(APP_ID, SECOND_APP_ID),
+    ) as window:
+        yield window
+
+
+async def _code(window: WorkflowWindow, target: _Target) -> str:
+    view = await window.workflow.get_session(_view_key(window.module, target))
+    assert view is not None, "流程必须暴露当前草稿"
+    return str(view.session_code)
+
+
+async def _challenge_to_verified(
+    window: WorkflowWindow,
+    target: _Target,
+    *,
+    code: str,
+    message_id: str,
+    group_id: int,
+    member_qq: int,
+) -> Any:
+    """真实取证交接：把静默引用证据交给工作流并取回 binding token。
+
+    取证会话的代次取自真实收集器的公开会话状态，因此证据始终与当前工作流
+    代次一致，而不是测试自行编造一个数字。
+    """
+    collector_session = window.collector_for(target.app_id).get_session(code)
+    assert collector_session is not None, "取证会话必须由真实认领打开"
+    evidence = ReplyEvidence(
+        app_id=target.app_id,
+        session_code=code,
+        group_openid=target.group_openid,
+        member_openid=target.member_openid,
+        group_id=str(group_id),
+        member_qq=str(member_qq),
+        original_command="/bind",
+        qq_message_id=message_id,
+        onebot_original_message_id=277001,
+        challenge_message_id=277002,
+        connection_generation=collector_session.connection_generation,
     )
+    token = await window.workflow.accept_reply_evidence(evidence)
+    assert token is not None
+    return token
 
 
-async def test_first_unmapped_bind_sends_one_challenge_and_repeat_is_silent() -> None:
+async def test_first_unmapped_bind_sends_one_challenge_and_repeat_is_silent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC1/AC3/AC4/AC11：首次挑战文案与按钮，重复 /bind 不重建、不续期、不重发。"""
-    module = require_wizard_contract()
+    require_workflow_contract()
+    target = _Target()
     clock = FrozenClock()
-    claim = make_claim(clock=clock, session_code=SESSION, qq_message_id="qq-msg-1")
-    coordinator = FakeCoordinator(claim=claim)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding_challenge",
-        claim=claim,
-        qq_message_id="qq-msg-1",
-    )
+    async with _window(monkeypatch, clock=clock) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-1")
+        assert token is not None
+        assert token.claim is not None
+        code = token.claim.session_code
+        claims = counting_claims(monkeypatch, window.workflow)
 
-    reply = await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-1"),
-        token,
-    )
-
-    assert reply is not None
-    assert reply.body == CHALLENGE_BODY.format(session=SESSION)
-    assert buttons_of(reply) == [
-        (CONTINUE_BUTTON, "/bind", 2),
-        (CANCEL_BUTTON, f"/bind cancel {SESSION}", 2),
-    ]
-    assert reply.reply_to_message_id == "qq-msg-1"
-
-    view = await wizard.get_session(_scope(module))
-    assert view is not None
-    assert view.step == "challenge_pending"
-    assert view.session_code == SESSION
-    assert view.expires_at == claim.expires_at
-    assert view.challenge_sent is True
-
-    clock.advance(timedelta(minutes=1))
-    repeat_claim = make_claim(
-        clock=clock,
-        session_code=SESSION,
-        qq_message_id="qq-msg-2",
-        is_new=False,
-    )
-    repeat_token = make_token(
-        scope="binding_challenge",
-        claim=repeat_claim,
-        qq_message_id="qq-msg-2",
-    )
-    assert (
-        await wizard.handle_event(
-            make_event(content="/bind", message_id="qq-msg-2"),
-            repeat_token,
+        reply = await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-1"), token
         )
-        is None
-    )
 
-    repeat_view = await wizard.get_session(_scope(module))
-    assert repeat_view is not None
-    assert repeat_view.session_code == SESSION
-    assert repeat_view.expires_at == claim.expires_at
-    assert coordinator.claim_calls == []
+        assert reply is not None
+        assert reply.body == CHALLENGE_BODY.format(session=code)
+        assert buttons_of(reply) == [
+            (CONTINUE_BUTTON, "/bind", 2),
+            (CANCEL_BUTTON, f"/bind cancel {code}", 2),
+        ]
+        assert reply.reply_to_message_id == "qq-msg-1"
+        assert claims == [], "门禁已认领的挑战不得被向导重复认领"
+
+        view = await window.workflow.get_session(_view_key(window.module, target))
+        assert view is not None
+        assert view.step == "challenge_pending"
+        assert view.session_code == code
+        assert view.expires_at == token.claim.expires_at
+        assert view.challenge_sent is True
+
+        clock.advance(timedelta(minutes=1))
+        repeat_token = await window.qualify(
+            target, content="/bind", message_id="qq-msg-2"
+        )
+        assert repeat_token is not None
+        assert repeat_token.claim is not None
+        assert repeat_token.claim.is_new is False
+        assert (
+            await window.workflow.handle_event(
+                _event(target, "/bind", "qq-msg-2"), repeat_token
+            )
+            is None
+        )
+
+        repeat_view = await window.workflow.get_session(
+            _view_key(window.module, target)
+        )
+        assert repeat_view is not None
+        assert repeat_view.session_code == code
+        assert repeat_view.expires_at == token.claim.expires_at
+        assert claims == []
+        assert window.collector.get_session(code) is not None
 
 
-async def test_mapped_unbound_member_requests_single_claim_then_not_ready() -> None:
+async def test_mapped_unbound_member_requests_single_claim_then_not_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC3/AC9：已映射但成员未绑定走 BUSINESS 取证；重复 /bind 只提示未就绪。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    claim = make_claim(clock=clock, session_code=SESSION, qq_message_id="qq-msg-1")
-    coordinator = FakeCoordinator(claim=claim)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+    ) as window:
+        first_token = await window.qualify(
+            target, content="/bind", message_id="qq-msg-1"
+        )
+        repeat_token = await window.qualify(
+            target, content="/bind", message_id="qq-msg-2"
+        )
+        assert first_token is not None
+        assert repeat_token is not None
+        assert first_token.claim is None, "已映射群的业务 token 不带初始认领"
+        claims = counting_claims(monkeypatch, window.workflow)
 
-    token = make_token(
-        scope="business",
-        group_id=277001,
-        member_qq=None,
-        qq_message_id="qq-msg-1",
-    )
-    reply = await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-1"),
-        token,
-    )
+        reply = await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-1"), first_token
+        )
 
-    assert reply is not None
-    assert reply.body == CHALLENGE_BODY.format(session=SESSION)
-    assert len(coordinator.claim_calls) == 1
-    assert coordinator.claim_calls[0].command.strip() == "/bind"
+        assert reply is not None
+        assert reply.body.startswith("正在确认你的本群身份。\n会话码：")
+        assert len(claims) == 1
+        assert claims[0].command.strip() == "/bind"
+        view = await window.workflow.get_session(_view_key(window.module, target))
+        assert view is not None
+        code = view.session_code
+        expires_at = view.expires_at
 
-    repeat_token = make_token(
-        scope="business",
-        group_id=277001,
-        member_qq=None,
-        qq_message_id="qq-msg-2",
-    )
-    repeat = await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-2"),
-        repeat_token,
-    )
+        repeat = await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-2"), repeat_token
+        )
 
-    assert repeat is not None
-    assert repeat.body == NOT_READY
-    assert len(coordinator.claim_calls) == 1
-    view = await wizard.get_session(_scope(module))
-    assert view is not None
-    assert view.session_code == SESSION
-    assert view.expires_at == claim.expires_at
+        assert repeat is not None
+        assert repeat.body == NOT_READY
+        assert len(claims) == 1, "重复 /bind 不得再次认领"
+        assert await _code(window, target) == code
+        repeat_view = await window.workflow.get_session(
+            _view_key(window.module, target)
+        )
+        assert repeat_view is not None
+        assert repeat_view.expires_at == expires_at
 
 
-async def test_unknown_group_pending_evidence_advances_on_next_bind_without_rebuild() -> None:
+async def test_unknown_group_pending_evidence_advances_on_next_bind_without_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC4/AC3：未映射群 pending 会话在证据到达后由再次 /bind 推进，不重建不续期。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    claim = make_claim(clock=clock, session_code=SESSION, qq_message_id="qq-msg-50")
-    coordinator = FakeCoordinator(claim=claim)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    challenge_token = make_token(
-        scope="binding_challenge",
-        claim=claim,
-        qq_message_id="qq-msg-50",
-    )
+    async with _window(monkeypatch, clock=clock) as window:
+        challenge_token = await window.qualify(
+            target, content="/bind", message_id="qq-msg-50"
+        )
+        assert challenge_token is not None
+        assert challenge_token.claim is not None
+        code = challenge_token.claim.session_code
+        claims = counting_claims(monkeypatch, window.workflow)
 
-    first = await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-50"),
-        challenge_token,
-    )
-    assert first is not None
-    assert first.body == CHALLENGE_BODY.format(session=SESSION)
-    pending = await wizard.get_session(_scope(module))
-    assert pending is not None
-    assert pending.step == "challenge_pending"
-    assert pending.expires_at == claim.expires_at
+        first = await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-50"), challenge_token
+        )
+        assert first is not None
+        assert first.body == CHALLENGE_BODY.format(session=code)
+        pending = await window.workflow.get_session(_view_key(window.module, target))
+        assert pending is not None
+        assert pending.step == "challenge_pending"
+        assert pending.expires_at == challenge_token.claim.expires_at
 
-    # 273/274 静默取证只更新协调器；wizard 不主动发送任何 QQ 消息。
-    verified = make_verified(
-        clock=clock,
-        session_code=SESSION,
-        qq_message_id="qq-msg-50",
-    )
-    coordinator.verified = verified
-    still_pending = await wizard.get_session(_scope(module))
-    assert still_pending is not None
-    assert still_pending.step == "challenge_pending"
-
-    clock.advance(timedelta(minutes=1))
-    binding_token = make_token(
-        scope="binding",
-        group_id=GROUP_ID,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-51",
-    )
-    advanced = await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-51"),
-        binding_token,
-    )
-
-    assert advanced is not None
-    assert advanced.body == NAME_INPUT
-    view = await wizard.get_session(_scope(module))
-    assert view is not None
-    assert view.session_code == SESSION, "证据推进不得重建会话"
-    assert view.expires_at == claim.expires_at, "证据推进不得续期"
-    assert view.step == "name_input"
-    assert coordinator.claim_calls == []
-
-
-async def test_mapped_pending_evidence_advances_to_legacy_without_reclaim() -> None:
-    """AC4/AC7/AC9：已映射未绑定 pending 会话在证据到达后推进旧名选择，不重复取证。"""
-    module = require_wizard_contract()
-    clock = FrozenClock()
-    claim = make_claim(clock=clock, session_code=SESSION, qq_message_id="qq-msg-52")
-    coordinator = FakeCoordinator(claim=claim)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator, legacy="小明")
-    business = make_token(
-        scope="business",
-        group_id=GROUP_ID,
-        member_qq=None,
-        qq_message_id="qq-msg-52",
-    )
-
-    first = await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-52"),
-        business,
-    )
-    assert first is not None
-    assert first.body == CHALLENGE_BODY.format(session=SESSION)
-    assert len(coordinator.claim_calls) == 1
-
-    verified = make_verified(
-        clock=clock,
-        session_code=SESSION,
-        qq_message_id="qq-msg-52",
-    )
-    coordinator.verified = verified
-    clock.advance(timedelta(minutes=1))
-    advanced = await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-53"),
-        make_token(
-            scope="business",
+        # 静默取证只更新工作流记录；工作流不主动发送任何 QQ 消息。
+        await _challenge_to_verified(
+            window,
+            target,
+            code=code,
+            message_id="qq-msg-50",
             group_id=GROUP_ID,
-            member_qq=None,
-            qq_message_id="qq-msg-53",
-        ),
-    )
+            member_qq=MEMBER_QQ,
+        )
+        still_pending = await window.workflow.get_session(
+            _view_key(window.module, target)
+        )
+        assert still_pending is not None
+        assert still_pending.step == "challenge_pending"
 
-    assert advanced is not None
-    assert advanced.body == LEGACY_CHOICE.format(name="小明")
-    view = await wizard.get_session(_scope(module))
-    assert view is not None
-    assert view.step == "legacy_choice"
-    assert view.session_code == SESSION
-    assert view.expires_at == claim.expires_at
-    assert len(coordinator.claim_calls) == 1, "证据推进不得重复初始取证"
+        clock.advance(timedelta(minutes=1))
+        binding_token = await window.qualify(
+            target, content="/bind", message_id="qq-msg-51"
+        )
+        assert binding_token is not None
+        assert binding_token.scope == "binding"
+        advanced = await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-51"), binding_token
+        )
+
+        assert advanced is not None
+        assert advanced.body == NAME_INPUT
+        view = await window.workflow.get_session(_view_key(window.module, target))
+        assert view is not None
+        assert view.session_code == code, "证据推进不得重建会话"
+        assert view.expires_at == challenge_token.claim.expires_at, "证据推进不得续期"
+        assert view.step == "name_input"
+        assert claims == [], "证据推进不得重复初始取证"
 
 
-async def test_verified_identity_skips_challenge_and_shows_name_input() -> None:
+async def test_mapped_pending_evidence_advances_to_legacy_without_reclaim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC4/AC7/AC9：已映射未绑定 pending 会话在证据到达后推进旧名选择，不重复取证。"""
+    target = _Target()
+    clock = FrozenClock()
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        legacy="小明",
+    ) as window:
+        business = await window.qualify(
+            target, content="/bind", message_id="qq-msg-52"
+        )
+        assert business is not None
+        claims = counting_claims(monkeypatch, window.workflow)
+
+        first = await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-52"), business
+        )
+        assert first is not None
+        assert first.body.startswith("正在确认你的本群身份。\n会话码：")
+        assert len(claims) == 1
+        view = await window.workflow.get_session(_view_key(window.module, target))
+        assert view is not None
+        code = view.session_code
+        expires_at = view.expires_at
+
+        await _challenge_to_verified(
+            window,
+            target,
+            code=code,
+            message_id="qq-msg-52",
+            group_id=GROUP_ID,
+            member_qq=MEMBER_QQ,
+        )
+        clock.advance(timedelta(minutes=1))
+        advanced = await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-53"), business
+        )
+
+        assert advanced is not None
+        assert advanced.body == LEGACY_CHOICE.format(name="小明")
+        advanced_view = await window.workflow.get_session(
+            _view_key(window.module, target)
+        )
+        assert advanced_view is not None
+        assert advanced_view.step == "legacy_choice"
+        assert advanced_view.session_code == code
+        assert advanced_view.expires_at == expires_at
+        assert len(claims) == 1, "证据推进不得重复初始取证"
+
+
+async def test_verified_identity_skips_challenge_and_shows_name_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC4/AC7：已有有效身份关联跳过核验，直接进入名字输入，不重新取证。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-3",
-    )
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-3")
+        assert token is not None
+        claims = counting_claims(monkeypatch, window.workflow)
 
-    reply = await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-3"),
-        token,
-    )
+        reply = await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-3"), token
+        )
 
-    assert reply is not None
-    assert reply.body == NAME_INPUT
-    assert buttons_of(reply) == [
-        (FILL_NAME_BUTTON, f"/bind name {SESSION} ", 2),
-        (CANCEL_BUTTON, f"/bind cancel {SESSION}", 2),
-    ]
-    assert coordinator.claim_calls == []
-    view = await wizard.get_session(_scope(module))
-    assert view is not None
-    assert view.step == "name_input"
-    assert view.operation == "bind"
-    assert view.character_name is None
+        assert reply is not None
+        assert reply.body == NAME_INPUT
+        code = await _code(window, target)
+        assert buttons_of(reply) == [
+            (FILL_NAME_BUTTON, f"/bind name {code} ", 2),
+            (CANCEL_BUTTON, f"/bind cancel {code}", 2),
+        ]
+        assert claims == []
+        view = await window.workflow.get_session(_view_key(window.module, target))
+        assert view is not None
+        assert view.step == "name_input"
+        assert view.operation == "bind"
+        assert view.character_name is None
 
 
-async def test_legacy_candidate_only_after_verified_active_bind() -> None:
+async def test_legacy_candidate_only_after_verified_active_bind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC7：旧名只在主动 /bind + 身份已验证 + 当前群未绑定时提供候选。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator, legacy="小明")
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-4",
-    )
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+        legacy="小明",
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-4")
+        assert token is not None
 
-    reply = await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-4"),
-        token,
-    )
+        reply = await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-4"), token
+        )
 
-    assert reply is not None
-    assert reply.body == LEGACY_CHOICE.format(name="小明")
-    assert buttons_of(reply) == [
-        (REUSE_BUTTON, f"/bind reuse {SESSION}", 2),
-        (REFILL_BUTTON, f"/bind name {SESSION} ", 2),
-        (CANCEL_BUTTON, f"/bind cancel {SESSION}", 2),
-    ]
-    view = await wizard.get_session(_scope(module))
-    assert view is not None
-    assert view.step == "legacy_choice"
+        assert reply is not None
+        assert reply.body == LEGACY_CHOICE.format(name="小明")
+        code = await _code(window, target)
+        assert buttons_of(reply) == [
+            (REUSE_BUTTON, f"/bind reuse {code}", 2),
+            (REFILL_BUTTON, f"/bind name {code} ", 2),
+            (CANCEL_BUTTON, f"/bind cancel {code}", 2),
+        ]
+        view = await window.workflow.get_session(_view_key(window.module, target))
+        assert view is not None
+        assert view.step == "legacy_choice"
 
 
-async def test_unverified_identity_never_reads_legacy_candidate() -> None:
+async def test_unverified_identity_never_reads_legacy_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC7：身份未验证时只发挑战，不读取旧名候选。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    claim = make_claim(clock=clock, session_code=SESSION, qq_message_id="qq-msg-5")
-    coordinator = FakeCoordinator(claim=claim)
     reads: list[str] = []
 
     async def legacy_loader(member_qq: str) -> str | None:
         reads.append(member_qq)
         return "小明"
 
-    wizard = module.BindingWizard(
-        coordinator=coordinator,
-        session_factory=_unused_factory,
+    async with open_workflow_window(
+        monkeypatch,
         clock=clock,
+        app_ids=(APP_ID,),
         legacy_loader=legacy_loader,
-    )
-    token = make_token(
-        scope="binding_challenge",
-        claim=claim,
-        qq_message_id="qq-msg-5",
-    )
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-5")
+        assert token is not None
 
-    reply = await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-5"),
-        token,
-    )
+        reply = await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-5"), token
+        )
 
-    assert reply is not None
-    assert reply.body == CHALLENGE_BODY.format(session=SESSION)
-    assert reads == []
+        assert reply is not None
+        assert reply.body.startswith("正在确认你的本群身份。\n会话码：")
+        assert reads == []
 
 
-async def test_name_command_uses_full_remaining_text_and_normalizes() -> None:
+async def test_name_command_uses_full_remaining_text_and_normalizes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC2/AC11：/bind name <session> 之后完整剩余文本交给规范器，不按空格截断。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-6",
-    )
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-6"), token)
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-6")
+        assert token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-6"), token
+        )
+        code = await _code(window, target)
 
-    reply = await wizard.handle_event(
-        make_event(
-            content=f"/bind name {SESSION}   阿   明  ",
-            message_id="qq-msg-7",
-        ),
-        token,
-    )
+        reply = await window.workflow.handle_event(
+            _event(target, f"/bind name {code}   阿   明  ", "qq-msg-7"), token
+        )
 
-    assert reply is not None
-    assert reply.body == BINDING_CONFIRM.format(name="阿 明")
-    view = await wizard.get_session(_scope(module))
-    assert view is not None
-    assert view.step == "binding_confirm"
-    assert view.character_name == "阿 明"
+        assert reply is not None
+        assert reply.body == BINDING_CONFIRM.format(name="阿 明")
+        view = await window.workflow.get_session(_view_key(window.module, target))
+        assert view is not None
+        assert view.step == "binding_confirm"
+        assert view.character_name == "阿 明"
 
 
 @pytest.mark.parametrize(
@@ -454,595 +526,595 @@ async def test_name_command_uses_full_remaining_text_and_normalizes() -> None:
 async def test_name_validation_rejects_and_keeps_current_step(
     name: str,
     expected: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC2：1–64 码点、拒绝 Cc/Cf/Zl/Zp；错误不推进阶段、不覆盖草稿。"""  # noqa: RUF002
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-8",
-    )
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-8"), token)
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-8")
+        assert token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-8"), token
+        )
+        code = await _code(window, target)
 
-    reply = await wizard.handle_event(
-        make_event(content=f"/bind name {SESSION} {name}", message_id="qq-msg-9"),
-        token,
-    )
+        reply = await window.workflow.handle_event(
+            _event(target, f"/bind name {code} {name}", "qq-msg-9"), token
+        )
 
-    assert reply is not None
-    assert reply.body == expected
-    view = await wizard.get_session(_scope(module))
-    assert view is not None
-    assert view.step == "name_input"
-    assert view.character_name is None
+        assert reply is not None
+        assert reply.body == expected
+        view = await window.workflow.get_session(_view_key(window.module, target))
+        assert view is not None
+        assert view.step == "name_input"
+        assert view.character_name is None
 
 
-async def test_name_rendering_does_not_inject_markdown_or_real_mention() -> None:
+async def test_name_rendering_does_not_inject_markdown_or_real_mention(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC2：名字中的 Markdown/mention 记号按普通文本处理，不产生真实提及。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-10",
-    )
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-10"), token)
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-10")
+        assert token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-10"), token
+        )
+        code = await _code(window, target)
 
-    reply = await wizard.handle_event(
-        make_event(
-            content=f"/bind name {SESSION} <@123456> **加粗** [CQ:at,qq=all]",
-            message_id="qq-msg-11",
-        ),
-        token,
-    )
+        reply = await window.workflow.handle_event(
+            _event(
+                target,
+                f"/bind name {code} <@123456> **加粗** [CQ:at,qq=all]",
+                "qq-msg-11",
+            ),
+            token,
+        )
 
-    assert reply is not None
-    assert "<@" not in reply.body
-    assert "CQ:at,qq=all" in reply.body
-    # 模板只有两处 ** 定界；名字里的 ** 必须被转义，不能新增 Markdown 排版。
-    assert reply.body.count("**") == 2
+        assert reply is not None
+        assert "<@" not in reply.body
+        assert "CQ:at,qq=all" in reply.body
+        # 模板只有两处 ** 定界；名字里的 ** 必须被转义，不能新增 Markdown 排版。
+        assert reply.body.count("**") == 2
 
 
-async def test_reuse_without_legacy_name_reports_missing_candidate() -> None:
+async def test_reuse_without_legacy_name_reports_missing_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC7：无旧名可沿用时给出定稿提示，不推进阶段。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator, legacy=None)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-12",
-    )
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-12"), token)
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+        legacy=None,
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-12")
+        assert token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-12"), token
+        )
+        code = await _code(window, target)
 
-    reply = await wizard.handle_event(
-        make_event(content=f"/bind reuse {SESSION}", message_id="qq-msg-13"),
-        token,
-    )
+        reply = await window.workflow.handle_event(
+            _event(target, f"/bind reuse {code}", "qq-msg-13"), token
+        )
 
-    assert reply is not None
-    assert reply.body == NO_LEGACY
-    view = await wizard.get_session(_scope(module))
-    assert view is not None
-    assert view.step == "name_input"
+        assert reply is not None
+        assert reply.body == NO_LEGACY
+        view = await window.workflow.get_session(_view_key(window.module, target))
+        assert view is not None
+        assert view.step == "name_input"
 
 
-async def test_ttl_is_absolute_ten_minutes_and_repeat_does_not_extend() -> None:
+async def test_ttl_is_absolute_ten_minutes_and_repeat_does_not_extend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC3：创建起 10 分钟绝对 TTL；恰好到期拒绝；重复命令不续期。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-14",
-    )
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-14"), token)
-    created = await wizard.get_session(_scope(module))
-    assert created is not None
-    assert created.expires_at == clock() + SESSION_TTL
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-14")
+        assert token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-14"), token
+        )
+        created = await window.workflow.get_session(_view_key(window.module, target))
+        assert created is not None
+        assert created.expires_at == clock() + SESSION_TTL
 
-    clock.advance(timedelta(minutes=1))
-    repeat = await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-15"),
-        token,
-    )
-    assert repeat is not None
-    assert repeat.body == NAME_INPUT
-    refreshed = await wizard.get_session(_scope(module))
-    assert refreshed is not None
-    assert refreshed.session_code == created.session_code
-    assert refreshed.expires_at == created.expires_at
+        clock.advance(timedelta(minutes=1))
+        repeat = await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-15"), token
+        )
+        assert repeat is not None
+        assert repeat.body == NAME_INPUT
+        refreshed = await window.workflow.get_session(
+            _view_key(window.module, target)
+        )
+        assert refreshed is not None
+        assert refreshed.session_code == created.session_code
+        assert refreshed.expires_at == created.expires_at
 
-    clock.advance(timedelta(minutes=8, seconds=59))
-    still_valid = await wizard.handle_event(
-        make_event(content=f"/bind name {SESSION} 阿明", message_id="qq-msg-16"),
-        token,
-    )
-    assert still_valid is not None
-    assert still_valid.body == BINDING_CONFIRM.format(name="阿明")
+        clock.advance(timedelta(minutes=8, seconds=59))
+        still_valid = await window.workflow.handle_event(
+            _event(target, f"/bind name {created.session_code} 阿明", "qq-msg-16"),
+            token,
+        )
+        assert still_valid is not None
+        assert still_valid.body == BINDING_CONFIRM.format(name="阿明")
 
-    clock.advance(timedelta(seconds=1))
-    expired = await wizard.handle_event(
-        make_event(content=f"/bind confirm {SESSION}", message_id="qq-msg-17"),
-        token,
-    )
-    assert expired is not None
-    assert expired.body == EXPIRED
-    assert await wizard.get_session(_scope(module)) is None
+        clock.advance(timedelta(seconds=1))
+        expired = await window.workflow.handle_event(
+            _event(target, f"/bind confirm {created.session_code}", "qq-msg-17"),
+            token,
+        )
+        assert expired is not None
+        assert expired.body == EXPIRED
+        assert (
+            await window.workflow.get_session(_view_key(window.module, target))
+            is None
+        )
 
 
-async def test_sessions_are_isolated_per_member_and_cancel_keeps_other() -> None:
+async def test_sessions_are_isolated_per_member_and_cancel_keeps_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC3/AC5：不同成员各自一草稿；取消一方不影响另一方。"""
-    module = require_wizard_contract()
+    target = _Target()
+    other = SECOND_TARGET
     clock = FrozenClock()
-    first = make_verified(clock=clock, session_code="session-a")
-    second = make_verified(
+    async with _window(
+        monkeypatch,
         clock=clock,
-        session_code="session-b",
-        member_openid=SECOND_MEMBER_OPENID,
-        member_qq=277003,
-    )
-    coordinator = FakeCoordinator(verified=first)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token_a = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=first,
-        qq_message_id="qq-msg-18",
-    )
-    token_b = make_token(
-        scope="binding",
-        group_id=277001,
-        member_openid=SECOND_MEMBER_OPENID,
-        member_qq=277003,
-        verified_session=second,
-        qq_message_id="qq-msg-19",
-    )
+        groups=ALL_GROUPS,
+        members=ALL_MEMBERS,
+    ) as window:
+        token_a = await window.qualify(target, content="/bind", message_id="qq-msg-18")
+        token_b = await window.qualify(other, content="/bind", message_id="qq-msg-19")
+        assert token_a is not None
+        assert token_b is not None
 
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-18"), token_a)
-    await wizard.handle_event(
-        make_event(
-            content="/bind",
-            message_id="qq-msg-19",
-            member_openid=SECOND_MEMBER_OPENID,
-        ),
-        token_b,
-    )
-    cancelled = await wizard.handle_event(
-        make_event(content="/bind cancel session-a", message_id="qq-msg-20"),
-        token_a,
-    )
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-18"), token_a
+        )
+        await window.workflow.handle_event(
+            _event(other, "/bind", "qq-msg-19"), token_b
+        )
+        code_a = await _code(window, target)
+        code_b = await _code(window, other)
+        cancelled = await window.workflow.handle_event(
+            _event(target, f"/bind cancel {code_a}", "qq-msg-20"), token_a
+        )
 
-    assert cancelled is not None
-    assert cancelled.body == CANCELLED
-    assert await wizard.get_session(_scope(module)) is None
-    other = await wizard.get_session(
-        _scope(module, member_openid=SECOND_MEMBER_OPENID)
-    )
-    assert other is not None
-    assert other.session_code == "session-b"
+        assert cancelled is not None
+        assert cancelled.body == CANCELLED
+        assert (
+            await window.workflow.get_session(_view_key(window.module, target)) is None
+        )
+        other_view = await window.workflow.get_session(_view_key(window.module, other))
+        assert other_view is not None
+        assert other_view.session_code == code_b
 
 
-async def test_cross_member_group_and_app_commands_are_rejected() -> None:
+async def test_cross_member_group_and_app_commands_are_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC5：会话码/成员/群/应用全部核验，旧码失效且不影响原会话。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-21",
-    )
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-21"), token)
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups=ALL_GROUPS,
+        members=ALL_MEMBERS,
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-21")
+        assert token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-21"), token
+        )
+        code = await _code(window, target)
 
-    foreign_member = await wizard.handle_event(
-        make_event(
-            content=f"/bind cancel {SESSION}",
-            message_id="qq-msg-22",
-            member_openid=SECOND_MEMBER_OPENID,
-        ),
-        make_token(
-            scope="binding",
-            group_id=277001,
-            member_openid=SECOND_MEMBER_OPENID,
-            member_qq=277003,
-            qq_message_id="qq-msg-22",
-        ),
-    )
-    assert foreign_member is not None
-    assert foreign_member.body == NOT_YOUR_FLOW
+        foreign_member = _Target(member_openid=SECOND_MEMBER_OPENID)
+        foreign_token = await window.qualify(
+            foreign_member, content=f"/bind cancel {code}", message_id="qq-msg-22"
+        )
+        assert foreign_token is not None
+        rejected_member = await window.workflow.handle_event(
+            _event(foreign_member, f"/bind cancel {code}", "qq-msg-22"),
+            foreign_token,
+        )
+        assert rejected_member is not None
+        assert rejected_member.body == NOT_YOUR_FLOW
 
-    wrong_group = await wizard.handle_event(
-        make_event(
-            content=f"/bind cancel {SESSION}",
-            message_id="qq-msg-23",
-            group_openid=SECOND_GROUP_OPENID,
-        ),
-        make_token(
-            scope="binding",
-            group_openid=SECOND_GROUP_OPENID,
-            group_id=277002,
-            member_qq=MEMBER_QQ,
-            qq_message_id="qq-msg-23",
-        ),
-    )
-    assert wrong_group is not None
-    assert wrong_group.body == WRONG_GROUP
+        wrong_group = _Target(group_openid=SECOND_GROUP_OPENID)
+        wrong_group_token = await window.qualify(
+            wrong_group, content=f"/bind cancel {code}", message_id="qq-msg-23"
+        )
+        assert wrong_group_token is not None
+        rejected_group = await window.workflow.handle_event(
+            _event(wrong_group, f"/bind cancel {code}", "qq-msg-23"),
+            wrong_group_token,
+        )
+        assert rejected_group is not None
+        assert rejected_group.body == WRONG_GROUP
 
-    wrong_app = await wizard.handle_event(
-        make_event(content=f"/bind cancel {SESSION}", message_id="qq-msg-24"),
-        make_token(
-            scope="binding",
-            app_id=SECOND_APP_ID,
-            group_id=277001,
-            member_qq=MEMBER_QQ,
-            qq_message_id="qq-msg-24",
-        ),
-    )
-    assert wrong_app is not None
-    assert wrong_app.body == NOT_YOUR_FLOW
+        wrong_app = _Target(app_id=SECOND_APP_ID)
+        wrong_app_token = await window.qualify(
+            wrong_app, content=f"/bind cancel {code}", message_id="qq-msg-24"
+        )
+        assert wrong_app_token is not None
+        rejected_app = await window.workflow.handle_event(
+            _event(wrong_app, f"/bind cancel {code}", "qq-msg-24"), wrong_app_token
+        )
+        assert rejected_app is not None
+        assert rejected_app.body == NOT_YOUR_FLOW
 
-    still_there = await wizard.get_session(_scope(module))
-    assert still_there is not None
-    assert still_there.session_code == SESSION
-    assert still_there.step == "name_input"
+        still_there = await window.workflow.get_session(
+            _view_key(window.module, target)
+        )
+        assert still_there is not None
+        assert still_there.session_code == code
+        assert still_there.step == "name_input"
 
 
-async def test_cancelled_session_code_is_stale_for_new_session() -> None:
+async def test_cancelled_session_code_is_stale_for_new_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC5：取消后旧按钮/旧确认失效，不影响新会话。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    old = make_verified(clock=clock, session_code="session-old")
-    coordinator = FakeCoordinator(verified=old)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=old,
-        qq_message_id="qq-msg-25",
-    )
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-25"), token)
-    await wizard.handle_event(
-        make_event(content="/bind cancel session-old", message_id="qq-msg-26"),
-        token,
-    )
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-25")
+        assert token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-25"), token
+        )
+        old_code = await _code(window, target)
+        await window.workflow.handle_event(
+            _event(target, f"/bind cancel {old_code}", "qq-msg-26"), token
+        )
 
-    new = make_verified(clock=clock, session_code="session-new")
-    coordinator.verified = new
-    new_token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=new,
-        qq_message_id="qq-msg-27",
-    )
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-27"), new_token)
+        new_token = await window.qualify(
+            target, content="/bind", message_id="qq-msg-27"
+        )
+        assert new_token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-27"), new_token
+        )
 
-    stale = await wizard.handle_event(
-        make_event(content="/bind cancel session-old", message_id="qq-msg-28"),
-        new_token,
-    )
-    assert stale is not None
-    assert stale.body == EXPIRED
-    current = await wizard.get_session(_scope(module))
-    assert current is not None
-    assert current.session_code == "session-new"
-    assert current.step == "name_input"
+        stale = await window.workflow.handle_event(
+            _event(target, f"/bind cancel {old_code}", "qq-msg-28"), new_token
+        )
+        assert stale is not None
+        assert stale.body == EXPIRED
+        current = await window.workflow.get_session(_view_key(window.module, target))
+        assert current is not None
+        assert current.session_code != old_code
+        assert current.step == "name_input"
 
 
-async def test_cancel_drops_draft_even_when_send_admission_denies() -> None:
+async def test_cancel_drops_draft_even_when_send_admission_denies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC5/AC9：取消不绕过发送准入；被拒时静默但本地草稿仍丢弃。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-29",
-    )
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-29"), token)
+    banned = {"value": False}
 
-    coordinator.recheck_script = [False]
-    denied = await wizard.handle_event(
-        make_event(content=f"/bind cancel {SESSION}", message_id="qq-msg-30"),
-        token,
-    )
+    async def ban_checker(_member_qq: int, _scope: str) -> bool:
+        return banned["value"]
 
-    assert denied is None
-    assert await wizard.get_session(_scope(module)) is None
-    assert SESSION in coordinator.cancelled
+    async with open_workflow_window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+        ban_checker=ban_checker,
+        app_ids=(APP_ID,),
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-29")
+        assert token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-29"), token
+        )
+        code = await _code(window, target)
+
+        banned["value"] = True
+        denied = await window.workflow.handle_event(
+            _event(target, f"/bind cancel {code}", "qq-msg-30"), token
+        )
+
+        assert denied is None
+        assert (
+            await window.workflow.get_session(_view_key(window.module, target)) is None
+        )
 
 
-async def test_denied_recheck_suppresses_visible_reply_and_draft_effect() -> None:
+async def test_denied_recheck_suppresses_visible_reply_and_draft_effect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC9：可见效果前重审失败必须静默且不改变草稿。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-31",
-    )
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-31"), token)
+    banned = {"value": False}
 
-    coordinator.recheck_script = [False]
-    denied = await wizard.handle_event(
-        make_event(content=f"/bind name {SESSION} 阿明", message_id="qq-msg-32"),
-        token,
-    )
+    async def ban_checker(_member_qq: int, _scope: str) -> bool:
+        return banned["value"]
 
-    assert denied is None
-    view = await wizard.get_session(_scope(module))
-    assert view is not None
-    assert view.step == "name_input"
-    assert view.character_name is None
-    assert coordinator.recheck_calls[-1][1] == "binding"
+    async with open_workflow_window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+        ban_checker=ban_checker,
+        app_ids=(APP_ID,),
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-31")
+        assert token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-31"), token
+        )
+        code = await _code(window, target)
+
+        banned["value"] = True
+        denied = await window.workflow.handle_event(
+            _event(target, f"/bind name {code} 阿明", "qq-msg-32"), token
+        )
+
+        assert denied is None
+        view = await window.workflow.get_session(_view_key(window.module, target))
+        assert view is not None
+        assert view.step == "name_input"
+        assert view.character_name is None
 
 
-async def test_wrong_step_and_unknown_command_use_authoritative_texts() -> None:
+async def test_wrong_step_and_unknown_command_use_authoritative_texts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC11：confirm 只在最终阶段可用；未知命令与错误阶段使用定稿文案。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-33",
-    )
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-33"), token)
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-33")
+        assert token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-33"), token
+        )
+        code = await _code(window, target)
 
-    wrong_step = await wizard.handle_event(
-        make_event(content=f"/bind confirm {SESSION}", message_id="qq-msg-34"),
-        token,
-    )
-    assert wrong_step is not None
-    assert wrong_step.body == WRONG_STEP
+        wrong_step = await window.workflow.handle_event(
+            _event(target, f"/bind confirm {code}", "qq-msg-34"), token
+        )
+        assert wrong_step is not None
+        assert wrong_step.body == WRONG_STEP
 
-    bad_command = await wizard.handle_event(
-        make_event(content="/bind bogus", message_id="qq-msg-35"),
-        token,
-    )
-    assert bad_command is not None
-    assert bad_command.body == BAD_COMMAND
+        bad_command = await window.workflow.handle_event(
+            _event(target, "/bind bogus", "qq-msg-35"), token
+        )
+        assert bad_command is not None
+        assert bad_command.body == BAD_COMMAND
 
-    unknown_session = await wizard.handle_event(
-        make_event(content="/bind name other-session 阿明", message_id="qq-msg-36"),
-        token,
-    )
-    assert unknown_session is not None
-    assert unknown_session.body == EXPIRED
+        unknown_session = await window.workflow.handle_event(
+            _event(target, "/bind name other-session 阿明", "qq-msg-36"), token
+        )
+        assert unknown_session is not None
+        assert unknown_session.body == EXPIRED
 
 
-async def test_active_draft_blocks_rename_and_unbind_switch() -> None:
+async def test_active_draft_blocks_rename_and_unbind_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC6：有活动流程时 rename/unbind 不覆盖草稿，须先取消。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-37",
-    )
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-37"), token)
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-37")
+        assert token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-37"), token
+        )
 
-    rename = await wizard.handle_event(
-        make_event(content="/bind rename", message_id="qq-msg-38"),
-        token,
-    )
-    assert rename is not None
-    assert rename.body == WRONG_STEP
-    view = await wizard.get_session(_scope(module))
-    assert view is not None
-    assert view.step == "name_input"
-    assert view.operation == "bind"
+        rename = await window.workflow.handle_event(
+            _event(target, "/bind rename", "qq-msg-38"), token
+        )
+        assert rename is not None
+        assert rename.body == WRONG_STEP
+        view = await window.workflow.get_session(_view_key(window.module, target))
+        assert view is not None
+        assert view.step == "name_input"
+        assert view.operation == "bind"
 
 
-async def test_duplicate_inbound_message_is_not_processed_twice() -> None:
+async def test_duplicate_inbound_message_is_not_processed_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC3/AC8：同一入站消息 ID 重复投递不重复推进、不重复发送。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-39",
-    )
-    await wizard.handle_event(make_event(content="/bind", message_id="qq-msg-39"), token)
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-39")
+        assert token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-39"), token
+        )
+        code = await _code(window, target)
 
-    event = make_event(content=f"/bind name {SESSION} 阿明", message_id="qq-msg-40")
-    first = await wizard.handle_event(event, token)
-    second = await wizard.handle_event(event, token)
+        event = _event(target, f"/bind name {code} 阿明", "qq-msg-40")
+        first = await window.workflow.handle_event(event, token)
+        second = await window.workflow.handle_event(event, token)
 
-    assert first is not None
-    assert first.body == BINDING_CONFIRM.format(name="阿明")
-    assert second is None
-    view = await wizard.get_session(_scope(module))
-    assert view is not None
-    assert view.character_name == "阿明"
-    assert view.step == "binding_confirm"
+        assert first is not None
+        assert first.body == BINDING_CONFIRM.format(name="阿明")
+        assert second is None
+        view = await window.workflow.get_session(_view_key(window.module, target))
+        assert view is not None
+        assert view.character_name == "阿明"
+        assert view.step == "binding_confirm"
 
 
-async def test_duplicate_inbound_with_changed_content_is_not_processed() -> None:
+async def test_duplicate_inbound_with_changed_content_is_not_processed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC3/AC8：重复入站键是 scope+message_id；content 变化也不得执行。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    verified = make_verified(clock=clock, session_code=SESSION)
-    coordinator = FakeCoordinator(verified=verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-42",
-    )
-    await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-42"),
-        token,
-    )
-    first = await wizard.handle_event(
-        make_event(content=f"/bind name {SESSION} 阿明", message_id="qq-msg-43"),
-        token,
-    )
-    assert first is not None
-    assert first.body == BINDING_CONFIRM.format(name="阿明")
+    async with _window(
+        monkeypatch,
+        clock=clock,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members=ALL_MEMBERS,
+    ) as window:
+        token = await window.qualify(target, content="/bind", message_id="qq-msg-42")
+        assert token is not None
+        await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-42"), token
+        )
+        code = await _code(window, target)
+        first = await window.workflow.handle_event(
+            _event(target, f"/bind name {code} 阿明", "qq-msg-43"), token
+        )
+        assert first is not None
+        assert first.body == BINDING_CONFIRM.format(name="阿明")
 
-    # 相同 scope+message_id、不同 content：不得执行（否则会提交绑定）。
-    changed = await wizard.handle_event(
-        make_event(content=f"/bind confirm {SESSION}", message_id="qq-msg-43"),
-        token,
-    )
+        # 相同 scope+message_id、不同 content：不得执行（否则会提交绑定）。
+        changed = await window.workflow.handle_event(
+            _event(target, f"/bind confirm {code}", "qq-msg-43"), token
+        )
 
-    assert changed is None
-    view = await wizard.get_session(_scope(module))
-    assert view is not None
-    assert view.step == "binding_confirm"
-    assert view.character_name == "阿明"
+        assert changed is None
+        view = await window.workflow.get_session(_view_key(window.module, target))
+        assert view is not None
+        assert view.step == "binding_confirm"
+        assert view.character_name == "阿明"
 
 
-async def test_same_message_id_in_different_scope_is_processed() -> None:
+async def test_same_message_id_in_different_scope_is_processed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC3/AC8：重复入站键包含 scope；不同成员同 message_id 必须各自处理。"""
-    module = require_wizard_contract()
+    target = _Target()
+    other = SECOND_TARGET
     clock = FrozenClock()
-    first_verified = make_verified(clock=clock, session_code="scope-a")
-    second_verified = make_verified(
+    async with _window(
+        monkeypatch,
         clock=clock,
-        session_code="scope-b",
-        member_openid=SECOND_MEMBER_OPENID,
-        member_qq=277003,
-    )
-    coordinator = FakeCoordinator(verified=first_verified)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    first_token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=first_verified,
-        qq_message_id="shared-id",
-    )
-    second_token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_openid=SECOND_MEMBER_OPENID,
-        member_qq=277003,
-        verified_session=second_verified,
-        qq_message_id="shared-id",
-    )
+        groups=ALL_GROUPS,
+        members=ALL_MEMBERS,
+    ) as window:
+        first_token = await window.qualify(
+            target, content="/bind", message_id="shared-id"
+        )
+        second_token = await window.qualify(
+            other, content="/bind", message_id="shared-id"
+        )
+        assert first_token is not None
+        assert second_token is not None
 
-    first = await wizard.handle_event(
-        make_event(content="/bind", message_id="shared-id"),
-        first_token,
-    )
-    second = await wizard.handle_event(
-        make_event(
-            content="/bind",
-            message_id="shared-id",
-            member_openid=SECOND_MEMBER_OPENID,
-        ),
-        second_token,
-    )
+        first = await window.workflow.handle_event(
+            _event(target, "/bind", "shared-id"), first_token
+        )
+        second = await window.workflow.handle_event(
+            _event(other, "/bind", "shared-id"), second_token
+        )
 
-    assert first is not None
-    assert first.body == NAME_INPUT
-    assert second is not None, "不同 scope 的相同 message_id 不得被去重"
-    assert second.body == NAME_INPUT
-    assert await wizard.get_session(_scope(module)) is not None
-    assert (
-        await wizard.get_session(_scope(module, member_openid=SECOND_MEMBER_OPENID))
-        is not None
-    )
+        assert first is not None
+        assert first.body == NAME_INPUT
+        assert second is not None, "不同 scope 的相同 message_id 不得被去重"
+        assert second.body == NAME_INPUT
+        assert (
+            await window.workflow.get_session(_view_key(window.module, target))
+            is not None
+        )
+        assert (
+            await window.workflow.get_session(_view_key(window.module, other))
+            is not None
+        )
 
 
-async def test_finish_send_is_noop_for_non_completed_replies() -> None:
+async def test_finish_send_is_noop_for_non_completed_replies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AC10：非 completed 回复 finish_send 不得取消草稿或临时会话。"""
-    module = require_wizard_contract()
+    target = _Target()
     clock = FrozenClock()
-    claim = make_claim(clock=clock, session_code=SESSION, qq_message_id="qq-msg-70")
-    coordinator = FakeCoordinator(claim=claim)
-    wizard = _wizard(module, clock=clock, coordinator=coordinator)
-    challenge_token = make_token(
-        scope="binding_challenge",
-        claim=claim,
-        qq_message_id="qq-msg-70",
-    )
-    challenge = await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-70"),
-        challenge_token,
-    )
-    assert challenge is not None
-    await wizard.finish_send(challenge)
-    assert coordinator.cancelled == []
-    pending = await wizard.get_session(_scope(module))
-    assert pending is not None
-    assert pending.step == "challenge_pending"
+    async with _window(monkeypatch, clock=clock) as window:
+        challenge_token = await window.qualify(
+            target, content="/bind", message_id="qq-msg-70"
+        )
+        assert challenge_token is not None
+        assert challenge_token.claim is not None
+        code = challenge_token.claim.session_code
+        challenge = await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-70"), challenge_token
+        )
+        assert challenge is not None
+        await window.workflow.finish_send(challenge)
+        assert window.collector.get_session(code) is not None
+        pending = await window.workflow.get_session(_view_key(window.module, target))
+        assert pending is not None
+        assert pending.step == "challenge_pending"
 
-    verified = make_verified(
-        clock=clock,
-        session_code=SESSION,
-        qq_message_id="qq-msg-70",
-    )
-    coordinator.verified = verified
-    name_token = make_token(
-        scope="binding",
-        group_id=277001,
-        member_qq=MEMBER_QQ,
-        verified_session=verified,
-        qq_message_id="qq-msg-71",
-    )
-    name_reply = await wizard.handle_event(
-        make_event(content="/bind", message_id="qq-msg-71"),
-        name_token,
-    )
-    assert name_reply is not None
-    assert name_reply.body == NAME_INPUT
-    await wizard.finish_send(name_reply)
-    assert coordinator.cancelled == []
-    still = await wizard.get_session(_scope(module))
-    assert still is not None
-    assert still.step == "name_input"
+        await _challenge_to_verified(
+            window,
+            target,
+            code=code,
+            message_id="qq-msg-70",
+            group_id=GROUP_ID,
+            member_qq=MEMBER_QQ,
+        )
+        name_token = await window.qualify(
+            target, content="/bind", message_id="qq-msg-71"
+        )
+        assert name_token is not None
+        name_reply = await window.workflow.handle_event(
+            _event(target, "/bind", "qq-msg-71"), name_token
+        )
+        assert name_reply is not None
+        assert name_reply.body == NAME_INPUT
+        await window.workflow.finish_send(name_reply)
+        assert window.collector.get_session(code) is not None
+        still = await window.workflow.get_session(_view_key(window.module, target))
+        assert still is not None
+        assert still.step == "name_input"
