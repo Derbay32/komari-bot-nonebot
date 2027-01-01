@@ -204,7 +204,6 @@ def _chat_memory_stub(**overrides: object) -> SimpleNamespace:
         "memory_agent_lock_timeout_seconds": 5,
         "face_reaction_enabled": False,
         "face_reaction_id": "76",
-        "image_understanding_mode": "delegated",
         # TSK-194：图片下载预算 8 项字段（与配置 Schema/迁移 0015 默认值一致；
         # ImageDownloadPolicy.from_config 不再对缺字段回退隐藏默认，fixture 必须显式提供）
         "vision_image_download_max_count": 4,

@@ -266,7 +266,7 @@ async def test_image_diagnostic_card_renders_strict_whitelist_fields() -> None:
     保持不变。"""
     bot = _RecordingBot()
     diagnostic = ImageFailureDiagnostic(
-        mode="delegated",
+        mode="native",
         failed_count=1,
         stages=("vision",),
         error_types=("vision_failed",),
@@ -288,7 +288,7 @@ async def test_image_diagnostic_card_renders_strict_whitelist_fields() -> None:
     assert text.splitlines() == [
         "群: 12345",
         "trace: trace-abc",
-        "图片模式: delegated",
+        "图片模式: native",
         "失败阶段: vision",
         "失败数量: 1",
         "失败类型: vision_failed",
@@ -360,7 +360,7 @@ async def test_image_diagnostic_card_omits_malicious_trace(
     绝不把原值或替换值写卡，卡仍只含其余允许行。generic 卡保持现有格式。"""
     bot = _RecordingBot()
     diagnostic = ImageFailureDiagnostic(
-        mode="delegated",
+        mode="native",
         failed_count=1,
         stages=("vision",),
         error_types=("vision_failed",),
@@ -382,7 +382,7 @@ async def test_image_diagnostic_card_omits_malicious_trace(
     # 恶意 trace 被省略：卡只含其余允许行，且 trace 原值/替换值绝不出现
     assert text.splitlines() == [
         "群: 12345",
-        "图片模式: delegated",
+        "图片模式: native",
         "失败阶段: vision",
         "失败数量: 1",
         "失败类型: vision_failed",
@@ -400,7 +400,7 @@ async def test_image_diagnostic_card_allows_safe_trace_chars() -> None:
     """TSK-196 复审：合法 trace（ASCII 字母数字 + ``._:-``）仍正常渲染。"""
     bot = _RecordingBot()
     diagnostic = ImageFailureDiagnostic(
-        mode="delegated",
+        mode="native",
         failed_count=1,
         stages=("vision",),
         error_types=("vision_failed",),
@@ -423,7 +423,7 @@ def test_image_diagnostic_rejects_invalid_and_malicious_values() -> None:
     """公开 dataclass 纵深防御：非法模式/阶段/错误类型、非正整数失败数、
     空集合以及恶意 URL/base64/CQ/换行值都必须 ValueError。"""
     base: dict[str, object] = {
-        "mode": "delegated",
+        "mode": "native",
         "failed_count": 1,
         "stages": ("vision",),
         "error_types": ("vision_failed",),
@@ -455,6 +455,17 @@ def test_image_diagnostic_rejects_invalid_and_malicious_values() -> None:
     for kwargs, expected in value_invalid_cases:
         with pytest.raises(ValueError, match=expected):
             ImageFailureDiagnostic(**{**base, **kwargs})  # type: ignore[arg-type]
+
+
+def test_image_diagnostic_rejects_the_retired_delegated_mode() -> None:
+    """委托读图退役后，图片诊断模式白名单只保留 ``native``。"""
+    with pytest.raises(ValueError, match="模式"):
+        ImageFailureDiagnostic(
+            mode="delegated",
+            failed_count=1,
+            stages=("vision",),
+            error_types=("vision_failed",),
+        )
 
 
 def test_image_diagnostic_normalizes_stages_and_error_types_deterministically() -> None:
@@ -506,13 +517,13 @@ def test_image_failure_reason_code_is_stable_and_deterministic() -> None:
     assert (
         image_failure_reason_code(
             ImageFailureDiagnostic(
-                mode="delegated",
+                mode="native",
                 failed_count=2,
                 stages=("vision", "download"),
                 error_types=("vision_failed", "image_unavailable"),
             )
         )
-        == "image_delegated_image_unavailable_vision_failed"
+        == "image_native_image_unavailable_vision_failed"
     )
     assert image_failure_reason_code(
         ImageFailureDiagnostic(
@@ -525,12 +536,12 @@ def test_image_failure_reason_code_is_stable_and_deterministic() -> None:
     # 错误类型顺序无关，结果确定性相同
     assert image_failure_reason_code(
         ImageFailureDiagnostic(
-            mode="delegated",
+            mode="native",
             failed_count=1,
             stages=("vision",),
             error_types=("vision_failed",),
         )
-    ) == "image_delegated_vision_failed"
+    ) == "image_native_vision_failed"
 
 
 def test_notification_contract_rejects_business_payload_fields() -> None:
