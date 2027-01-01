@@ -222,7 +222,7 @@ class DshChatService:
         if not _task_id_is_valid(request_trace_id):
             raise DshChatError("invalid_trace_id") from None
         if not effect_business_admitted(group_id=message.group_id):
-            return ReplyResult(content="")
+            return ReplyResult(content="", admission_denied=True)
 
         frozen = _freeze_chat_task_config(
             config,
@@ -238,7 +238,7 @@ class DshChatService:
 
         # Re-evaluate admission immediately before the automatic recall effect.
         if not effect_business_admitted(group_id=message.group_id):
-            return ReplyResult(content="")
+            return ReplyResult(content="", admission_denied=True)
 
         # Automatic recall is never skipped for an image-only trigger. Native
         # image preparation replaces the old TSK-203 fail-closed seam here.
@@ -263,7 +263,7 @@ class DshChatService:
             try:
                 descriptors = await image_input.prepare()
             except ImageChunkAdmissionError:
-                return ReplyResult(content="")
+                return ReplyResult(content="", admission_denied=True)
             except NativeImageContractError:
                 await image_input.aclose()
                 raise ImageTransportTaskError(INVALID_IMAGE_INPUT_CODE) from None
@@ -408,7 +408,7 @@ class DshChatService:
                     elif exc.code == INVALID_IMAGE_INPUT_CODE:
                         transport_error_code = INVALID_IMAGE_INPUT_CODE
                     elif exc.code == "admission_denied":
-                        return ReplyResult(content="")
+                        return ReplyResult(content="", admission_denied=True)
                     else:
                         raise
                 else:

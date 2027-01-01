@@ -239,6 +239,9 @@ class DebugReplyResult:
 
     TSK-200：Agent Run 采集器退役后，干跑结果只携带命令持有的请求 ID 与
     图片理解失败的安全汇总（无 URL/base64/视觉正文），不再携带采集器。
+
+    TSK-265：``admission_denied`` 是显式准入拒绝终态；受限时调用方不得发出
+    群回执、私聊成功报告或公开脱敏摘要（ADR-0012）。
     """
 
     reply: str
@@ -247,6 +250,7 @@ class DebugReplyResult:
     favorability_reason: str | None
     request_id: str
     image_failure_summary: ImageFailureSummary | None = None
+    admission_denied: bool = False
 
 
 @dataclass(frozen=True)
@@ -1373,7 +1377,7 @@ class MessageHandler:
         """
         try:
             if not effect_business_admitted(group_id=message.group_id):
-                return ReplyResult(content="")
+                return ReplyResult(content="", admission_denied=True)
             async with AsyncExitStack() as session_stack:
                 active_session = recall_session
                 if active_session is None:
@@ -1875,11 +1879,17 @@ class MessageHandler:
         _bot: Bot | None = None,
         image_urls: list[str] | None = None,
         reply_context: ReplyContext | None = None,
+        event: GroupMessageEvent | None = None,
         caller_is_superuser: bool = False,
         request_trace_id: str | None = None,
     ) -> DebugReplyResult:
         """debug 干跑回复生成：以命令发起者身份、当前群上下文执行纯读取/生成，
         完全跳过决策引擎、表情反应、Redis push、好感度 adjust、互动写入、冷却/频控。
+
+        ``event`` 是原始入站群消息：提供时，引用消息链构造、图片来源提取、
+        缺图/无正文触发条件判断与平台 ``get_msg`` 补取全部复用正式回复的同一
+        份 helper（``extract_image_sources`` / ``_resolve_reply_context``），
+        调用方不再自行解析图片或构造引用上下文（TSK-265）。
 
         Args:
             group_id: 群 ID
@@ -1889,6 +1899,7 @@ class MessageHandler:
             _bot: Bot 实例（用于 refetch reply；可省略）
             image_urls: 命令附图的 URL 列表
             reply_context: 引用消息上下文（如有）
+            event: 原始入站群消息事件（优先于显式 image_urls/reply_context）
             request_trace_id: 命令持有的 debug 请求 ID；缺省时生成既有风格 ID
 
         Returns:
@@ -1902,7 +1913,26 @@ class MessageHandler:
 
         reply_context_refetched = False
         refetched_context: ReplyContext | None = None
-        if (
+        reply_context_requested = reply_context is not None
+        if event is not None:
+            image_urls, image_count = extract_image_sources(event.message)
+            if image_count:
+                logger.info("[KomariChat] debug 干跑检测到 {} 张图片", image_count)
+            reply_context_requested = event.reply is not None
+            if _bot is not None:
+                resolved = await self._resolve_reply_context(
+                    bot=_bot,
+                    event=event,
+                    platform_summoned=reply_context_requested,
+                )
+                reply_context = resolved.context
+                reply_context_refetched = resolved.refetched
+            elif event.reply is not None:
+                reply_context = self._build_reply_context(
+                    reply=event.reply,
+                    bot_self_id=str(event.self_id),
+                )
+        elif (
             _bot is not None
             and reply_context is not None
             and self._should_refetch_reply_context(context=reply_context)
@@ -1940,7 +1970,7 @@ class MessageHandler:
                 recent_messages=recent_messages,
                 image_urls=image_urls,
                 reply_context=reply_context,
-                reply_context_requested=reply_context is not None,
+                reply_context_requested=reply_context_requested,
                 reply_context_refetched=reply_context_refetched,
                 request_trace_id=trace_id,
                 caller_is_superuser=caller_is_superuser,
@@ -1960,10 +1990,12 @@ class MessageHandler:
                 exc, (ImageUnderstandingFailureError, ImageTransportTaskError)
             ):
                 # The service has already closed task-owned bytes. Rebind this
-                # frame's URL-bearing locals before the safe exception unwinds.
+                # frame's URL-bearing locals (including the raw inbound event)
+                # before the safe exception unwinds.
                 image_urls = None
                 reply_context = None
                 refetched_context = None
+                event = None
             raise
         return DebugReplyResult(
             reply=reply_result.content,
@@ -1974,4 +2006,5 @@ class MessageHandler:
             favorability_reason=reply_result.favorability_reason,
             request_id=trace_id,
             image_failure_summary=reply_result.image_failure_summary,
+            admission_denied=reply_result.admission_denied,
         )

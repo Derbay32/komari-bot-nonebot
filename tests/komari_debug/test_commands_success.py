@@ -951,6 +951,7 @@ async def test_reply_success_calls_generate_debug_reply_and_sends_report(
             favorability_reason="测试",
             request_id=request_trace_id,
             image_failure_summary=None,
+            admission_denied=False,
         )
 
     async def _fake_deliver_report(**kwargs: object) -> None:
@@ -980,6 +981,10 @@ async def test_reply_success_calls_generate_debug_reply_and_sends_report(
     assert spy.report_kwargs["request_id"].startswith("debug-reply-")
     assert "collector" not in spy.report_kwargs
     assert "collector" not in spy.generate_kwargs
+    # 聊天顶层入口只接收原始事件，不再接收预解析的图片或引用上下文。
+    assert spy.generate_kwargs["event"] is not None
+    assert "image_urls" not in spy.generate_kwargs
+    assert "reply_context" not in spy.generate_kwargs
 
 
 @pytest.mark.asyncio
@@ -1041,6 +1046,95 @@ async def test_debug_report_group_receipt_never_contains_diagnostic_canaries(
     assert "reply-receipt-canary" not in captured.receipt
 
 
+# ─── 报告投递的准入边界 ───────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_debug_report_success_suppressed_when_group_restricted(
+    debug_commands: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """受限群不产生成功诊断报告，也不发群回执。"""
+    from tests.group_admission.chat_admission_support import (
+        ScriptedAdjudicate,
+        install_scripted_adjudicate,
+    )
+
+    scripted = ScriptedAdjudicate("restricted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    bot = _SummaryFakeBot()
+
+    await debug_commands._deliver_debug_report(
+        bot=cast("Any", bot),
+        event=_build_group_event(".debug reply secret", user_id=SU_ID),
+        request_id="debug-reply-restricted-success",
+        result_type="reply",
+        succeeded=True,
+        public_requested=True,
+        final_result_info={"reply_text": "不应外发"},
+    )
+
+    assert scripted.calls != []
+    assert bot.api_calls == []
+
+
+@pytest.mark.asyncio
+async def test_debug_report_failure_keeps_private_diagnostics_but_drops_receipt(
+    debug_commands: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """受限群的失败诊断仍私聊 SUPERUSER，但群内回执被丢弃。"""
+    from tests.group_admission.chat_admission_support import (
+        ScriptedAdjudicate,
+        install_scripted_adjudicate,
+    )
+
+    scripted = ScriptedAdjudicate("restricted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    bot = _SummaryFakeBot()
+
+    await debug_commands._deliver_debug_report(
+        bot=cast("Any", bot),
+        event=_build_group_event(".debug reply secret", user_id=SU_ID),
+        request_id="debug-reply-restricted-failure",
+        result_type="reply",
+        succeeded=False,
+        public_requested=False,
+        error="debug_reply_failed",
+    )
+
+    assert scripted.calls != []
+    assert bot.api_calls == ["send_private_forward_msg"]
+
+
+@pytest.mark.asyncio
+async def test_debug_report_success_delivers_private_report_and_receipt(
+    debug_commands: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """获准群的成功诊断报告照常私聊，并照常发群回执。"""
+    from tests.group_admission.chat_admission_support import (
+        ScriptedAdjudicate,
+        install_scripted_adjudicate,
+    )
+
+    scripted = ScriptedAdjudicate("admitted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    bot = _SummaryFakeBot()
+
+    await debug_commands._deliver_debug_report(
+        bot=cast("Any", bot),
+        event=_build_group_event(".debug reply secret", user_id=SU_ID),
+        request_id="debug-reply-admitted",
+        result_type="reply",
+        succeeded=True,
+        public_requested=False,
+        final_result_info={"reply_text": "正常外发"},
+    )
+
+    assert bot.api_calls == ["send_private_forward_msg", "send_group_msg"]
+
+
 # ─── reply 异常流程 ────────────────────────────────────────────
 
 
@@ -1079,41 +1173,72 @@ async def test_reply_exception_sends_error_report(
     assert spy.report_kwargs["error"] == "debug_reply_failed"
 
 
-# ─── summary CapabilityNotSupportedError ──────────────────────
+# ─── summary：顶层接缝、受限静默与结构化错误码 ────────────────
+
+
+class _SummaryFakeBot:
+    """记录平台调用的 Bot 替身（报告与图片投递都经 call_api）。"""
+
+    def __init__(self) -> None:
+        self.self_id = "669293859"
+        self.type = "OneBot V11"
+        self.api_calls: list[str] = []
+
+    async def call_api(self, api: str, **_kwargs: object) -> dict[str, object]:
+        self.api_calls.append(api)
+        return {"message_id": 1}
+
+
+async def _allow_superuser(_bot: object, _event: object) -> bool:
+    return True
+
+
+def _summary_result(**overrides: object) -> SimpleNamespace:
+    base: dict[str, object] = {
+        "summary_text": "",
+        "filtered_message_count": 0,
+        "selection": None,
+        "image_base64": "",
+        "image_pages_base64": (),
+        "image_truncated": False,
+        "filter_label": "无",
+        "time_range": "无",
+        "history_fetch": None,
+        "admission_denied": False,
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
 
 
 @pytest.mark.asyncio
-async def test_summary_capability_not_supported(
-    app: App,
+async def test_summary_uses_top_level_entry_without_explicit_config(
     debug_commands: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """当 OneBot 不支持获取群聊记录时显示友好错误。"""
-    from komari_bot.plugins.group_history_summary.execution_service import (
-        CapabilityNotSupportedError,
-    )
+    """.debug summary 只调用顶层执行入口，不自行读取或窄化总结配置。"""
+    captured: dict[str, object] = {}
 
-    # 绕过 _cast_summary_config 类型检查
-    monkeypatch.setattr(debug_commands, "_cast_summary_config", lambda c: c)
+    async def _fake_execute(**kwargs: object) -> SimpleNamespace:
+        captured.update(kwargs)
+        return _summary_result(summary_text="总结正文")
 
-    # 阻止诊断报告投递发出 API 调用
-    async def _noop_report(**kwargs: object) -> None:
-        pass
+    async def _noop_report(**_kwargs: object) -> None:
+        return None
 
+    monkeypatch.setattr(debug_commands, "SUPERUSER", _allow_superuser)
+    monkeypatch.setattr(debug_commands, "execute_group_summary", _fake_execute)
     monkeypatch.setattr(debug_commands, "_deliver_debug_report", _noop_report)
 
-    async def _fake_execute(**_kwargs: object) -> None:
-        raise CapabilityNotSupportedError
+    await debug_commands.handle_debug_summary(
+        cast("Any", _SummaryFakeBot()),
+        _build_group_event(".debug summary 总结一下", user_id=SU_ID),
+        "总结一下",
+    )
 
-    monkeypatch.setattr(debug_commands, "execute_group_summary", _fake_execute)
-
-    async with app.test_matcher(debug_commands.debug_summary) as ctx:
-        bot = _create_onebot_bot(ctx)
-        event = _build_group_event(".debug summary 总结一下", user_id=SU_ID)
-        ctx.receive_event(bot, event)
-        ctx.should_pass_permission(matcher=debug_commands.debug_summary)
-        ctx.should_pass_rule(matcher=debug_commands.debug_summary)
-        ctx.should_finished()
+    assert "config" not in captured
+    assert captured["user_request"] == "总结一下"
+    assert not hasattr(debug_commands, "_summary_config_mgr")
+    assert not hasattr(debug_commands, "_cast_summary_config")
 
 
 @pytest.mark.asyncio
@@ -1125,20 +1250,15 @@ async def test_summary_success_sends_image_before_report(
     order: list[str] = []
     event = _build_group_event(".debug summary --public 总结一下", user_id=SU_ID)
 
-    class _FakeBot:
-        self_id = "669293859"
-
-    async def _allow_superuser(_bot: object, _event: object) -> bool:
-        return True
-
     async def _fake_execute(**kwargs: object) -> SimpleNamespace:
         assert kwargs["user_request"] == "总结一下"
         request_trace_id = kwargs.get("request_trace_id")
         assert isinstance(request_trace_id, str)
         assert request_trace_id.startswith("debug-summary-")
         order.append("execute")
-        return SimpleNamespace(
+        return _summary_result(
             image_base64="image-data",
+            image_pages_base64=("image-data",),
             filtered_message_count=12,
             filter_label="最近消息",
             time_range="07-11 22:00 - 07-11 23:00",
@@ -1165,8 +1285,6 @@ async def test_summary_success_sends_image_before_report(
         order.append("report")
 
     monkeypatch.setattr(debug_commands, "SUPERUSER", _allow_superuser)
-    monkeypatch.setattr(debug_commands._summary_config_mgr, "get", object)
-    monkeypatch.setattr(debug_commands, "_cast_summary_config", lambda config: config)
     monkeypatch.setattr(debug_commands, "execute_group_summary", _fake_execute)
     monkeypatch.setattr(debug_commands, "send_private_message", _fake_private_message)
     monkeypatch.setattr(
@@ -1176,13 +1294,129 @@ async def test_summary_success_sends_image_before_report(
     )
 
     await debug_commands.handle_debug_summary(
-        cast("Any", _FakeBot()),
+        cast("Any", _SummaryFakeBot()),
         event,
         "--public 总结一下",
     )
 
     # 先执行总结（持有 debug-summary 请求 ID），再私聊图片，最后报告。
     assert order == ["execute", "image", "report"]
+
+
+@pytest.mark.asyncio
+async def test_summary_admission_denied_is_completely_silent(
+    debug_commands: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """准入拒绝终态：零私聊图片、零私聊报告、零群回执、零公开摘要。"""
+    sent: list[object] = []
+
+    async def _fake_execute(**_kwargs: object) -> SimpleNamespace:
+        return _summary_result(admission_denied=True)
+
+    async def _record_send(*args: object, **_kwargs: object) -> bool:
+        sent.append(args)
+        return True
+
+    monkeypatch.setattr(debug_commands, "SUPERUSER", _allow_superuser)
+    monkeypatch.setattr(debug_commands, "execute_group_summary", _fake_execute)
+    monkeypatch.setattr(debug_commands, "send_private_message", _record_send)
+    monkeypatch.setattr(debug_commands, "send_group_text", _record_send)
+    monkeypatch.setattr(
+        debug_commands, "build_and_send_diagnostic_report", _record_send
+    )
+
+    bot = _SummaryFakeBot()
+    await debug_commands.handle_debug_summary(
+        cast("Any", bot),
+        _build_group_event(".debug summary --public 总结一下", user_id=SU_ID),
+        "--public 总结一下",
+    )
+
+    assert sent == []
+    assert bot.api_calls == []
+
+
+def _incomplete_history_error() -> Exception:
+    from komari_bot.plugins.group_history_summary.history_service import (
+        HistoryFetchMetadata,
+        HistoryIncompleteError,
+    )
+
+    return HistoryIncompleteError(
+        HistoryFetchMetadata(
+            status="partial",
+            requested_count=100,
+            retrieved_item_count=40,
+            missing_count=60,
+            completed_batches=1,
+            failed_batch=2,
+            failure_code="history_unavailable",
+        )
+    )
+
+
+def _structured_summary_errors() -> list[tuple[Exception, str]]:
+    from komari_bot.plugins.group_history_summary import (
+        CapabilityNotSupportedError,
+        SummaryBusyError,
+        SummaryGenerationError,
+        SummaryServiceUnavailableError,
+        SummaryTaskConfigError,
+    )
+
+    return [
+        (SummaryBusyError("忙"), "summary_busy"),
+        (CapabilityNotSupportedError(), "capability_not_supported"),
+        (_incomplete_history_error(), "history_incomplete"),
+        (
+            SummaryServiceUnavailableError("锁服务不可用"),
+            "summary_service_unavailable",
+        ),
+        (SummaryTaskConfigError(), "invalid_summary_task_config"),
+        (SummaryGenerationError("internal_upstream_canary"), "summary_generation_failed"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_code"),
+    _structured_summary_errors(),
+    ids=lambda value: getattr(value, "code", None) or type(value).__name__,
+)
+@pytest.mark.asyncio
+async def test_summary_maps_structured_errors_to_distinct_codes(
+    debug_commands: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    expected_code: str,
+) -> None:
+    """每个总结业务异常都有清晰区分的安全错误码，且不泄漏异常正文。"""
+    captured: dict[str, object] = {}
+
+    async def _fake_execute(**_kwargs: object) -> SimpleNamespace:
+        raise error
+
+    async def _fake_report(**kwargs: object) -> None:
+        captured.update(kwargs)
+
+    monkeypatch.setattr(debug_commands, "SUPERUSER", _allow_superuser)
+    monkeypatch.setattr(debug_commands, "execute_group_summary", _fake_execute)
+    monkeypatch.setattr(debug_commands, "_deliver_debug_report", _fake_report)
+
+    await debug_commands.handle_debug_summary(
+        cast("Any", _SummaryFakeBot()),
+        _build_group_event(".debug summary 总结一下", user_id=SU_ID),
+        "总结一下",
+    )
+
+    assert captured["succeeded"] is False
+    assert captured["error"] == expected_code
+    code = cast("str", captured["error"])
+    assert code.isascii() and code.islower()
+    assert all(char.isalnum() or char == "_" for char in code)
+    assert type(error).__name__ not in code
+    if str(error):
+        assert str(error) not in code
 
 
 # ─── summary 异常流程 ─────────────────────────────────────────
@@ -1196,9 +1430,6 @@ async def test_summary_exception_sends_error_report(
 ) -> None:
     """execute_group_summary 抛未知异常时发送失败诊断报告。"""
     spy = SimpleNamespace(build_report_called=False)
-
-    # 绕过 _cast_summary_config 类型检查
-    monkeypatch.setattr(debug_commands, "_cast_summary_config", lambda c: c)
 
     async def _fake_execute(**_kwargs: object) -> None:
         msg = "API 超时"

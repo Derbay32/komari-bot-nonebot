@@ -23,19 +23,17 @@ from nonebot.permission import SUPERUSER
 
 from komari_bot.onebot.onebot_messages import plain_text_message
 from komari_bot.plugins.character_binding import get_binding_manager
-from komari_bot.plugins.group_history_summary.config_schema import (
-    DynamicConfigSchema as SummaryConfigSchema,
-)
-from komari_bot.plugins.group_history_summary.execution_service import (
+from komari_bot.plugins.group_history_summary import (
     CapabilityNotSupportedError,
+    HistoryIncompleteError,
     SummaryBusyError,
+    SummaryGenerationError,
+    SummaryServiceUnavailableError,
+    SummaryTaskConfigError,
     execute_group_summary,
 )
 from komari_bot.plugins.komari_chat import generate_debug_reply
-from komari_bot.plugins.komari_chat.services.image_downloader import (
-    extract_image_sources,
-)
-from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
+from komari_bot.plugins.komari_context import set_error_notify_enabled
 from komari_bot.plugins.user_data import (
     get_user_favorability,
     set_user_favorability,
@@ -44,6 +42,7 @@ from komari_bot.plugins.user_data import (
 from .reporting import (
     DiagnosticDeliveryResult,
     build_and_send_diagnostic_report,
+    group_business_admitted,
     send_group_text,
     send_private_message,
 )
@@ -137,11 +136,23 @@ async def _deliver_debug_report(
     final_result_info: Mapping[str, object] | None = None,
     private_artifact_delivered: bool = True,
 ) -> DiagnosticDeliveryResult:
-    """投递私聊完整报告、可选公开摘要，并始终发送安全群回执。
+    """投递私聊完整报告、可选公开摘要，并在获准群内发送安全回执。
 
     TSK-200：报告只按显式 ``request_id`` 渲染请求身份、状态、安全固定错误码
     与最终结果，不再接受采集器或累积诊断状态。
+
+    TSK-265 / ADR-0012：调试报告是群触发业务结果。成功报告必须对目标群
+    BUSINESS 裁决：受限时连私聊成功报告也不产生。真实技术失败的诊断属既有
+    封闭运维类别（SUPERUSER 私聊），照常投递；群内回执同样逐次裁决，受限即
+    正常丢弃。
     """
+    group_id = int(event.group_id)
+    if succeeded and not group_business_admitted(group_id):
+        return DiagnosticDeliveryResult(
+            private_delivered=False,
+            public_delivered=None,
+        )
+
     try:
         delivery = await build_and_send_diagnostic_report(
             bot=bot,
@@ -151,7 +162,7 @@ async def _deliver_debug_report(
             succeeded=succeeded,
             error=error,
             final_result_info=final_result_info,
-            public_group_id=int(event.group_id) if public_requested else None,
+            public_group_id=group_id if public_requested else None,
         )
     except Exception as exc:
         logger.warning(
@@ -164,6 +175,10 @@ async def _deliver_debug_report(
             public_delivered=False if public_requested else None,
         )
 
+    # 群回执是独立的不可分群输出：发送前再次按目标群裁决，受限即安静丢弃。
+    if not group_business_admitted(group_id):
+        return delivery
+
     private_delivered = delivery.private_delivered and private_artifact_delivered
     receipt = _build_group_receipt(
         request_id=request_id,
@@ -172,7 +187,7 @@ async def _deliver_debug_report(
         public_requested=public_requested,
         public_delivered=delivery.public_delivered,
     )
-    await send_group_text(bot, int(event.group_id), receipt)
+    await send_group_text(bot, group_id, receipt)
     return delivery
 
 
@@ -201,97 +216,6 @@ async def _build_basic_command_result(
             public_delivered=None,
         )
     )
-
-
-def _gather_image_urls(event: GroupMessageEvent) -> list[str]:
-    """从事件消息中提取图片 URL 列表。"""
-    try:
-        msg = getattr(event, "message", None)
-        if msg is None:
-            return []
-        urls, _count = extract_image_sources(msg)
-    except Exception as exc:
-        logger.debug(
-            "[KomariDebug] 提取图片 URL 失败: error_type={}",
-            type(exc).__name__,
-        )
-        return []
-    else:
-        return urls
-
-
-def _build_reply_context_from_event(event: GroupMessageEvent) -> ReplyContext | None:
-    """从事件中构造引用消息上下文（当 event.reply 存在时）。"""
-    reply = getattr(event, "reply", None)
-    if reply is None:
-        return None
-
-    try:
-        reply_msg = reply.message
-        text = ""
-        image_sources: list[str] = []
-        image_count = 0
-        has_visible_image = False
-
-        if isinstance(reply_msg, str):
-            text = reply_msg.strip()
-        elif hasattr(reply_msg, "extract_plain_text"):
-            text = str(reply_msg.extract_plain_text()).strip()
-            try:
-                imgs, cnt = extract_image_sources(reply_msg)
-                image_sources = imgs
-                image_count = cnt
-                has_visible_image = bool(imgs)
-            except Exception:
-                pass
-        elif isinstance(reply_msg, list):
-            parts: list[str] = []
-            for seg in reply_msg:
-                if isinstance(seg, dict) and seg.get("type") == "text":
-                    parts.append(str(seg.get("data", {}).get("text", "")))
-                elif isinstance(seg, dict) and seg.get("type") == "image":
-                    url = str(seg.get("data", {}).get("url", ""))
-                    if url:
-                        image_sources.append(url)
-                        image_count += 1
-                        has_visible_image = True
-            text = "".join(parts).strip()
-
-        user_id = None
-        user_nickname = None
-        sender = getattr(reply, "sender", None)
-        if sender is not None:
-            uid = getattr(sender, "user_id", None)
-            if uid is not None:
-                user_id = str(uid)
-            card = getattr(sender, "card", None)
-            nick = getattr(sender, "nickname", None)
-            user_nickname = (str(card or nick or "")).strip() or user_id
-
-        message_id = str(getattr(reply, "message_id", "0"))
-
-        bot_self_id = None
-        if hasattr(event, "self_id"):
-            bot_self_id = str(event.self_id)
-
-        return ReplyContext(
-            source_side="assistant"
-            if (bot_self_id is not None and user_id == bot_self_id)
-            else "user",
-            message_id=message_id,
-            user_id=user_id,
-            user_nickname=user_nickname,
-            text=text,
-            image_sources=tuple(image_sources),
-            image_count=image_count,
-            has_visible_image=has_visible_image,
-        )
-    except Exception as exc:
-        logger.debug(
-            "[KomariDebug] 构造引用上下文失败: error_type={}",
-            type(exc).__name__,
-        )
-        return None
 
 
 # ─── 根命令 .debug ──────────────────────────────────────────────
@@ -645,9 +569,6 @@ async def handle_debug_reply(
         else user_id
     )
 
-    image_urls = _gather_image_urls(event)
-    reply_context = _build_reply_context_from_event(event)
-
     request_trace_id = f"debug-reply-{uuid.uuid4().hex[:12]}"
 
     try:
@@ -657,8 +578,7 @@ async def handle_debug_reply(
             user_nickname=user_nickname,
             content=debug_content,
             bot=bot,
-            image_urls=image_urls if image_urls else None,
-            reply_context=reply_context,
+            event=event,
             caller_is_superuser=True,
             request_trace_id=request_trace_id,
         )
@@ -679,6 +599,11 @@ async def handle_debug_reply(
             public_requested=public_requested,
             error="debug_reply_failed",
         )
+        return
+
+    if result.admission_denied:
+        # ADR-0012：群准入拒绝是正常控制流。受限群零群回执、零私聊成功
+        # 报告、零公开脱敏摘要；也不当作执行失败补发诊断。
         return
 
     reply_text = result.reply or "(无回复内容)"
@@ -720,17 +645,24 @@ async def handle_debug_reply(
 
 debug_summary = on_command(("debug", "summary"), priority=2, block=True)
 
-# 复用正常的配置管理器
-from komari_bot.plugins.config_manager import get_config_manager
 
-_summary_config_mgr = get_config_manager("group_history_summary", SummaryConfigSchema)
+#: 顶层总结业务异常 → 封闭安全错误码（不含异常正文或内部错误码）。
+_SUMMARY_ERROR_CODES: tuple[tuple[type[Exception], str], ...] = (
+    (SummaryBusyError, "summary_busy"),
+    (CapabilityNotSupportedError, "capability_not_supported"),
+    (HistoryIncompleteError, "history_incomplete"),
+    (SummaryServiceUnavailableError, "summary_service_unavailable"),
+    (SummaryTaskConfigError, "invalid_summary_task_config"),
+    (SummaryGenerationError, "summary_generation_failed"),
+)
 
 
-def _cast_summary_config(config: object) -> SummaryConfigSchema:
-    """类型窄化：校验并返回正确的 SummaryConfigSchema 实例。"""
-    if isinstance(config, SummaryConfigSchema):
-        return config
-    raise TypeError("group_history_summary 配置类型不匹配")  # noqa: TRY003
+def _summary_error_code(exc: Exception) -> str:
+    """把顶层总结业务异常映射为封闭的安全错误码（不含异常正文）。"""
+    for error_type, code in _SUMMARY_ERROR_CODES:
+        if isinstance(exc, error_type):
+            return code
+    return "debug_summary_failed"
 
 
 @debug_summary.handle()
@@ -755,11 +687,26 @@ async def handle_debug_summary(
     group_id = str(event.group_id)
 
     try:
-        config = _summary_config_mgr.get()
-        summary_config = _cast_summary_config(config)
-    except Exception as exc:
+        # 顶层入口缺省自行读取本插件动态配置，调试命令不再自建配置管理器。
+        result = await execute_group_summary(
+            bot=bot,
+            group_id=group_id,
+            bot_self_id=str(bot.self_id),
+            user_request=summary_request,
+            request_trace_id=request_trace_id,
+        )
+    except FinishedException:
+        raise
+    except (
+        SummaryBusyError,
+        CapabilityNotSupportedError,
+        HistoryIncompleteError,
+        SummaryServiceUnavailableError,
+        SummaryTaskConfigError,
+        SummaryGenerationError,
+    ) as exc:
         logger.error(
-            "[KomariDebug] summary 配置读取失败: request_id={} error_type={}",
+            "[KomariDebug] debug summary 业务失败: request_id={} code={}",
             request_trace_id,
             type(exc).__name__,
         )
@@ -770,43 +717,9 @@ async def handle_debug_summary(
             result_type="summary",
             succeeded=False,
             public_requested=public_requested,
-            error="debug_summary_config_failed",
+            error=_summary_error_code(exc),
         )
         return
-
-    try:
-        result = await execute_group_summary(
-            bot=bot,
-            group_id=group_id,
-            bot_self_id=str(bot.self_id),
-            user_request=summary_request,
-            config=summary_config,
-            request_trace_id=request_trace_id,
-        )
-    except SummaryBusyError:
-        await _deliver_debug_report(
-            bot=bot,
-            event=event,
-            request_id=request_trace_id,
-            result_type="summary",
-            succeeded=False,
-            public_requested=public_requested,
-            error="summary_busy",
-        )
-        return
-    except CapabilityNotSupportedError:
-        await _deliver_debug_report(
-            bot=bot,
-            event=event,
-            request_id=request_trace_id,
-            result_type="summary",
-            succeeded=False,
-            public_requested=public_requested,
-            error="capability_not_supported",
-        )
-        return
-    except FinishedException:
-        raise
     except Exception as exc:
         logger.error(
             "[KomariDebug] debug summary 执行失败: request_id={} error_type={}",
@@ -824,11 +737,14 @@ async def handle_debug_summary(
         )
         return
 
+    if result.admission_denied:
+        # ADR-0012：准入拒绝终态。受限群零私聊图片、零私聊诊断报告、零群
+        # 回执、零公开摘要，也不伪装成生成技术失败。
+        return
+
     image_delivered = True
     if result.image_base64:
-        image_pages = getattr(result, "image_pages_base64", ()) or (
-            result.image_base64,
-        )
+        image_pages = result.image_pages_base64 or (result.image_base64,)
         for image_page in image_pages:
             page_delivered = await send_private_message(
                 bot,
@@ -847,12 +763,11 @@ async def handle_debug_summary(
         "filter_label": result.filter_label,
         "time_range": result.time_range,
         "image_page_count": str(
-            len(getattr(result, "image_pages_base64", ()))
-            or int(bool(result.image_base64))
+            len(result.image_pages_base64) or int(bool(result.image_base64))
         ),
-        "image_truncated": str(bool(getattr(result, "image_truncated", False))),
+        "image_truncated": str(bool(result.image_truncated)),
     }
-    history_fetch = getattr(result, "history_fetch", None)
+    history_fetch = result.history_fetch
     if history_fetch is not None:
         final_result_info.update(
             {
@@ -879,13 +794,6 @@ async def handle_debug_summary(
 
 debug_notify = on_command(("debug", "notify"), priority=2, block=True)
 
-from komari_bot.plugins.komari_context import KomariContextConfigSchema
-
-_komari_context_config_mgr = get_config_manager(
-    "komari_context",
-    KomariContextConfigSchema,
-)
-
 
 @debug_notify.handle()
 async def handle_debug_notify(
@@ -902,10 +810,8 @@ async def handle_debug_notify(
 
     enabled = arg == "on"
     try:
-        updated = await _komari_context_config_mgr.update_field_async(
-            "error_notify_enabled",
-            enabled,
-        )
+        # 共享上下文配置的唯一写入面在 komari_context 顶层暴露面（ADR-0006）。
+        current = await set_error_notify_enabled(enabled=enabled)
     except Exception as exc:
         logger.error(
             "[KomariDebug] notify 切换失败: error_type={}",
@@ -913,7 +819,6 @@ async def handle_debug_notify(
         )
         await debug_notify.finish("❌ 切换失败\n错误码: notify_toggle_failed")
 
-    current = bool(getattr(updated, "error_notify_enabled", enabled))
     await debug_notify.finish(
         f"✅ 回复失败 SUPERUSER 通知已{'开启' if current else '关闭'}"
     )

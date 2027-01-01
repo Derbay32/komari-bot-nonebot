@@ -1604,6 +1604,146 @@ def test_process_message_gracefully_handles_favorability_read_failure(
     assert failure.reaction_sent is False
 
 
+def _debug_reply_event(
+    reply_message: object,    *,
+    message_id: int = 456,
+    group_id: str = "debug-group-backfill",
+) -> _FakeEvent:
+    """Build a raw inbound group event quoting one message."""
+    reply = Reply.model_construct(
+        time=1,
+        message_type="group",
+        message_id=message_id,
+        real_id=message_id,
+        sender=Sender.model_construct(user_id=42, nickname="引用用户", card=""),
+        message=reply_message,
+    )
+    return _FakeEvent(
+        "看看引用",
+        reply=reply,
+        self_id=669293859,
+        group_id=group_id,
+        message=[],
+    )
+
+
+def test_generate_debug_reply_reports_midflight_admission_denial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """生成阶段被准入撤销时 debug 结果显式标记准入拒绝，不是空正文。"""
+    from tests.group_admission.chat_admission_support import (
+        ScriptedAdjudicate,
+        install_scripted_adjudicate,
+    )
+
+    scripted = ScriptedAdjudicate("restricted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    redis = _FakeRedisForDebug()
+    service = _FakeDshChat(content="不应生成", delta=0, reason="无变化")
+    handler = _build_handler(redis=redis, dsh_chat=service)
+
+    result = asyncio.run(
+        handler.generate_debug_reply(
+            group_id="debug-group-admission",
+            user_id="42",
+            user_nickname="测试用户",
+            content="看看群准入",
+        )
+    )
+
+    assert scripted.calls != []
+    assert result.reply == ""
+    assert result.admission_denied is True
+    assert service.calls == []
+    assert redis.pushed_messages == []
+
+
+def test_generate_debug_reply_backfills_empty_text_quoted_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """无正文引用消息经正式判定触发 get_msg 补取，补取正文进入生成输入。"""
+    redis = _FakeRedisForDebug()
+    service = _FakeDshChat(content="补取后回复", delta=0, reason="无变化")
+    handler = _build_handler(redis=redis, dsh_chat=service)
+    _patch_both_configs(monkeypatch, lambda: _chat_memory_stub())
+
+    event = _debug_reply_event([])
+    bot = _FakeBot(
+        {
+            "time": 1,
+            "message_type": "group",
+            "message_id": 456,
+            "real_id": 456,
+            "sender": {"user_id": 42, "nickname": "引用用户"},
+            "message": [{"type": "text", "data": {"text": "补取出来的正文"}}],
+        }
+    )
+
+    result = asyncio.run(
+        handler.generate_debug_reply(
+            group_id="debug-group-backfill",
+            user_id="42",
+            user_nickname="测试用户",
+            content="看看引用",
+            _bot=cast("Any", bot),
+            event=cast("Any", event),
+        )
+    )
+
+    refetched_context = cast("ReplyContext", service.calls[0]["reply_context"])
+    assert bot.calls == [456]
+    assert refetched_context.text == "补取出来的正文"
+    assert result.reply_to_message_id == "456"
+    assert result.reply == "补取后回复"
+    assert redis.pushed_messages == []
+
+
+def test_generate_debug_reply_backfills_quoted_image_segment_without_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """列表段图片只有 file、没有内联地址时同样触发 get_msg 补取图片。"""
+    redis = _FakeRedisForDebug()
+    service = _FakeDshChat(content="已读取补取图片", delta=0, reason="无变化")
+    handler = _build_handler(redis=redis, dsh_chat=service)
+    _patch_both_configs(monkeypatch, lambda: _chat_memory_stub())
+
+    event = _debug_reply_event([{"type": "image", "data": {"file": "abc.image"}}])
+    bot = _FakeBot(
+        {
+            "time": 1,
+            "message_type": "group",
+            "message_id": 456,
+            "real_id": 456,
+            "sender": {"user_id": 42, "nickname": "引用用户"},
+            "message": [
+                {
+                    "type": "image",
+                    "data": {"url": "https://example.com/backfilled.png"},
+                }
+            ],
+        }
+    )
+
+    result = asyncio.run(
+        handler.generate_debug_reply(
+            group_id="debug-group-backfill",
+            user_id="42",
+            user_nickname="测试用户",
+            content="看看引用图片",
+            _bot=cast("Any", bot),
+            event=cast("Any", event),
+        )
+    )
+
+    refetched_context = cast("ReplyContext", service.calls[0]["reply_context"])
+    assert bot.calls == [456]
+    assert refetched_context.image_sources == ("https://example.com/backfilled.png",)
+    assert refetched_context.image_count == 1
+    assert refetched_context.has_visible_image is True
+    assert result.reply_to_message_id == "456"
+    assert redis.pushed_messages == []
+
+
 def test_generate_debug_reply_refetches_quoted_image_without_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

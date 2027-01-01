@@ -215,6 +215,10 @@ class _DummyContextPlugin:
             global_interaction_trigger_size=20,
         )
 
+    @staticmethod
+    async def set_error_notify_enabled(*, enabled: bool) -> bool:
+        return enabled
+
 
 class _DummyKnowledgePlugin:
     @staticmethod
@@ -304,6 +308,7 @@ class _DummyChatPlugin:
             interaction_history=None,
             request_id=request_trace_id or "test-debug",
             image_failure_summary=None,
+            admission_denied=False,
         )
 
 
@@ -498,6 +503,7 @@ _inject_package_exports(
         "RecentContextStore": RecentContextStore,
         "get_context_config": _DummyContextPlugin.get_context_config,
         "get_context_store": _DummyContextPlugin.get_context_store,
+        "set_error_notify_enabled": _DummyContextPlugin.set_error_notify_enabled,
     },
 )
 _inject_package_exports(

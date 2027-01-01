@@ -775,34 +775,6 @@ class GroupSummaryExecutor:
         )
 
 
-async def execute_group_summary(
-    *,
-    bot: Bot,
-    group_id: str,
-    bot_self_id: str,
-    user_request: str,
-    config: DynamicConfigSchema,
-    requested_count: int | None = None,
-    request_trace_id: str | None = None,
-    history_capability_confirmed: bool = False,
-) -> SummaryExecutionResult:
-    """无状态执行入口：按生产默认为一次请求构造执行器并执行。
-
-    仅供尚未迁移到顶层插件导出面的调用方（``komari_debug``）与既有测试使用；
-    新代码应直接持有 ``GroupSummaryExecutor`` 实例。
-    """
-    return await GroupSummaryExecutor().execute(
-        bot=bot,
-        group_id=group_id,
-        bot_self_id=bot_self_id,
-        user_request=user_request,
-        config=config,
-        requested_count=requested_count,
-        request_trace_id=request_trace_id,
-        history_capability_confirmed=history_capability_confirmed,
-    )
-
-
 __all__ = [
     "EMPTY_HISTORY_TEXT",
     "SUMMARY_TITLE",
@@ -816,5 +788,4 @@ __all__ = [
     "SummaryServiceUnavailableError",
     "SummaryTaskConfigError",
     "denied_summary_result",
-    "execute_group_summary",
 ]

@@ -62,15 +62,10 @@ from komari_bot.plugins.group_admission import (
     AdmissionQualification,
     adjudicate,
 )
-from komari_bot.plugins.komari_context import KomariContextConfigSchema
+from komari_bot.plugins.komari_context import get_context_config
 
 config_manager = config_manager_plugin.get_config_manager(
     "group_history_summary", DynamicConfigSchema
-)
-# 失败通知开关复用 config_manager 唯一注册表里的 komari_context 资源（不建立
-# 平行缓存）；每次通知都读取当前值。
-_context_config_manager = config_manager_plugin.get_config_manager(
-    "komari_context", KomariContextConfigSchema
 )
 
 __all__ = [
@@ -165,11 +160,14 @@ async def execute_group_summary(
     缺省不传 ``config`` 时自行读取本插件动态配置；可选覆写仅供已有配置快照的
     调用方与测试使用。
     """
-    effective_config = (
-        config
-        if config is not None
-        else cast("DynamicConfigSchema", config_manager.get())
-    )
+    effective_config = config
+    if effective_config is None:
+        try:
+            effective_config = cast("DynamicConfigSchema", config_manager.get())
+        except Exception:
+            # 配置不可读等同于预算/历史限制无法冻结：顶层入口只暴露
+            # SummaryTaskConfigError，调用方不需要了解存储细节。
+            raise SummaryTaskConfigError from None
     # 历史能力/平台拉取/图片渲染使用生产默认；群内角色名解析器在这里显式注入
     # （已 require 绑定插件），不依赖历史工具模块的导入顺序。
     executor = GroupSummaryExecutor(name_resolver=get_character_name)
@@ -239,14 +237,11 @@ async def _evaluate_summary_candidate(  # noqa: PLR0911 - 每个停止分支都�
                 result.reason_code,
             )
             return None
-        # 通知开关复用既有 config_manager 的 komari_context 资源；读取失败只
-        # 静默私聊诊断（固定群提示保留，不打印原始异常）。
+        # 通知开关走 komari_context 顶层配置入口（ADR-0006），不建立平行缓存；
+        # 读取失败只静默私聊诊断（固定群提示保留，不打印原始异常）。
         notify_superusers = False
         try:
-            context_config = cast(
-                "KomariContextConfigSchema", _context_config_manager.get()
-            )
-            notify_superusers = bool(context_config.error_notify_enabled)
+            notify_superusers = bool(get_context_config().error_notify_enabled)
         except Exception:
             logger.debug(
                 "[GroupHistorySummary] 失败通知开关读取失败，静默 SUPERUSER 私聊"
