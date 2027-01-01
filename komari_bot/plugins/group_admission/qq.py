@@ -131,8 +131,23 @@ class QQAuthorityAdapter:
     resolve_member: QQMemberResolver | None = None
 
 
-#: One atomic slot: readers observe the previous complete adapter or this one.
-_authority: QQAuthorityAdapter | None = None
+# The single-slot QQ authority holder: readers observe the previous complete
+# adapter or this one, never a half-wired surface.
+@dataclass(slots=True)
+class _QQAuthorityState:
+    """The single-slot QQ authority holder (module-private PluginState).
+
+    One mutable attribute is the whole atomicity: every reader resolves
+    ``_state.adapter`` exactly once, so it observes either the previous whole
+    adapter or the new whole adapter, never a half-wired surface.  Crossing
+    ``importlib.reload`` keeps working because the slot is swapped in place
+    instead of rebinding a module-level name through ``global``.
+    """
+
+    adapter: QQAuthorityAdapter | None = None
+
+
+_state = _QQAuthorityState()
 
 
 def install_qq_authority(adapter: QQAuthorityAdapter) -> None:
@@ -144,14 +159,12 @@ def install_qq_authority(adapter: QQAuthorityAdapter) -> None:
     """
     if not isinstance(adapter, QQAuthorityAdapter):
         raise TypeError("install_qq_authority requires a QQAuthorityAdapter")  # noqa: TRY003
-    global _authority  # noqa: PLW0603
-    _authority = adapter
+    _state.adapter = adapter
 
 
 def clear_qq_authority() -> None:
     """Atomically withdraw every QQ authority; idempotent and fail-closed."""
-    global _authority  # noqa: PLW0603
-    _authority = None
+    _state.adapter = None
 
 
 def _now() -> datetime:
@@ -423,7 +436,7 @@ async def qualify_qq_event(
         return None
     app_id = _qq_app_id(bot)
     values = _event_values(event)
-    authority = _authority
+    authority = _state.adapter
     if app_id is None or values is None or authority is None:
         return None
     group_openid, member_openid, qq_message_id, command = values
@@ -466,6 +479,22 @@ def get_qq_admission_token(state: object) -> QQAdmissionToken | None:
     return token if isinstance(token, QQAdmissionToken) else None
 
 
+def _freshness_holds[ValueT](
+    predicate: Callable[[ValueT], bool],
+    value: ValueT,
+) -> bool:
+    """Run one synchronous freshness predicate; any failure means "not current".
+
+    The predicate belongs to the consuming plugin, so its failure must never
+    escape an effect recheck: an unreadable freshness fact is a rejected
+    effect, not an admitted one.
+    """
+    try:
+        return bool(predicate(value))
+    except Exception:
+        return False
+
+
 async def recheck_qq_effect(
     token: QQAdmissionToken,
     *,
@@ -480,32 +509,40 @@ async def recheck_qq_effect(
     effect is always judged against the policy that is current at the moment of
     the effect (ADR-0012).
     """
-    if effect not in {"business", "binding_challenge", "binding"}:
-        return QQEffectDecision(
-            allowed=False,
-            effect="business",
-            reason_code="invalid_effect",
-            effective_policy_revision=None,
-        )
+
+    # Validation comes first: an unknown effect name must never be coerced into
+    # a real scope, because that would recheck the wrong authority.
+    match effect:
+        case "binding_challenge" | "binding" | "business":
+            scope: QQScope = effect
+        case _:
+            return QQEffectDecision(
+                allowed=False,
+                effect="business",
+                reason_code="invalid_effect",
+                effective_policy_revision=None,
+            )
 
     def reject(reason: str) -> QQEffectDecision:
         return QQEffectDecision(
             allowed=False,
-            effect=effect,
+            effect=scope,
             reason_code=reason,
             effective_policy_revision=_runtime_module._runtime.get_state().effective_revision,
         )
 
-    authority = _authority
+    authority = _state.adapter
     if authority is None:
         return reject("authority_unavailable")
-    if not isinstance(token, QQAdmissionToken) or token.scope != effect:
+    if not isinstance(token, QQAdmissionToken) or token.scope != scope:
         return reject("scope_mismatch")
-    if effect == "binding_challenge":
-        return await _recheck_challenge(authority, token, effect, reject)
-    if effect == "binding":
-        return await _recheck_binding(authority, token, effect, reject)
-    return await _recheck_business(authority, token, effect, reject)
+    match scope:
+        case "binding_challenge":
+            return await _recheck_challenge(authority, token, scope, reject)
+        case "binding":
+            return await _recheck_binding(authority, token, scope, reject)
+        case "business":
+            return await _recheck_business(authority, token, scope, reject)
 
 
 def _policy_decision(effect: QQScope, group_id: int) -> QQEffectDecision:
@@ -600,8 +637,12 @@ async def _recheck_binding(  # noqa: PLR0911 — 每个失败分支都必须显�
         return reject("user_banned")
     # The freshness predicate is synchronous and free, but it must run after the
     # last await: cancelling, resetting or closing the owning coordinator while
-    # the ban authority was in flight still has to reject this effect.
-    if not authority.binding_session_is_current(session):
+    # the ban authority was in flight still has to reject this effect.  The TTL
+    # is re-read at the same point, because the predicate only owns membership
+    # and generation, not the wall clock.
+    if not _freshness_holds(authority.binding_session_is_current, session):
+        return reject("binding_expired")
+    if session.expires_at <= _now():
         return reject("binding_expired")
     return _policy_decision(effect, session.group_id)
 
@@ -613,7 +654,7 @@ async def _recheck_challenge(
     reject: Callable[[str], QQEffectDecision],
 ) -> QQEffectDecision:
     """One pass: local claim freshness, one group read, freshness again."""
-    if not authority.claim_is_current(token):
+    if not _freshness_holds(authority.claim_is_current, token):
         return reject("challenge_unavailable")
     claim = token.claim
     if claim is None or claim.expires_at <= _now():
@@ -626,7 +667,14 @@ async def _recheck_challenge(
     if not resolver_ok:
         return reject("group_unavailable")
     revision = _runtime_module._runtime.get_state().effective_revision
-    if revision is None or not authority.claim_is_current(token):
+    # Both facts are re-read after the group await: the freshness predicate can
+    # only speak about membership and generation, so the TTL is checked here as
+    # well, before the final synchronous policy decision.
+    if (
+        revision is None
+        or not _freshness_holds(authority.claim_is_current, token)
+        or claim.expires_at <= _now()
+    ):
         return reject("challenge_expired")
     if group_id is not None:
         # A group mapped after the challenge was minted is judged by its current

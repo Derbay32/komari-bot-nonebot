@@ -1,4 +1,4 @@
-# ruff: noqa: N806,TRY003,TRY301
+# ruff: noqa: TRY003,TRY301
 
 """Canonical persistence for character bindings.
 
@@ -44,10 +44,6 @@ _GROUPS = CharacterBindingGroupRow.__table__
 _MEMBERS = CharacterBindingMemberRow.__table__
 
 
-def _binding_errors() -> tuple[type[RuntimeError], type[RuntimeError]]:
-    return BindingConflictError, BindingPersistenceError
-
-
 def new_session() -> AsyncSession:
     """Open the canonical nonebot-plugin-orm shared session.
 
@@ -81,7 +77,6 @@ class BindingTransaction:
     ) -> None:
         """Create or update a member binding without committing the session."""
 
-        BindingConflictError, BindingPersistenceError = _binding_errors()
         try:
             normalized_name = validate_character_name(character_name)
             name_key = character_name_key(normalized_name)
@@ -169,7 +164,6 @@ class BindingTransaction:
     ) -> None:
         """Rename a member in the caller's transaction."""
 
-        BindingConflictError, BindingPersistenceError = _binding_errors()
         try:
             normalized_name = validate_character_name(character_name)
             await lock_group_scope(
@@ -223,7 +217,6 @@ class BindingTransaction:
     ) -> bool:
         """Clear only the display name, preserving canonical identity."""
 
-        _, BindingPersistenceError = _binding_errors()
         try:
             await lock_group_scope(
                 self._session,
@@ -262,7 +255,6 @@ class BindingTransaction:
         不会与持锁写事务形成跨 session 自锁。
         """
 
-        _, BindingPersistenceError = _binding_errors()
         try:
             if lock:
                 await lock_group_scope(
@@ -301,7 +293,6 @@ class BindingTransaction:
         ``lock=False`` 仅供准入只读解析使用：不加组锁，只读取已提交行。
         """
 
-        _, BindingPersistenceError = _binding_errors()
         try:
             if lock:
                 await lock_group_scope(
@@ -347,7 +338,6 @@ class BindingTransaction:
         ``lock=False`` 仅供准入只读解析使用：不加组锁，只读取已提交行。
         """
 
-        _, BindingPersistenceError = _binding_errors()
         try:
             if lock:
                 await lock_group_scope(
@@ -407,10 +397,8 @@ class BindingTransaction:
             )
         ).mappings().one_or_none()
         if by_id is not None and by_id["group_openid"] != group_openid:
-            BindingConflictError, _ = _binding_errors()
             raise BindingConflictError("group_id 已关联其他官方群身份")
         if by_openid is not None and by_openid["group_id"] != group_id:
-            BindingConflictError, _ = _binding_errors()
             raise BindingConflictError("group_openid 已关联其他 OneBot 群")
         if by_id is None and by_openid is None:
             await self._session.execute(
@@ -423,7 +411,6 @@ class BindingTransaction:
             await self._session.flush()
             return
         if by_id is None or by_openid is None:
-            _, BindingPersistenceError = _binding_errors()
             raise BindingPersistenceError("群身份关联不完整")
 
     async def _load_member(

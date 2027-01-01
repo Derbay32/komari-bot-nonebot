@@ -605,3 +605,75 @@ async def test_new_draft_after_reset_gets_a_fresh_absolute_ttl(
                 assert view.expires_at == clock() + timedelta(minutes=10)
         finally:
             await _cleanup(engine, current)
+
+
+class _GatedPublish:
+    """Delegate every manager read; gate only the snapshot publish.
+
+    生产 ``_publish`` 是 confirm 提交之后、成功回复构造之前唯一的 ``await``。
+    在这里插入一次代次推进，就能命中“提交已落库、回复尚未构造”的真实窗口。
+    """
+
+    def __init__(self, manager: Any, started: Any, release: Any) -> None:
+        self._manager = manager
+        self._started = started
+        self._release = release
+
+    def get_qq_character_name(self, **kwargs: Any) -> Any:
+        return self._manager.get_qq_character_name(**kwargs)
+
+    async def get_legacy_character_name(self, user_id: str) -> Any:
+        return await self._manager.get_legacy_character_name(user_id)
+
+    async def refresh_snapshot(self) -> None:
+        self._started.set()
+        await self._release.wait()
+        await self._manager.refresh_snapshot()
+
+
+async def test_confirm_returns_no_reply_when_reset_during_publish(
+    binding_manager: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """提交后的发布等待期间推进代次：不得返回成功回复，也不得残留待发送回复。"""
+    import asyncio
+
+    require_postgres()
+    current = reset_scope("publish")
+    started = asyncio.Event()
+    release = asyncio.Event()
+    async for engine, factory in create_engine_and_factory():
+        try:
+            async with open_workflow_window(
+                monkeypatch,
+                clock=_frozen_clock(),
+                factory=factory,
+                manager=_GatedPublish(binding_manager, started, release),
+                groups={(current.app_id, current.group_openid): current.group_id},
+                members={current.member_openid: current.member_qq},
+            ) as window:
+                token = _business_token(current, qq_message_id="reset-publish-1")
+                session_code = await _drive_to_confirm(
+                    window, current, token=token, prefix="reset-publish"
+                )
+                task = window.track(
+                    window.workflow.handle_event(
+                        _event(current, f"/bind confirm {session_code}", "rp-3"),
+                        token,
+                    )
+                )
+                await asyncio.wait_for(started.wait(), timeout=5)
+                window.workflow.reset_generation()
+                release.set()
+                reply = await task
+
+                assert reply is None, "发布等待期间推进代次不得返回成功回复"
+                assert not window.workflow._completed_replies, (
+                    "失效后不得留下待发送的已完成回复"
+                )
+                assert await _member_name(factory, current) == _NAME, (
+                    "已提交的 PostgreSQL 写入不得因代次推进被回滚"
+                )
+        finally:
+            release.set()
+            await _cleanup(engine, current)

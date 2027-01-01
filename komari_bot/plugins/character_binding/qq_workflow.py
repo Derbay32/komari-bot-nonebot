@@ -158,11 +158,17 @@ class WizardButton:
 
 @dataclass(frozen=True, slots=True)
 class WizardReply:
-    """一条待发送的可见回复。"""
+    """一条待发送的可见回复。
+
+    ``connection_generation`` 是生成这条回复时的连接代次。代次推进（重连或
+    close）后，即使是同一次入站产生的回复也必须被 ``authorize_send`` 立即
+    拒绝，不能只依赖已被清空的完成表。
+    """
 
     body: str
     keyboard: tuple[tuple[WizardButton, ...], ...]
     reply_to_message_id: str | None
+    connection_generation: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +286,16 @@ def _conflict_text(error: BindingConflictError) -> str:
     return IDENTITY_UNCONFIRMED
 
 
+def _rejected_effect(effect: EffectScope, reason_code: str) -> QQEffectDecision:
+    """One fail-closed workflow-level rejection of an already-named effect."""
+    return QQEffectDecision(
+        allowed=False,
+        effect=effect,
+        reason_code=reason_code,
+        effective_policy_revision=None,
+    )
+
+
 class QQBindingWorkflow:
     """拥有一个连接代次的 QQ 绑定挑战、草稿会话与最终事务边界。"""
 
@@ -289,8 +305,8 @@ class QQBindingWorkflow:
         collectors: Sequence[ReplyEvidenceCollector] = (),
         group_resolver: GroupResolver,
         clock: Clock,
+        ban_checker: BanChecker,
         member_resolver: MemberResolver | None = None,
-        ban_checker: BanChecker | None = None,
         session_factory: SessionFactory = new_session,
         manager: CharacterBindingManager | None = None,
         legacy_loader: Callable[[str], Awaitable[str | None]] | None = None,
@@ -315,9 +331,9 @@ class QQBindingWorkflow:
 
         # 初始认领 / 已核验会话
         self._counter = 0
-        self._records: dict[tuple[str, str, str], _BindingRecord] = {}
+        self._records: dict[WizardScope, _BindingRecord] = {}
         self._claims: dict[str, _BindingRecord] = {}
-        self._locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+        self._locks: dict[WizardScope, asyncio.Lock] = {}
 
         # 向导草稿
         self._sessions: dict[WizardScope, _Session] = {}
@@ -337,14 +353,18 @@ class QQBindingWorkflow:
             raise ValueError("clock must return a timezone-aware datetime")  # noqa: TRY003
         return value.astimezone(UTC)
 
-    def _key(self, request: QQInitialBindRequest) -> tuple[str, str, str]:
-        return (request.app_id, request.group_openid, request.member_openid)
+    def _request_scope(self, request: QQInitialBindRequest) -> WizardScope:
+        return WizardScope(
+            app_id=request.app_id,
+            group_openid=request.group_openid,
+            member_openid=request.member_openid,
+        )
 
-    def _lock_for(self, key: tuple[str, str, str]) -> asyncio.Lock:
-        lock = self._locks.get(key)
+    def _lock_for(self, scope: WizardScope) -> asyncio.Lock:
+        lock = self._locks.get(scope)
         if lock is None:
             lock = asyncio.Lock()
-            self._locks[key] = lock
+            self._locks[scope] = lock
         return lock
 
     def _record_current(self, record: _BindingRecord) -> bool:
@@ -362,9 +382,6 @@ class QQBindingWorkflow:
         if self._active:
             return
         ban_checker = self._ban_checker
-        if ban_checker is None:
-            # A missing ban authority is a wiring error, not a fail-open mode.
-            raise ValueError("ban_checker is required")  # noqa: TRY003
         self._active = True
         set_runtime_collectors(self._collectors)
         install_qq_authority(
@@ -424,8 +441,8 @@ class QQBindingWorkflow:
             or not request.qq_message_id
         ):
             return None
-        key = self._key(request)
-        async with self._lock_for(key):
+        scope = self._request_scope(request)
+        async with self._lock_for(scope):
             if not self._active or generation != self._generation:
                 return None
             # One authority read, inside the lock: the lock is the last step
@@ -438,7 +455,7 @@ class QQBindingWorkflow:
             return self._claim_initial_bind_locked(
                 request=request,
                 collector=collector,
-                key=key,
+                scope=scope,
                 generation=generation,
             )
 
@@ -470,10 +487,10 @@ class QQBindingWorkflow:
         *,
         request: QQInitialBindRequest,
         collector: ReplyEvidenceCollector,
-        key: tuple[str, str, str],
+        scope: WizardScope,
         generation: int,
     ) -> QQBindClaim | None:
-        existing = self._records.get(key)
+        existing = self._records.get(scope)
         if existing is not None and self._record_current(existing):
             return QQBindClaim(
                 session_code=existing.claim.session_code,
@@ -486,7 +503,7 @@ class QQBindingWorkflow:
                 is_new=False,
             )
         if existing is not None:
-            self._records.pop(key, None)
+            self._records.pop(scope, None)
             self._claims.pop(existing.claim.session_code, None)
             collector.cancel_session(existing.claim.session_code)
 
@@ -499,7 +516,7 @@ class QQBindingWorkflow:
             member_openid=request.member_openid,
             qq_message_id=request.qq_message_id,
             connection_generation=generation,
-            expires_at=self._now() + timedelta(minutes=10),
+            expires_at=self._now() + SESSION_TTL,
             is_new=True,
         )
         collector.open_session(
@@ -510,7 +527,7 @@ class QQBindingWorkflow:
             qq_message_id=request.qq_message_id,
         )
         record = _BindingRecord(request=request, claim=claim, collector=collector)
-        self._records[key] = record
+        self._records[scope] = record
         self._claims[claim.session_code] = record
         return claim
 
@@ -555,7 +572,12 @@ class QQBindingWorkflow:
         member_openid: str,
     ) -> QQVerifiedBindingSession | None:
         """Return the accepted evidence-backed session for one identity."""
-        record = self._records.get((app_id, group_openid, member_openid))
+        scope = WizardScope(
+            app_id=app_id,
+            group_openid=group_openid,
+            member_openid=member_openid,
+        )
+        record = self._records.get(scope)
         if record is None or record.verified is None or not self._record_current(record):
             return None
         return record.verified
@@ -692,25 +714,28 @@ class QQBindingWorkflow:
     ) -> QQEffectDecision:
         """Delegate one effect recheck to the shared admission authority.
 
-        The workflow only contributes liveness: while it is closed nothing may be
+        The workflow only contributes liveness: while it is closed, or in a new
+        connection generation than the one that started the call, nothing may be
         admitted.  Claim/session freshness is part of the atomic adapter, so this
         is a single pass, not a local pre-check followed by the same check again
         inside ``group_admission``.
         """
-        scope: EffectScope
         match effect:
             case "business" | "binding_challenge" | "binding":
-                scope = effect
+                scope: EffectScope = effect
             case _:
-                scope = "business"
+                # An unknown effect must never be coerced into a real scope.
+                return _rejected_effect("business", "invalid_effect")
+        generation = self._generation
         if not self._active:
-            return QQEffectDecision(
-                allowed=False,
-                effect=scope,
-                reason_code="workflow_closed",
-                effective_policy_revision=None,
+            return _rejected_effect(scope, "workflow_closed")
+        decision = await recheck_qq_effect(token, effect=scope)
+        if not self._is_generation_current(generation):
+            return _rejected_effect(
+                scope,
+                "workflow_closed" if not self._active else "workflow_generation_changed",
             )
-        return await recheck_qq_effect(token, effect=scope)
+        return decision
 
     async def _recheck(self, token: QQAdmissionToken) -> bool:
         try:
@@ -723,6 +748,7 @@ class QQBindingWorkflow:
 
     def _build(
         self,
+        generation: int,
         event: GroupAtMessageCreateEvent,
         body: str,
         keyboard: Sequence[Sequence[WizardButton]] = (),
@@ -731,10 +757,12 @@ class QQBindingWorkflow:
             body=body,
             keyboard=tuple(tuple(row) for row in keyboard),
             reply_to_message_id=event.id,
+            connection_generation=generation,
         )
 
     async def _reply(
         self,
+        generation: int,
         token: QQAdmissionToken,
         event: GroupAtMessageCreateEvent,
         body: str,
@@ -742,7 +770,9 @@ class QQBindingWorkflow:
     ) -> WizardReply | None:
         if not await self._recheck(token):
             return None
-        return self._build(event, body, keyboard)
+        if not self._is_generation_current(generation):
+            return None
+        return self._build(generation, event, body, keyboard)
 
     def _new_code(self) -> str:
         for _attempt in range(8):
@@ -769,7 +799,7 @@ class QQBindingWorkflow:
         record = self._claims.pop(session_code, None)
         if record is None:
             return
-        self._records.pop(self._key(record.request), None)
+        self._records.pop(self._request_scope(record.request), None)
         record.collector.cancel_session(record.claim.session_code)
 
     def _drop(self, session: _Session) -> None:
@@ -884,14 +914,24 @@ class QQBindingWorkflow:
 
         任何 canonical 读取（await）都发生在重审之前，重审之后的 active/
         generation 为同步检查，确保读取或重审等待期间的封禁/撤销/close 不漏检。
+        回复自带生成代次：代次推进后，``_completed_replies`` 已被清空也不会
+        跳过复核就放行，而是立即拒绝。
         """
-        generation = self._generation
-        completed = self._completed_reply_for(reply)
-        if completed is not None and not await self._canonical_matches(completed):
+        if not self._reply_is_current(reply):
             return False
+        completed = self._completed_reply_for(reply)
+        if completed is not None:
+            if not await self._canonical_matches(completed):
+                return False
+            if not self._reply_is_current(reply):
+                return False
         if not await self._recheck(token):
             return False
-        return self._active and generation == self._generation
+        return self._reply_is_current(reply)
+
+    def _reply_is_current(self, reply: WizardReply) -> bool:
+        """One reply may only be sent by the generation and liveness that built it."""
+        return self._is_generation_current(reply.connection_generation)
 
     def _completed_reply_for(self, reply: WizardReply) -> _CompletedReply | None:
         for candidate, completed in self._completed_replies:
@@ -945,6 +985,26 @@ class QQBindingWorkflow:
             return False
         return session.expires_at > self._now()
 
+    def _is_generation_current(self, generation: int) -> bool:
+        """True only while this workflow is live in the generation it captured.
+
+        Every handler captures ``self._generation`` at ``handle_event`` entry and
+        re-checks it after each ``await``: a concurrent ``reset_generation()`` or
+        ``close()`` must never let the continuation mutate draft state or return
+        a reply that belongs to a dead generation.
+        """
+        return self._active and generation == self._generation
+
+    def _is_confirm_current(
+        self,
+        snapshot: _ConfirmSnapshot,
+        generation: int,
+    ) -> bool:
+        """Liveness for one in-flight confirm: same event generation, same draft."""
+        return self._is_generation_current(generation) and self._session_still_current(
+            snapshot
+        )
+
     # ---- 事件入口 ----
 
     async def handle_event(  # noqa: PLR0911
@@ -967,6 +1027,9 @@ class QQBindingWorkflow:
         command_text = bind_command_text(content)
         if command_text is None:
             return None
+        # The whole event belongs to one connection generation: every handler
+        # below re-checks it after each await before touching draft state.
+        generation = self._generation
         self._prune()
         seen_key = (
             token.app_id,
@@ -984,32 +1047,36 @@ class QQBindingWorkflow:
         )
         verb, remainder = self._split_command(command_text)
         if verb == "":
-            return await self._handle_bind(token, event, scope)
+            return await self._handle_bind(generation, token, event, scope)
         if verb == "name":
             session_code, name_text = self._split_name_argument(remainder)
             if not session_code or name_text is None:
-                return await self._reply(token, event, BAD_COMMAND)
-            return await self._handle_name(token, event, scope, session_code, name_text)
+                return await self._reply(generation, token, event, BAD_COMMAND)
+            return await self._handle_name(
+                generation, token, event, scope, session_code, name_text
+            )
         if verb == "reuse":
             session_code = self._first_token(remainder)
             if not session_code:
-                return await self._reply(token, event, BAD_COMMAND)
-            return await self._handle_reuse(token, event, scope, session_code)
+                return await self._reply(generation, token, event, BAD_COMMAND)
+            return await self._handle_reuse(generation, token, event, scope, session_code)
         if verb == "confirm":
             session_code = self._first_token(remainder)
             if not session_code:
-                return await self._reply(token, event, BAD_COMMAND)
-            return await self._handle_confirm(token, event, scope, session_code)
+                return await self._reply(generation, token, event, BAD_COMMAND)
+            return await self._handle_confirm(
+                generation, token, event, scope, session_code
+            )
         if verb == "cancel":
             session_code = self._first_token(remainder)
             if not session_code:
-                return await self._reply(token, event, BAD_COMMAND)
-            return await self._handle_cancel(token, event, scope, session_code)
+                return await self._reply(generation, token, event, BAD_COMMAND)
+            return await self._handle_cancel(generation, token, event, scope, session_code)
         if verb == "rename":
-            return await self._handle_rename(token, event, scope)
+            return await self._handle_rename(generation, token, event, scope)
         if verb == "unbind":
-            return await self._handle_unbind(token, event, scope)
-        return await self._reply(token, event, BAD_COMMAND)
+            return await self._handle_unbind(generation, token, event, scope)
+        return await self._reply(generation, token, event, BAD_COMMAND)
 
     # ---- 命令解析 ----
 
@@ -1070,6 +1137,7 @@ class QQBindingWorkflow:
 
     async def _handle_bind(
         self,
+        generation: int,
         token: QQAdmissionToken,
         event: GroupAtMessageCreateEvent,
         scope: WizardScope,
@@ -1084,8 +1152,11 @@ class QQBindingWorkflow:
             existing = None
         if existing is not None and existing.completed:
             canonical = await self._read_canonical(scope)
+            if not self._is_generation_current(generation):
+                return None
             if canonical is not None:
                 return await self._reply(
+                    generation,
                     token,
                     event,
                     EXISTING_BINDING.format(name=_escape_name(canonical)),
@@ -1098,28 +1169,36 @@ class QQBindingWorkflow:
                 )
             existing = None
         if existing is not None:
-            return await self._advance_or_repeat(existing, token, event)
+            return await self._advance_or_repeat(generation, existing, token, event)
         identity = self._verified_identity(token)
         if identity is None:
-            return await self._start_challenge(token, event, scope)
-        return await self._start_verified(token, event, scope, identity)
+            return await self._start_challenge(generation, token, event, scope)
+        return await self._start_verified(generation, token, event, scope, identity)
 
-    async def _advance_or_repeat(
+    async def _advance_or_repeat(  # noqa: PLR0911
         self,
+        generation: int,
         session: _Session,
         token: QQAdmissionToken,
         event: GroupAtMessageCreateEvent,
     ) -> WizardReply | None:
         if session.step == "challenge_pending":
             verified = await self._resolve_evidence(session.scope)
+            if not self._is_generation_current(generation):
+                return None
             if verified is not None and verified.session_code == session.session_code:
                 if not await self._recheck(token):
                     return None
-                return await self._advance_after_evidence(session, event, verified)
+                if not self._is_generation_current(generation):
+                    return None
+                return await self._advance_after_evidence(
+                    generation, session, event, verified
+                )
             if session.challenge_mode == "business":
-                return await self._reply(token, event, NOT_READY)
+                return await self._reply(generation, token, event, NOT_READY)
             return None
         return await self._reply(
+            generation,
             token,
             event,
             self._step_body(session),
@@ -1128,16 +1207,20 @@ class QQBindingWorkflow:
 
     async def _advance_after_evidence(
         self,
+        generation: int,
         session: _Session,
         event: GroupAtMessageCreateEvent,
         verified: QQVerifiedBindingSession,
-    ) -> WizardReply:
+    ) -> WizardReply | None:
         session.expected_group_id = verified.group_id
         session.expected_member_qq = verified.member_qq
         if session.operation == "bind":
             canonical = await self._read_canonical(session.scope)
+            if not self._is_generation_current(generation):
+                return None
             if canonical is not None:
                 return self._build(
+                    generation,
                     event,
                     EXISTING_BINDING.format(name=_escape_name(canonical)),
                     (
@@ -1148,19 +1231,23 @@ class QQBindingWorkflow:
                     ),
                 )
             legacy = await self._legacy_candidate(verified.member_qq)
+            if not self._is_generation_current(generation):
+                return None
             if legacy is not None:
                 session.previous_name = legacy
                 session.step = "legacy_choice"
                 return self._build(
+                    generation,
                     event,
                     LEGACY_CHOICE.format(name=_escape_name(legacy)),
                     self._step_keyboard(session),
                 )
         session.step = "name_input"
-        return self._build(event, NAME_INPUT, self._step_keyboard(session))
+        return self._build(generation, event, NAME_INPUT, self._step_keyboard(session))
 
     async def _start_challenge(  # noqa: PLR0911
         self,
+        generation: int,
         token: QQAdmissionToken,
         event: GroupAtMessageCreateEvent,
         scope: WizardScope,
@@ -1171,6 +1258,8 @@ class QQBindingWorkflow:
                 return None
             if not await self._recheck(token):
                 return None
+            if not self._is_generation_current(generation):
+                return None
             session = _Session(
                 session_code=claim.session_code,
                 scope=scope,
@@ -1178,17 +1267,20 @@ class QQBindingWorkflow:
                 step="challenge_pending",
                 created_at=self._now(),
                 expires_at=claim.expires_at,
-                connection_generation=self._generation,
+                connection_generation=generation,
                 challenge_sent=True,
                 challenge_mode="unmapped",
             )
             self._store(session)
             return self._build(
+                generation,
                 event,
                 CHALLENGE_BODY.format(session=session.session_code),
                 self._step_keyboard(session),
             )
         if not await self._recheck(token):
+            return None
+        if not self._is_generation_current(generation):
             return None
         request = QQInitialBindRequest(
             app_id=scope.app_id,
@@ -1201,6 +1293,8 @@ class QQBindingWorkflow:
             claimed = await self.claim_initial_bind(request)
         except Exception:
             return None
+        if not self._is_generation_current(generation):
+            return None
         if claimed is None:
             return None
         session = _Session(
@@ -1210,12 +1304,13 @@ class QQBindingWorkflow:
             step="challenge_pending",
             created_at=self._now(),
             expires_at=claimed.expires_at,
-            connection_generation=self._generation,
+            connection_generation=generation,
             challenge_sent=True,
             challenge_mode="business",
         )
         self._store(session)
         return self._build(
+            generation,
             event,
             CHALLENGE_BODY.format(session=session.session_code),
             self._step_keyboard(session),
@@ -1223,6 +1318,7 @@ class QQBindingWorkflow:
 
     async def _start_verified(
         self,
+        generation: int,
         token: QQAdmissionToken,
         event: GroupAtMessageCreateEvent,
         scope: WizardScope,
@@ -1230,9 +1326,14 @@ class QQBindingWorkflow:
     ) -> WizardReply | None:
         if not await self._recheck(token):
             return None
+        if not self._is_generation_current(generation):
+            return None
         canonical = await self._read_canonical(scope)
+        if not self._is_generation_current(generation):
+            return None
         if canonical is not None:
             return self._build(
+                generation,
                 event,
                 EXISTING_BINDING.format(name=_escape_name(canonical)),
                 (
@@ -1250,6 +1351,8 @@ class QQBindingWorkflow:
             session_code = self._new_code()
             expires_at = self._now() + SESSION_TTL
         legacy = await self._legacy_candidate(identity[1])
+        if not self._is_generation_current(generation):
+            return None
         session = _Session(
             session_code=session_code,
             scope=scope,
@@ -1257,13 +1360,14 @@ class QQBindingWorkflow:
             step="legacy_choice" if legacy is not None else "name_input",
             created_at=self._now(),
             expires_at=expires_at,
-            connection_generation=self._generation,
+            connection_generation=generation,
             previous_name=legacy,
             expected_group_id=identity[0],
             expected_member_qq=identity[1],
         )
         self._store(session)
         return self._build(
+            generation,
             event,
             self._step_body(session),
             self._step_keyboard(session),
@@ -1273,6 +1377,7 @@ class QQBindingWorkflow:
 
     async def _handle_name(  # noqa: PLR0911
         self,
+        generation: int,
         token: QQAdmissionToken,
         event: GroupAtMessageCreateEvent,
         scope: WizardScope,
@@ -1281,11 +1386,11 @@ class QQBindingWorkflow:
     ) -> WizardReply | None:
         session = await self._locate(session_code, scope)
         if isinstance(session, str):
-            return await self._reply(token, event, session)
+            return await self._reply(generation, token, event, session)
         if session.completed:
-            return await self._reply(token, event, EXPIRED)
+            return await self._reply(generation, token, event, EXPIRED)
         if session.step not in _NAME_STEPS or session.operation == "unbind":
-            return await self._reply(token, event, WRONG_STEP)
+            return await self._reply(generation, token, event, WRONG_STEP)
         try:
             normalized = validate_character_name(name_text)
         except CharacterNameValidationError as validation_error:
@@ -1294,19 +1399,24 @@ class QQBindingWorkflow:
                 if "控制字符" in str(validation_error)
                 else NAME_FORMAT_ERROR
             )
-            return await self._reply(token, event, text)
+            return await self._reply(generation, token, event, text)
         if session.operation == "rename":
             current = await self._read_canonical(scope)
+            if not self._is_generation_current(generation):
+                return None
             if current is None:
-                return await self._reply(token, event, NO_CHARACTER_NAME)
+                return await self._reply(generation, token, event, NO_CHARACTER_NAME)
             session.previous_name = current
         if not await self._recheck(token):
+            return None
+        if not self._is_generation_current(generation):
             return None
         session.character_name = normalized
         session.step = (
             "rename_confirm" if session.operation == "rename" else "binding_confirm"
         )
         return self._build(
+            generation,
             event,
             self._step_body(session),
             self._step_keyboard(session),
@@ -1316,6 +1426,7 @@ class QQBindingWorkflow:
 
     async def _handle_reuse(  # noqa: PLR0911
         self,
+        generation: int,
         token: QQAdmissionToken,
         event: GroupAtMessageCreateEvent,
         scope: WizardScope,
@@ -1323,30 +1434,35 @@ class QQBindingWorkflow:
     ) -> WizardReply | None:
         session = await self._locate(session_code, scope)
         if isinstance(session, str):
-            return await self._reply(token, event, session)
+            return await self._reply(generation, token, event, session)
         if session.completed:
-            return await self._reply(token, event, EXPIRED)
+            return await self._reply(generation, token, event, EXPIRED)
         if session.operation != "bind" or session.step not in {
             "legacy_choice",
             "name_input",
         }:
-            return await self._reply(token, event, WRONG_STEP)
+            return await self._reply(generation, token, event, WRONG_STEP)
         candidate = session.previous_name
         if candidate is None:
             member_qq = session.expected_member_qq or token.member_qq
             candidate = await self._legacy_candidate(member_qq)
+            if not self._is_generation_current(generation):
+                return None
         if candidate is None:
-            return await self._reply(token, event, NO_LEGACY)
+            return await self._reply(generation, token, event, NO_LEGACY)
         try:
             normalized = validate_character_name(candidate)
         except CharacterNameValidationError:
-            return await self._reply(token, event, NO_LEGACY)
+            return await self._reply(generation, token, event, NO_LEGACY)
         if not await self._recheck(token):
+            return None
+        if not self._is_generation_current(generation):
             return None
         session.previous_name = candidate
         session.character_name = normalized
         session.step = "binding_confirm"
         return self._build(
+            generation,
             event,
             self._step_body(session),
             self._step_keyboard(session),
@@ -1356,6 +1472,7 @@ class QQBindingWorkflow:
 
     async def _handle_confirm(  # noqa: PLR0911
         self,
+        generation: int,
         token: QQAdmissionToken,
         event: GroupAtMessageCreateEvent,
         scope: WizardScope,
@@ -1363,12 +1480,14 @@ class QQBindingWorkflow:
     ) -> WizardReply | None:
         session = await self._locate(session_code, scope)
         if isinstance(session, str):
-            return await self._reply(token, event, session)
+            return await self._reply(generation, token, event, session)
         if session.completed:
-            return await self._reply(token, event, ALREADY_COMPLETED)
+            return await self._reply(generation, token, event, ALREADY_COMPLETED)
         if session.step not in _CONFIRM_STEPS:
-            return await self._reply(token, event, WRONG_STEP)
+            return await self._reply(generation, token, event, WRONG_STEP)
         if not await self._recheck(token):
+            return None
+        if not self._is_generation_current(generation):
             return None
         snapshot = _ConfirmSnapshot(
             scope=session.scope,
@@ -1381,24 +1500,21 @@ class QQBindingWorkflow:
             expires_at=session.expires_at,
             connection_generation=session.connection_generation,
         )
-        generation = self._generation
         committed, text = await self._commit(snapshot, token, generation)
         if not committed:
             if text is None:
                 return None
-            return self._build(event, text, self._step_keyboard(session))
-        if (
-            self._active
-            and generation == self._generation
-            and snapshot.connection_generation == self._generation
-            and self._sessions.get(snapshot.scope) is session
-        ):
+            return self._build(generation, event, text, self._step_keyboard(session))
+        if self._is_confirm_current(snapshot, generation):
             session.character_name = snapshot.character_name
             session.previous_name = snapshot.previous_name
             session.completed = True
             session.step = "completed"
         await self._publish()
+        if not self._is_generation_current(generation):
+            return None
         reply = self._build(
+            generation,
             event,
             self._success_body_for(snapshot.operation, snapshot.character_name),
         )
@@ -1422,11 +1538,7 @@ class QQBindingWorkflow:
         generation: int,
     ) -> tuple[bool, str | None]:
         """Run one atomic confirm; the entry and the lock both re-check the generation."""
-        if (
-            not self._active
-            or generation != self._generation
-            or snapshot.connection_generation != self._generation
-        ):
+        if not self._is_confirm_current(snapshot, generation):
             return (False, None)
         session_db = self._session_factory()
         try:
@@ -1440,11 +1552,7 @@ class QQBindingWorkflow:
                 return (False, IDENTITY_UNCONFIRMED)
             except Exception:
                 return (False, IDENTITY_UNCONFIRMED)
-            if (
-                not self._active
-                or generation != self._generation
-                or snapshot.connection_generation != self._generation
-            ):
+            if not self._is_confirm_current(snapshot, generation):
                 return (False, None)
             if not await self._recheck(token):
                 return (False, None)
@@ -1490,10 +1598,7 @@ class QQBindingWorkflow:
         if not await self._recheck(token):
             return False
         return (
-            self._active
-            and generation == self._generation
-            and snapshot.connection_generation == self._generation
-            and self._session_still_current(snapshot)
+            self._is_confirm_current(snapshot, generation)
             and snapshot.expires_at > self._now()
         )
 
@@ -1597,6 +1702,7 @@ class QQBindingWorkflow:
 
     async def _handle_cancel(
         self,
+        generation: int,
         token: QQAdmissionToken,
         event: GroupAtMessageCreateEvent,
         scope: WizardScope,
@@ -1604,14 +1710,15 @@ class QQBindingWorkflow:
     ) -> WizardReply | None:
         session = await self._locate(session_code, scope)
         if isinstance(session, str):
-            return await self._reply(token, event, session)
+            return await self._reply(generation, token, event, session)
         self._drop(session)
-        return await self._reply(token, event, CANCELLED)
+        return await self._reply(generation, token, event, CANCELLED)
 
     # ---- /bind rename 与 /bind unbind ----
 
     async def _handle_rename(
         self,
+        generation: int,
         token: QQAdmissionToken,
         event: GroupAtMessageCreateEvent,
         scope: WizardScope,
@@ -1621,11 +1728,15 @@ class QQBindingWorkflow:
             if existing.expires_at <= self._now():
                 self._drop(existing)
             else:
-                return await self._reply(token, event, WRONG_STEP)
+                return await self._reply(generation, token, event, WRONG_STEP)
         canonical = await self._read_canonical(scope)
+        if not self._is_generation_current(generation):
+            return None
         if canonical is None:
-            return await self._reply(token, event, NO_CHARACTER_NAME)
+            return await self._reply(generation, token, event, NO_CHARACTER_NAME)
         if not await self._recheck(token):
+            return None
+        if not self._is_generation_current(generation):
             return None
         session = _Session(
             session_code=self._new_code(),
@@ -1634,11 +1745,12 @@ class QQBindingWorkflow:
             step="name_input",
             created_at=self._now(),
             expires_at=self._now() + SESSION_TTL,
-            connection_generation=self._generation,
+            connection_generation=generation,
             previous_name=canonical,
         )
         self._store(session)
         return self._build(
+            generation,
             event,
             self._step_body(session),
             self._step_keyboard(session),
@@ -1646,6 +1758,7 @@ class QQBindingWorkflow:
 
     async def _handle_unbind(
         self,
+        generation: int,
         token: QQAdmissionToken,
         event: GroupAtMessageCreateEvent,
         scope: WizardScope,
@@ -1655,11 +1768,15 @@ class QQBindingWorkflow:
             if existing.expires_at <= self._now():
                 self._drop(existing)
             else:
-                return await self._reply(token, event, WRONG_STEP)
+                return await self._reply(generation, token, event, WRONG_STEP)
         canonical = await self._read_canonical(scope)
+        if not self._is_generation_current(generation):
+            return None
         if canonical is None:
-            return await self._reply(token, event, NO_CHARACTER_NAME)
+            return await self._reply(generation, token, event, NO_CHARACTER_NAME)
         if not await self._recheck(token):
+            return None
+        if not self._is_generation_current(generation):
             return None
         session = _Session(
             session_code=self._new_code(),
@@ -1668,11 +1785,12 @@ class QQBindingWorkflow:
             step="unbind_confirm",
             created_at=self._now(),
             expires_at=self._now() + SESSION_TTL,
-            connection_generation=self._generation,
+            connection_generation=generation,
             previous_name=canonical,
         )
         self._store(session)
         return self._build(
+            generation,
             event,
             self._step_body(session),
             self._step_keyboard(session),
@@ -1752,18 +1870,30 @@ class QQBindingWorkflow:
         return ()
 
 
-_qq_binding_workflow: QQBindingWorkflow | None = None
+@dataclass(slots=True)
+class _QQBindingWorkflowState:
+    """The single installed workflow holder (module-private PluginState).
+
+    One mutable attribute is the whole atomicity: readers resolve the current
+    workflow once, and a swap is observed whole or not at all.  Crossing
+    ``importlib.reload`` keeps working because the slot is swapped in place
+    instead of rebinding a module-level name through ``global``.
+    """
+
+    workflow: QQBindingWorkflow | None = None
+
+
+_state = _QQBindingWorkflowState()
 
 
 def set_qq_binding_workflow(workflow: QQBindingWorkflow | None) -> None:
     """安装或撤销当前进程的单一 QQ 绑定工作流实例。"""
-    global _qq_binding_workflow  # noqa: PLW0603
-    _qq_binding_workflow = workflow
+    _state.workflow = workflow
 
 
 def get_qq_binding_workflow() -> QQBindingWorkflow | None:
     """读取当前进程的单一 QQ 绑定工作流实例。"""
-    return _qq_binding_workflow
+    return _state.workflow
 
 
 __all__ = [

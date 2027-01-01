@@ -72,27 +72,6 @@ async def _unavailable_message_fetcher(
     raise RuntimeError("receiving OneBot bot is required for message evidence")  # noqa: TRY003
 
 
-async def _resolve_qq_group(app_id: str, group_openid: str) -> int | None:
-    """Resolve one canonical QQ group for admission via a lock-free committed read.
-
-    该解析器会被持组锁的 confirm 重审调用；若另开 session 再取同一 advisory
-    lock 会形成跨 session 自锁，因此规范事务持久化实现只读取已提交 canonical 行。
-    """
-    return await resolve_canonical_group(app_id, group_openid)
-
-
-async def _resolve_qq_member(
-    app_id: str,
-    group_openid: str,
-    member_openid: str,
-) -> int | None:
-    """Resolve the current trusted numeric member identity, if bound.
-
-    与 group resolver 相同：准入只读，不加组锁，只读取已提交 canonical 行。
-    """
-    return await resolve_canonical_member(app_id, group_openid, member_openid)
-
-
 async def _qq_ban_checker(member_qq: int, scope: str) -> bool:
     """Use only the evidence-backed numeric QQ identity for user bans."""
     if scope != "command":
@@ -165,8 +144,8 @@ async def init_plugin() -> None:
         set_qq_binding_workflow(None)
     workflow = QQBindingWorkflow(
         collectors=_configured_qq_collectors(),
-        group_resolver=_resolve_qq_group,
-        member_resolver=_resolve_qq_member,
+        group_resolver=resolve_canonical_group,
+        member_resolver=resolve_canonical_member,
         ban_checker=_qq_ban_checker,
         clock=lambda: datetime.now(UTC),
         session_factory=new_session,

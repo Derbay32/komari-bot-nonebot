@@ -75,26 +75,6 @@ def reply_evidence_module() -> Any:
     return importlib.import_module(REPLY_EVIDENCE_MODULE)
 
 
-def counting_claims(
-    monkeypatch: pytest.MonkeyPatch,
-    workflow: Any,
-) -> list[Any]:
-    """在真实 ``claim_initial_bind`` 上挂一个调用计数器。
-
-    只记录并转交真实实现：本函数不替代认领逻辑，用于断言“恰好一次初始取证”
-    这类次数契约。
-    """
-    calls: list[Any] = []
-    original = workflow.claim_initial_bind
-
-    async def counted(request: Any) -> Any:
-        calls.append(request)
-        return await original(request)
-
-    monkeypatch.setattr(workflow, "claim_initial_bind", counted)
-    return calls
-
-
 @dataclass
 class WorkflowWindow:
     """一份已启动的真实工作流及其可观察接缝。"""
@@ -249,7 +229,8 @@ async def start_workflow_window(
         legacy_loader=legacy_loader,
     )
     if collect_claims:
-        # 必须在 start() 之前包装：权限适配器绑定的是那一份可调用对象。
+        # 必须在 start() 之前包装：权限适配器绑定的是那一份可调用对象，因此
+        # 门禁认领与向导推进两条路径都记到同一份计数里。
         original_claim = workflow.claim_initial_bind
 
         async def counted_claim(request: Any) -> Any:
@@ -374,7 +355,6 @@ __all__ = [
     "WorkflowWindow",
     "_FlowRegistry",
     "close_workflow_window",
-    "counting_claims",
     "empty_fetcher",
     "never_banned",
     "open_workflow_window",

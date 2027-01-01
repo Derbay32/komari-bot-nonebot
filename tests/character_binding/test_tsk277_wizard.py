@@ -18,7 +18,6 @@ import pytest
 from komari_bot.plugins.character_binding.reply_evidence import ReplyEvidence
 from tests.character_binding.qq_workflow_support import (
     WorkflowWindow,
-    counting_claims,
     open_workflow_window,
     require_workflow_contract,
 )
@@ -105,6 +104,7 @@ async def _window(
     groups: dict[tuple[str, str], int] | None = None,
     members: dict[str, int] | None = None,
     legacy: str | None = None,
+    collect_claims: bool = False,
 ) -> AsyncIterator[WorkflowWindow]:
     async def legacy_loader(_member_qq: str) -> str | None:
         return legacy
@@ -116,6 +116,7 @@ async def _window(
         members=members,
         legacy_loader=legacy_loader,
         app_ids=(APP_ID, SECOND_APP_ID),
+        collect_claims=collect_claims,
     ) as window:
         yield window
 
@@ -167,12 +168,12 @@ async def test_first_unmapped_bind_sends_one_challenge_and_repeat_is_silent(
     require_workflow_contract()
     target = _Target()
     clock = FrozenClock()
-    async with _window(monkeypatch, clock=clock) as window:
+    async with _window(monkeypatch, clock=clock, collect_claims=True) as window:
         token = await window.qualify(target, content="/bind", message_id="qq-msg-1")
         assert token is not None
         assert token.claim is not None
         code = token.claim.session_code
-        claims = counting_claims(monkeypatch, window.workflow)
+        claims = window.claims
 
         reply = await window.workflow.handle_event(
             _event(target, "/bind", "qq-msg-1"), token
@@ -185,7 +186,8 @@ async def test_first_unmapped_bind_sends_one_challenge_and_repeat_is_silent(
             (CANCEL_BUTTON, f"/bind cancel {code}", 2),
         ]
         assert reply.reply_to_message_id == "qq-msg-1"
-        assert claims == [], "门禁已认领的挑战不得被向导重复认领"
+        # 唯一机制是 pre-start 计数：门禁认领与向导推进都记进同一份列表。
+        assert len(claims) == 1, "门禁已认领的挑战不得被向导重复认领"
 
         view = await window.workflow.get_session(_view_key(window.module, target))
         assert view is not None
@@ -214,7 +216,9 @@ async def test_first_unmapped_bind_sends_one_challenge_and_repeat_is_silent(
         assert repeat_view is not None
         assert repeat_view.session_code == code
         assert repeat_view.expires_at == token.claim.expires_at
-        assert claims == []
+        assert len(claims) == 2, (
+            "仅门禁为每条 /bind 各调用一次认领；向导不得追加调用"
+        )
         assert window.collector.get_session(code) is not None
 
 
@@ -228,6 +232,7 @@ async def test_mapped_unbound_member_requests_single_claim_then_not_ready(
         monkeypatch,
         clock=clock,
         groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        collect_claims=True,
     ) as window:
         first_token = await window.qualify(
             target, content="/bind", message_id="qq-msg-1"
@@ -238,7 +243,7 @@ async def test_mapped_unbound_member_requests_single_claim_then_not_ready(
         assert first_token is not None
         assert repeat_token is not None
         assert first_token.claim is None, "已映射群的业务 token 不带初始认领"
-        claims = counting_claims(monkeypatch, window.workflow)
+        claims = window.claims
 
         reply = await window.workflow.handle_event(
             _event(target, "/bind", "qq-msg-1"), first_token
@@ -274,14 +279,14 @@ async def test_unknown_group_pending_evidence_advances_on_next_bind_without_rebu
     """AC4/AC3：未映射群 pending 会话在证据到达后由再次 /bind 推进，不重建不续期。"""
     target = _Target()
     clock = FrozenClock()
-    async with _window(monkeypatch, clock=clock) as window:
+    async with _window(monkeypatch, clock=clock, collect_claims=True) as window:
         challenge_token = await window.qualify(
             target, content="/bind", message_id="qq-msg-50"
         )
         assert challenge_token is not None
         assert challenge_token.claim is not None
         code = challenge_token.claim.session_code
-        claims = counting_claims(monkeypatch, window.workflow)
+        claims = window.claims
 
         first = await window.workflow.handle_event(
             _event(target, "/bind", "qq-msg-50"), challenge_token
@@ -325,7 +330,7 @@ async def test_unknown_group_pending_evidence_advances_on_next_bind_without_rebu
         assert view.session_code == code, "证据推进不得重建会话"
         assert view.expires_at == challenge_token.claim.expires_at, "证据推进不得续期"
         assert view.step == "name_input"
-        assert claims == [], "证据推进不得重复初始取证"
+        assert len(claims) == 1, "证据推进不得重复初始取证"
 
 
 async def test_mapped_pending_evidence_advances_to_legacy_without_reclaim(
@@ -339,12 +344,13 @@ async def test_mapped_pending_evidence_advances_to_legacy_without_reclaim(
         clock=clock,
         groups={(APP_ID, GROUP_OPENID): GROUP_ID},
         legacy="小明",
+        collect_claims=True,
     ) as window:
         business = await window.qualify(
             target, content="/bind", message_id="qq-msg-52"
         )
         assert business is not None
-        claims = counting_claims(monkeypatch, window.workflow)
+        claims = window.claims
 
         first = await window.workflow.handle_event(
             _event(target, "/bind", "qq-msg-52"), business
@@ -393,10 +399,11 @@ async def test_verified_identity_skips_challenge_and_shows_name_input(
         clock=clock,
         groups={(APP_ID, GROUP_OPENID): GROUP_ID},
         members=ALL_MEMBERS,
+        collect_claims=True,
     ) as window:
         token = await window.qualify(target, content="/bind", message_id="qq-msg-3")
         assert token is not None
-        claims = counting_claims(monkeypatch, window.workflow)
+        claims = window.claims
 
         reply = await window.workflow.handle_event(
             _event(target, "/bind", "qq-msg-3"), token
@@ -409,7 +416,7 @@ async def test_verified_identity_skips_challenge_and_shows_name_input(
             (FILL_NAME_BUTTON, f"/bind name {code} ", 2),
             (CANCEL_BUTTON, f"/bind cancel {code}", 2),
         ]
-        assert claims == []
+        assert claims == [], "已确认身份直接进入名字输入，不得重新初始取证"
         view = await window.workflow.get_session(_view_key(window.module, target))
         assert view is not None
         assert view.step == "name_input"
