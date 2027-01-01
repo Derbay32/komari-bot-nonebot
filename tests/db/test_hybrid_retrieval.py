@@ -17,6 +17,7 @@ from komari_bot.db.hybrid_retrieval import (
     UNSET,
     HybridRetrievalDescriptor,
     HybridRetrievalStore,
+    LoopBoundLock,
 )
 from komari_bot.llm.content_budget import ContentValidationError
 from tests.db.hybrid_retrieval_support import (
@@ -694,11 +695,85 @@ async def test_list_page_requires_initialized_pool() -> None:
         await store.list_page(limit=10, offset=0)
 
 
+async def test_get_by_id_uses_the_list_projection_and_returns_none() -> None:
+    row = {"id": 5, "content": "布丁", "notes": None}
+    pool = FakePool(
+        statement_results={"WHERE id = $1": row},
+        keyword_index_rows=[{"id": 5, "keywords": ["布丁"]}],
+    )
+    store = build_store(pool)
+    await store.initialize()
+    pool.statements.clear()
+
+    entry = await store.get_by_id(5)
+
+    assert entry == ProbeEntry(id=5, content="布丁", notes=None)
+    lookup = [(statement, args) for statement, args in pool.statements]
+    ((statement, args),) = lookup
+    assert "SELECT id, content, notes FROM komari_probe_entries" in statement
+    assert args == (5,)
+
+
+async def test_get_by_id_returns_none_for_a_missing_row() -> None:
+    pool = FakePool(statement_results={"WHERE id = $1": None})
+    store = build_store(pool)
+    await store.initialize()
+
+    assert await store.get_by_id(404) is None
+
+
+async def test_get_by_id_requires_initialized_pool() -> None:
+    store = build_store(None)
+
+    with pytest.raises(RuntimeError, match="数据库连接池未初始化"):
+        await store.get_by_id(1)
+
+
+async def test_delete_by_id_deletes_then_rebuilds_the_keyword_index() -> None:
+    pool = FakePool(
+        statement_results={"DELETE FROM komari_probe_entries": 5},
+        keyword_index_rows=[{"id": 5, "keywords": ["布丁"]}],
+    )
+    store = build_store(pool)
+    await store.initialize()
+    pool.statements.clear()
+
+    assert await store.delete_by_id(5) is True
+
+    delete = [
+        (statement, args)
+        for statement, args in pool.statements
+        if "DELETE FROM komari_probe_entries" in statement
+    ]
+    ((statement, args),) = delete
+    assert "WHERE id = $1 RETURNING id" in statement
+    assert args == (5,)
+    # 删除与索引重建同在一条公开路径上，不得留下陈旧的关键词快照。
+    assert pool.version_polls == 1
+
+
+async def test_delete_by_id_returns_false_without_rebuilding_index() -> None:
+    pool = FakePool(keyword_index_rows=[{"id": 5, "keywords": ["布丁"]}])
+    store = build_store(pool)
+    await store.initialize()
+    pool.statements.clear()
+
+    assert await store.delete_by_id(404) is False
+
+    assert pool.version_polls == 0
+
+
+async def test_delete_by_id_requires_initialized_pool() -> None:
+    store = build_store(None)
+
+    with pytest.raises(RuntimeError, match="数据库连接池未初始化"):
+        await store.delete_by_id(1)
+
+
 async def test_close_resets_state_and_keeps_caller_owned_pool_open() -> None:
     pool = FakePool(keyword_index_rows=[{"id": 1, "keywords": ["布丁"]}])
     store = build_store(pool)
     await store.initialize()
-
     await store.close()
 
     assert store.initialized is False
@@ -755,6 +830,32 @@ def test_importing_hybrid_retrieval_does_not_load_nonebot() -> None:
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "[]"
+
+
+async def test_loop_bound_lock_reuses_one_lock_per_running_loop() -> None:
+    bound = LoopBoundLock()
+
+    first = bound.get()
+
+    assert bound.get() is first
+    assert isinstance(first, asyncio.Lock)
+    assert first.locked() is False
+
+
+def test_loop_bound_lock_rebuilds_for_a_new_event_loop() -> None:
+    bound = LoopBoundLock()
+
+    async def _acquire() -> asyncio.Lock:
+        lock = bound.get()
+        await lock.acquire()
+        return lock
+
+    first = asyncio.run(_acquire())
+    second = asyncio.run(_acquire())
+
+    assert first is not second
+    assert first.locked() is True
+    assert second.locked() is True
 
 
 async def test_embed_text_uses_injected_adapter() -> None:

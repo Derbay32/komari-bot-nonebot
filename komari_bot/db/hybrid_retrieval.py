@@ -13,7 +13,8 @@
 - 查询文本预算、查询改写与指纹日志；
 - 两层混合检索（关键词层 + pgvector 余弦层，含 ``limit <= 0`` 早退与
   可选的调用方准入回调 ``embedding_guard``）；
-- 分页列表查询（过滤条件由表级描述符提供）；
+- 分页列表查询（过滤条件由表级描述符提供）与单行读取/删除（复用同一
+  列表投影，避免各插件重复维护字段清单）；
 - 「先读快照并释放数据库连接 → 外部向量化 → 按 ``xmin::text`` 乐观并发
   更新并在冲突时重试」的安全更新路径。
 
@@ -34,7 +35,7 @@ import hashlib
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Final, Protocol
+from typing import Any, Final, Literal, Protocol
 
 from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 from komari_bot.db.pgvector_schema import ensure_vector_column_dimension
@@ -55,6 +56,8 @@ __all__ = [
     "HybridRetrievalConfig",
     "HybridRetrievalDescriptor",
     "HybridRetrievalStore",
+    "LoopBoundLock",
+    "RetrievalSource",
     "UpdateField",
 ]
 
@@ -67,7 +70,10 @@ type EmbedTextCallable = Callable[[str], Awaitable[list[float]]]
 type ExpectedDimensionReader = Callable[[], int | None]
 """期望向量维度读取器：返回 ``None`` 表示跳过维度核对。"""
 
-type HitBuilder = Callable[[Mapping[str, Any], str], Any]
+type RetrievalSource = Literal["keyword", "vector"]
+"""检索命中来源：关键词层或向量层（结果模型必须据此标记来源）。"""
+
+type HitBuilder = Callable[[Mapping[str, Any], RetrievalSource], Any]
 """检索结果映射器：``(数据库行, 来源) -> 结果模型``；结果模型必须暴露 ``id``。"""
 
 type ListFilterBuilder = Callable[[str | None, object | None], tuple[str, list[object]]]
@@ -137,6 +143,29 @@ def _query_fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
+class LoopBoundLock:
+    """绑定当前事件循环懒创建的单飞锁。
+
+    ``asyncio.Lock`` 绑定它创建时的事件循环；进程级全局状态会被多个事件
+    循环（测试、重建循环的运行期）复用，因此换循环时重建锁实例，绝不把
+    失效的锁交给新的循环。调用方只通过 :meth:`get` 取得当前循环的锁。
+    """
+
+    __slots__ = ("_lock", "_loop")
+
+    def __init__(self) -> None:
+        self._lock: asyncio.Lock | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def get(self) -> asyncio.Lock:
+        """返回当前运行循环的锁（首次访问或换循环时重建）。"""
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._loop is not loop:
+            self._lock = asyncio.Lock()
+            self._loop = loop
+        return self._lock
+
+
 class HybridRetrievalStore:
     """混合向量与关键词检索的共享存储深模块。"""
 
@@ -170,8 +199,7 @@ class HybridRetrievalStore:
             f"{__name__}.{descriptor.index_name}"
         )
         self._keyword_index = VersionedKeywordIndex(descriptor.index_name)
-        self._initialize_lock: asyncio.Lock | None = None
-        self._initialize_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._initialize_lock = LoopBoundLock()
         self._initialized = False
 
     @property
@@ -189,13 +217,17 @@ class HybridRetrievalStore:
 
     async def initialize(self) -> None:
         """单飞初始化：核对向量维度并预热关键词索引。"""
-        async with self._get_initialize_lock():
+        async with self._initialize_lock.get():
             if self._initialized:
                 return
             await self._initialize_once()
 
     async def close(self) -> None:
-        """释放自有引用并清空关键词索引快照（连接池归调用方所有）。"""
+        """释放自有引用并清空关键词索引快照。
+
+        连接池归调用方所有：这里绝不 ``close()`` / dispose 注入的连接池，
+        只清空本模块自己的索引快照与就绪标志，供随后重新初始化。
+        """
         await self._keyword_index.reset()
         self._initialized = False
         self._pool = None
@@ -526,6 +558,45 @@ class HybridRetrievalStore:
         """使用注入的向量化适配器生成文本向量（供领域写入路径复用）。"""
         return await self._embed(text)
 
+    async def get_by_id(self, row_id: int) -> Any | None:
+        """按主键读取单行列表投影并在缺失时返回 ``None``。
+
+        投影必须与 :meth:`list_page` 一致（同一 ``list_projection``），因此
+        读取结果与分页条目使用同一个映射器，不产生第二份字段清单。
+        """
+        pool = self._require_pool()
+        descriptor = self._descriptor
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                f"""
+                SELECT {descriptor.list_projection}
+                FROM {descriptor.table_name}
+                WHERE id = $1
+                """,
+                row_id,
+            )
+        if row is None:
+            return None
+        return descriptor.build_list_entry(dict(row))
+
+    async def delete_by_id(self, row_id: int) -> bool:
+        """按主键删除单行并在删除后重建关键词索引。
+
+        Returns:
+            行存在且被删除返回 ``True``；行不存在返回 ``False``。
+        """
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            deleted_id = await conn.fetchval(
+                f"DELETE FROM {self._descriptor.table_name} "
+                "WHERE id = $1 RETURNING id",
+                row_id,
+            )
+        if deleted_id is None:
+            return False
+        await self.rebuild_keyword_index()
+        return True
+
     async def search_by_keyword(self, keyword: str) -> list[Any]:
         """按关键词精确查询（版本化索引精确键命中后回表取投影）。"""
         if not keyword.strip():
@@ -566,13 +637,6 @@ class HybridRetrievalStore:
             f"SELECT {descriptor.hit_projection} FROM {descriptor.table_name} "
             f"WHERE id = ANY($1){self._order_suffix()}"
         )
-
-    def _get_initialize_lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        if self._initialize_lock is None or self._initialize_lock_loop is not loop:
-            self._initialize_lock = asyncio.Lock()
-            self._initialize_lock_loop = loop
-        return self._initialize_lock
 
     async def _initialize_once(self) -> None:
         self._logger.info(
