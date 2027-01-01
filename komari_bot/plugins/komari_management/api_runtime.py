@@ -8,10 +8,11 @@
 三条不变式只有一处实现：
 
 1. **声明式清单** —— :data:`MANAGED_CONFIG_SPECS`（14 个受管动态配置资源）、
-   :data:`MANAGED_PROMPT_SPECS`（唯一 Jev 判定提示词资源）与
+   :func:`build_managed_prompt_resources`（唯一 Jev 判定提示词资源）与
    :data:`MANAGEMENT_ROUTE_SPECS`（12 个路由适配器）取代十六字段组件传参袋与
    十四份重复的配置管理器构造 lambda；``komari_management`` 自身绝不进入受管
-   资源清单（ADR-0017）；
+   资源清单（ADR-0017），受管资源也只在所属声明的 ``required_plugins`` 已
+   ``require()`` 之后才按需构造；
 2. **顶层公共入口** —— 每条路由声明只经依赖插件的顶层包取 ``register_*_api``
    （ADR-0006），不触碰其内部子模块；
 3. **单一设置门禁** —— :func:`resolve_management_settings` 是唯一凭据/白名单
@@ -34,6 +35,7 @@ from fastapi import FastAPI
 
 from komari_bot.management.management_api import (
     ensure_management_cors,
+    management_credentials_are_valid,
     normalize_origins,
     resolve_management_settings,
 )
@@ -130,39 +132,19 @@ MANAGED_CONFIG_SPECS: tuple[ManagedConfigSpec, ...] = (
 )
 
 
-@dataclass(frozen=True, slots=True)
-class ManagedPromptSpec:
-    """一个受管提示词资源的声明（展示名同样延迟解析）。"""
-
-    resource_id: str
-    display_name_module: str
-    display_name_name: str
-
-    @property
-    def display_name(self) -> str:
-        """解析本资源的展示名。"""
-        module = importlib.import_module(self.display_name_module)
-        return str(getattr(module, self.display_name_name))
-
-
-#: 唯一存活的 PostgreSQL 提示词资源；聊天与总结提示词归 DSH（ADR-0016 / ADR-0023）。
-MANAGED_PROMPT_SPECS: tuple[ManagedPromptSpec, ...] = (
-    ManagedPromptSpec(
-        resource_id="komari_decision",
-        display_name_module="komari_bot.plugins.komari_decision.prompt_schema",
-        display_name_name="DISPLAY_NAME",
-    ),
-)
-
-
 def build_managed_prompt_resources() -> tuple[ManagedPromptResource, ...]:
-    """由声明式清单构建受管提示词资源。"""
-    return tuple(
+    """构建唯一存活的 PostgreSQL 提示词资源（ADR-0016 / ADR-0023）。
+
+    只有 Jev 判定提示词存放在 PostgreSQL，聊天与总结提示词归 DSH，因此不存在
+    可枚举的清单：展示名直接取自真正拥有该资源的插件，不做反射式注册表查找。
+    """
+    from komari_bot.plugins.komari_decision.prompt_schema import DISPLAY_NAME
+
+    return (
         ManagedPromptResource(
-            resource_id=spec.resource_id,
-            display_name=spec.display_name,
-        )
-        for spec in MANAGED_PROMPT_SPECS
+            resource_id="komari_decision",
+            display_name=DISPLAY_NAME,
+        ),
     )
 
 
@@ -203,14 +185,19 @@ def build_managed_config_resources(
 
 @dataclass(frozen=True, slots=True)
 class ManagementRouteContext:
-    """一次管理面挂载传给各路由适配器的只读装配上下文。"""
+    """一次管理面挂载传给各路由适配器的只读装配上下文。
+
+    ``config_resources`` / ``prompt_resources`` 只承载调用方显式覆盖；``None``
+    表示在对应路由声明内按需构造缺省清单，从而使受管资源永远在所属声明的
+    ``required_plugins`` 已 ``require()`` 之后才加载（TSK-269 导入期解耦）。
+    """
 
     app: FastAPI
     api_token: ManagementTokenSource
     allowed_origins: tuple[str, ...]
     config: ManagementConfig
-    config_resources: tuple[ManagedConfigResource, ...]
-    prompt_resources: tuple[ManagedPromptResource, ...]
+    config_resources: tuple[ManagedConfigResource, ...] | None = None
+    prompt_resources: tuple[ManagedPromptResource, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,20 +305,32 @@ def _mount_decision(context: ManagementRouteContext) -> None:
 
 
 def _mount_config(context: ManagementRouteContext) -> None:
+    # 缺省清单必须在 ``config`` 声明的 required_plugins 已 require() 之后才构造。
+    resources = (
+        tuple(context.config_resources)
+        if context.config_resources is not None
+        else build_managed_config_resources()
+    )
     register_config_api(
         context.app,
         api_token=context.api_token,
         allowed_origins=context.allowed_origins,
-        resources=context.config_resources,
+        resources=resources,
     )
 
 
 def _mount_prompt(context: ManagementRouteContext) -> None:
+    # 缺省资源同样按需构造：Jev 提示词模块在 prompt 声明的 require() 之后才加载。
+    resources = (
+        tuple(context.prompt_resources)
+        if context.prompt_resources is not None
+        else build_managed_prompt_resources()
+    )
     register_prompt_api(
         context.app,
         api_token=context.api_token,
         allowed_origins=context.allowed_origins,
-        resources=context.prompt_resources,
+        resources=resources,
     )
 
 
@@ -366,8 +365,9 @@ def _mount_announce(context: ManagementRouteContext) -> None:
 
 
 #: 12 个管理路由适配器，顺序即生产挂载顺序（ADR-0002 公开前缀契约）。
-#: ``config`` 声明 ``komari_chat`` 仅为受管配置资源的加载顺序声明；管理面不再
-#: 消费聊天插件的任何运行时符号。
+#: ``config`` 声明 ``komari_chat`` 与 ``prompt`` 声明 ``komari_decision`` 是受管
+#: 资源的加载顺序声明：缺省资源清单必须等对应声明完成 ``require()`` 后才构造。
+#: ``announce`` 直接调用群聊准入的顶层裁决入口，因此声明该依赖（ADR-0005）。
 MANAGEMENT_ROUTE_SPECS: tuple[ManagementRouteMountSpec, ...] = (
     ManagementRouteMountSpec(
         mount_id="knowledge",
@@ -416,7 +416,7 @@ MANAGEMENT_ROUTE_SPECS: tuple[ManagementRouteMountSpec, ...] = (
     ),
     ManagementRouteMountSpec(
         mount_id="prompt",
-        required_plugins=(),
+        required_plugins=("komari_decision",),
         mount=_mount_prompt,
     ),
     ManagementRouteMountSpec(
@@ -426,7 +426,7 @@ MANAGEMENT_ROUTE_SPECS: tuple[ManagementRouteMountSpec, ...] = (
     ),
     ManagementRouteMountSpec(
         mount_id="announce",
-        required_plugins=(),
+        required_plugins=("group_admission",),
         mount=_mount_announce,
     ),
 )
@@ -440,11 +440,11 @@ def prepare_management_cors_for_driver(
     Starlette 只在 ``lifespan.startup`` 时构建中间件栈，之后调用
     ``add_middleware`` 会抛 ``RuntimeError``。因此非空 Origin 白名单必须在启动
     钩子之外登记一次。本函数只登记中间件：不挂载路由、不加载业务插件、不产生
-    日志；空白名单或非 FastAPI 驱动时直接返回且不触碰应用状态。
+    日志；空白名单、无效凭据或非 FastAPI 驱动时直接返回且不触碰应用状态。
     """
     if not config.komari_management_api_enabled:
         return
-    if not config.komari_management_api_credentials:
+    if not management_credentials_are_valid(config.komari_management_api_credentials):
         return
     if not normalize_origins(list(config.komari_management_api_allowed_origins)):
         return
@@ -484,21 +484,23 @@ def mount_management_api(
         api_token=settings.credential_source,
         allowed_origins=settings.allowed_origins,
         config=config,
+        # 只在调用方显式覆盖时预先物化；缺省清单由 config / prompt 声明按需构造。
         config_resources=(
-            tuple(config_resources)
-            if config_resources is not None
-            else build_managed_config_resources()
+            tuple(config_resources) if config_resources is not None else None
         ),
         prompt_resources=(
-            tuple(prompt_resources)
-            if prompt_resources is not None
-            else build_managed_prompt_resources()
+            tuple(prompt_resources) if prompt_resources is not None else None
         ),
     )
+    mounted_before = mounted_management_prefixes(app)
     for spec in specs:
         for plugin_name in spec.required_plugins:
             _require_plugin(plugin_name)
         spec.mount(context)
+
+    if mounted_management_prefixes(app) == mounted_before:
+        # 幂等重复调用：零新增挂载，不重复输出启动日志。
+        return True
 
     docs_url = getattr(app, "docs_url", None) or "未启用"
     openapi_url = getattr(app, "openapi_url", None) or "未启用"
@@ -545,10 +547,8 @@ def register_management_api_for_driver(
 
 __all__ = [
     "MANAGED_CONFIG_SPECS",
-    "MANAGED_PROMPT_SPECS",
     "MANAGEMENT_ROUTE_SPECS",
     "ManagedConfigSpec",
-    "ManagedPromptSpec",
     "ManagementRouteContext",
     "ManagementRouteMountSpec",
     "build_managed_config_resources",

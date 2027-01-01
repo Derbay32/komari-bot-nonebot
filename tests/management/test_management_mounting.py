@@ -29,8 +29,16 @@ from komari_bot.management.management_mounting import (
     mounted_management_prefixes,
     resolve_management_audit_recorder,
 )
+from komari_bot.plugins.character_binding.management_api import (
+    register_character_binding_repair_api,
+)
 from komari_bot.plugins.group_admission import register_group_admission_api
+from komari_bot.plugins.komari_help.api import register_help_api
+from komari_bot.plugins.komari_knowledge.api import register_knowledge_api
 from komari_bot.plugins.komari_management.announce_api import register_announce_api
+from komari_bot.plugins.komari_roulette.management_api import (
+    register_roulette_management_api,
+)
 from komari_bot.plugins.komari_search.api import register_search_api
 from tests.management.management_mounting_support import (
     MANAGEMENT_PREFIXES,
@@ -179,6 +187,89 @@ def test_mount_rejects_missing_or_ambiguous_router_source() -> None:
             router_factory=lambda _recorder: router,
         )
     assert mounted_management_prefixes(app) == ()
+
+
+def test_mount_rejects_router_with_audit_recorder() -> None:
+    """``router`` 形态无法接收审计记录器，同时传入必须当场拒绝。"""
+    app = FastAPI()
+    router = APIRouter()
+
+    async def _recorder(event: ManagementAuditEvent) -> None:
+        del event
+
+    with pytest.raises(ValueError, match="audit_recorder"):
+        mount_management_router(
+            app,
+            registration_id="router-with-recorder",
+            allowed_origins=[],
+            router=router,
+            audit_recorder=_recorder,
+        )
+    assert mounted_management_prefixes(app) == ()
+
+
+def test_repeat_registration_constructs_no_router_or_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """幂等重复注册不得重建路由器或鉴权依赖（零装配工作）。"""
+    from komari_bot.plugins.character_binding import management_api as binding_api
+    from komari_bot.plugins.group_admission import management_api as admission_api
+    from komari_bot.plugins.komari_help import api as help_api
+    from komari_bot.plugins.komari_knowledge import api as knowledge_api
+    from komari_bot.plugins.komari_roulette import management_api as roulette_api
+    from komari_bot.plugins.komari_search import api as search_api
+
+    token = credentials()
+    app = FastAPI()
+
+    def _register_all() -> None:
+        register_help_api(
+            app,
+            api_token=token,
+            allowed_origins=[],
+            engine_getter=lambda: None,
+        )
+        register_knowledge_api(
+            app,
+            api_token=token,
+            allowed_origins=[],
+            engine_getter=lambda: None,
+        )
+        register_search_api(app, api_token=token, allowed_origins=[])
+        register_group_admission_api(app, api_token=token, allowed_origins=[])
+        register_character_binding_repair_api(
+            app,
+            api_token=token,
+            allowed_origins=[],
+            service_getter=lambda: None,
+        )
+        register_roulette_management_api(
+            app,
+            api_token=token,
+            allowed_origins=[],
+            observation_getter=lambda: None,
+        )
+
+    _register_all()
+    routes_after_first = list(app.routes)
+
+    def _forbidden(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("重复注册不得重建路由器或鉴权依赖")
+
+    for module, attribute in (
+        (help_api, "create_help_router"),
+        (knowledge_api, "create_knowledge_router"),
+        (search_api, "create_search_router"),
+        (binding_api, "create_bearer_auth_dependency"),
+        (admission_api, "create_bearer_auth_dependency"),
+        (roulette_api, "create_bearer_auth_dependency"),
+    ):
+        monkeypatch.setattr(module, attribute, _forbidden)
+
+    _register_all()
+
+    assert list(app.routes) == routes_after_first
+    assert len(mounted_management_prefixes(app)) == 6
 
 
 def test_resolver_defaults_to_the_persisted_recorder() -> None:

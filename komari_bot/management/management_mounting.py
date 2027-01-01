@@ -64,14 +64,18 @@ def mount_management_router(
     """把一个管理路由适配器挂到 ``app`` 上，返回其挂载前缀。
 
     ``router`` 与 ``router_factory`` 必须且只能提供一个：只有工厂形态才能接住
-    挂载接缝解析出的审计记录器（空操作回退在结构上不可表达）。已挂载时直接返
-    回空元组，不做任何重复工作。
+    挂载接缝解析出的审计记录器（空操作回退在结构上不可表达）。因此 ``router``
+    形态同时传 ``audit_recorder`` 是自相矛盾的装配错误，挂载前即拒绝。
+    已挂载时直接返回空元组，不做任何重复工作。
     """
     if not registration_id:
         msg = "管理路由注册标识不能为空"
         raise ValueError(msg)
     if (router is None) == (router_factory is None):
         msg = "router 与 router_factory 必须且只能提供一个"
+        raise ValueError(msg)
+    if router is not None and audit_recorder is not None:
+        msg = "router 形态无法接收 audit_recorder，请改用 router_factory"
         raise ValueError(msg)
 
     registry = _mutable_registry(app)

@@ -276,12 +276,15 @@ def register_help_api(
     allowed_origins: Sequence[str],
     engine_getter: Callable[[], HelpEngineProtocol | None],
 ) -> None:
-    """注册帮助库 REST API 与共享 CORS（幂等，经共享挂载接缝）。"""
+    """注册帮助库 REST API 与共享 CORS（幂等，经共享挂载接缝）。
+
+    路由器只在首次挂载时构造：重复注册零装配工作、零依赖创建。
+    """
     mount_management_router(
         app,
         registration_id="komari-help",
         allowed_origins=allowed_origins,
-        router=create_help_router(
+        router_factory=lambda _recorder: create_help_router(
             api_token=api_token,
             engine_getter=engine_getter,
         ),

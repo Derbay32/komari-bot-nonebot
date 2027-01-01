@@ -276,12 +276,15 @@ def register_knowledge_api(
     allowed_origins: Sequence[str],
     engine_getter: Callable[[], KnowledgeEngineProtocol | None],
 ) -> None:
-    """注册知识库 REST API 与可选 CORS（幂等，经共享挂载接缝）。"""
+    """注册知识库 REST API 与可选 CORS（幂等，经共享挂载接缝）。
+
+    路由器只在首次挂载时构造：重复注册零装配工作、零依赖创建。
+    """
     mount_management_router(
         app,
         registration_id="komari-knowledge",
         allowed_origins=allowed_origins,
-        router=create_knowledge_router(
+        router_factory=lambda _recorder: create_knowledge_router(
             api_token=api_token,
             engine_getter=engine_getter,
         ),

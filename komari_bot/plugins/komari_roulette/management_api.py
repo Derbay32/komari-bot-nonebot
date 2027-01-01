@@ -294,34 +294,39 @@ def register_roulette_management_api(
     storage_factory: Callable[[Any], Any] | None = None,
     audit_recorder: ManagementAuditRecorder | None = None,
 ) -> None:
-    """Mount the frozen three-route roulette control plane (idempotent)."""
+    """Mount the frozen three-route roulette control plane (idempotent).
 
-    read_auth_dependency = create_bearer_auth_dependency(
-        api_token,
-        detail="未授权访问轮盘接口",
-        required_permission="roulette:read",
-    )
-    manage_auth_dependency = create_bearer_auth_dependency(
-        api_token,
-        detail="没有管理轮盘排行榜的权限",
-        required_permission="roulette:manage",
-    )
+    Auth dependencies and the router are built on the first mount only, so a
+    repeated registration does no assembly work at all.
+    """
     resolve_observation = _resolve_observation_getter(observation_getter)
     resolve_session = _resolve_session_factory(session_factory)
     resolve_storage = _resolve_storage_factory(storage_factory)
+
+    def _factory(recorder: ManagementAuditRecorder) -> APIRouter:
+        return _create_roulette_management_router(
+            read_auth_dependency=create_bearer_auth_dependency(
+                api_token,
+                detail="未授权访问轮盘接口",
+                required_permission="roulette:read",
+            ),
+            manage_auth_dependency=create_bearer_auth_dependency(
+                api_token,
+                detail="没有管理轮盘排行榜的权限",
+                required_permission="roulette:manage",
+            ),
+            recorder=recorder,
+            resolve_observation=resolve_observation,
+            resolve_session=resolve_session,
+            resolve_storage=resolve_storage,
+        )
+
     mount_management_router(
         app,
         registration_id="komari-roulette",
         allowed_origins=allowed_origins,
         audit_recorder=audit_recorder,
-        router_factory=lambda recorder: _create_roulette_management_router(
-            read_auth_dependency=read_auth_dependency,
-            manage_auth_dependency=manage_auth_dependency,
-            recorder=recorder,
-            resolve_observation=resolve_observation,
-            resolve_session=resolve_session,
-            resolve_storage=resolve_storage,
-        ),
+        router_factory=_factory,
     )
 
 

@@ -20,6 +20,7 @@ from komari_bot.management.management_mounting import mounted_management_prefixe
 from komari_bot.plugins.komari_management.api_runtime import (
     MANAGED_CONFIG_SPECS,
     MANAGEMENT_ROUTE_SPECS,
+    ManagementRouteContext,
     ManagementRouteMountSpec,
     mount_management_api,
     register_management_api_for_driver,
@@ -188,6 +189,115 @@ def test_route_manifest_declares_the_twelve_adapters_in_production_order() -> No
         "announce",
     ]
     assert all(callable(spec.mount) for spec in MANAGEMENT_ROUTE_SPECS)
+
+
+def test_route_manifest_declares_every_plugin_its_mount_requires() -> None:
+    """每条声明都登记它 require() 的插件；受管资源声明也必须如实登记。"""
+    requirements = {spec.mount_id: spec.required_plugins for spec in MANAGEMENT_ROUTE_SPECS}
+
+    assert requirements["announce"] == ("group_admission",)
+    assert requirements["config"] == ("komari_chat",)
+    assert requirements["prompt"] == ("komari_decision",)
+
+
+def test_narrowed_route_specs_never_build_default_managed_resources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """未挂载 config/prompt 时不得构造受管资源（仅在对应声明内按需构造）。"""
+    from komari_bot.plugins.komari_management import api_runtime
+
+    built: list[str] = []
+
+    def _unexpected_config() -> Any:
+        built.append("config")
+        raise AssertionError("未挂载 config 时不得构造受管配置资源")  # noqa: TRY003
+
+    def _unexpected_prompt() -> Any:
+        built.append("prompt")
+        raise AssertionError("未挂载 prompt 时不得构造受管 Prompt 资源")  # noqa: TRY003
+
+    monkeypatch.setattr(
+        api_runtime, "build_managed_config_resources", _unexpected_config
+    )
+    monkeypatch.setattr(
+        api_runtime, "build_managed_prompt_resources", _unexpected_prompt
+    )
+
+    def _probe(_context: ManagementRouteContext) -> None:
+        return None
+
+    api_app = _build_api_app()
+    mounted = mount_management_api(
+        api_app,
+        config=_config(),
+        logger=_FakeLogger(),
+        route_specs=(
+            ManagementRouteMountSpec(
+                mount_id="probe",
+                required_plugins=(),
+                mount=_probe,
+            ),
+        ),
+    )
+
+    assert mounted is True
+    assert built == []
+
+
+def test_managed_resources_built_after_their_route_spec_requires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """受管资源必须在对应路由声明的 ``require()`` 之后才按需构造。"""
+    from komari_bot.plugins.komari_management import api_runtime
+
+    order: list[str] = []
+    real_config = api_runtime.build_managed_config_resources
+    real_prompt = api_runtime.build_managed_prompt_resources
+
+    def _require(plugin_name: str) -> None:
+        order.append(f"require:{plugin_name}")
+
+    def _build_config() -> Any:
+        order.append("build:config")
+        return real_config()
+
+    def _build_prompt() -> Any:
+        order.append("build:prompt")
+        return real_prompt()
+
+    monkeypatch.setattr(api_runtime, "_require_plugin", _require)
+    monkeypatch.setattr(api_runtime, "build_managed_config_resources", _build_config)
+    monkeypatch.setattr(api_runtime, "build_managed_prompt_resources", _build_prompt)
+    install_in_memory_config_managers(monkeypatch)
+
+    api_app = _build_api_app()
+    assert mount_management_api(api_app, config=_config(), logger=_FakeLogger()) is True
+
+    assert order.count("build:config") == 1
+    assert order.count("build:prompt") == 1
+    assert order.index("require:komari_chat") < order.index("build:config")
+    # 取最后一次 komari_decision 的 require：prompt 声明自己也要装载它。
+    last_decision_require = len(order) - 1 - order[::-1].index("require:komari_decision")
+    assert last_decision_require < order.index("build:prompt")
+    assert set(mounted_management_prefixes(api_app)) == set(MANAGEMENT_PREFIXES)
+
+
+def test_repeat_mount_does_not_duplicate_startup_logs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """幂等重复挂载零新增路由时不重复输出启动日志。"""
+    install_in_memory_config_managers(monkeypatch)
+    api_app = _build_api_app()
+    logger = _FakeLogger()
+    config = _config(origins=["https://ui.example.com"])
+
+    assert mount_management_api(api_app, config=config, logger=logger) is True
+    first_logs = list(logger.info_messages)
+    assert any("管理 API 已注册" in message for message in first_logs)
+
+    assert mount_management_api(api_app, config=config, logger=logger) is True
+
+    assert logger.info_messages == first_logs
 
 
 @pytest.mark.asyncio

@@ -359,22 +359,25 @@ def register_group_admission_api(
     源（凭据 dict 序列或工厂），``allowed_origins`` 为 CORS 白名单序列。
 
     ``audit_recorder`` 缺省时由 :func:`mount_management_router` 注入共享持久
-    化落盘记录器：策略变更审计绝不静默丢失（ADR-0012）。
+    化落盘记录器：策略变更审计绝不静默丢失（ADR-0012）。两个鉴权依赖与路由
+    器只在首次挂载时构造：重复注册零装配工作、零依赖创建。
     """
-    read_auth = create_bearer_auth_dependency(
-        api_token, required_permission="config:read"
-    )
-    write_auth = create_bearer_auth_dependency(
-        api_token, required_permission="config:write"
-    )
+
+    def _factory(recorder: ManagementAuditRecorder) -> APIRouter:
+        return _create_group_admission_router(
+            read_auth=create_bearer_auth_dependency(
+                api_token, required_permission="config:read"
+            ),
+            write_auth=create_bearer_auth_dependency(
+                api_token, required_permission="config:write"
+            ),
+            recorder=recorder,
+        )
+
     mount_management_router(
         app,
         registration_id=_REGISTRATION_ID,
         allowed_origins=allowed_origins,
         audit_recorder=audit_recorder,
-        router_factory=lambda recorder: _create_group_admission_router(
-            read_auth=read_auth,
-            write_auth=write_auth,
-            recorder=recorder,
-        ),
+        router_factory=_factory,
     )

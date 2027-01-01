@@ -15,9 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import importlib.util
 import json
-from pathlib import Path
+import sys
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -39,6 +38,7 @@ from komari_bot.plugins.komari_management.api_runtime import (
     build_managed_config_resources,
     build_managed_prompt_resources,
     mount_management_api,
+    prepare_management_cors_for_driver,
     register_management_api_for_driver,
 )
 from komari_bot.plugins.komari_management.config_schema import ManagementConfig
@@ -56,10 +56,8 @@ if TYPE_CHECKING:
     from types import ModuleType
     from typing import Self
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_REAL_MANAGEMENT_INIT = (
-    _PROJECT_ROOT / "komari_bot" / "plugins" / "komari_management" / "__init__.py"
-)
+    from komari_bot.management.management_audit import ManagementAuditEvent
+
 _TEST_TOKEN = "test-startup-token-0123456789"
 _TEST_ORIGIN = "https://ui.example.com"
 _CUSTOM_IMMEDIATE_FIELDS = (
@@ -282,7 +280,7 @@ def _load_real_management_init(
     origins: list[str],
     lifecycle: _LifecycleRecorder,
 ) -> ModuleType:
-    """执行生产 ``komari_management/__init__.py``（不经过 conftest 包 shim）。"""
+    """执行生产 ``komari_bot.plugins.komari_management`` 包入口（标准 import）。"""
     monkeypatch.setenv("KOMARI_MANAGEMENT_API_ENABLED", "true")
     monkeypatch.setenv(
         "KOMARI_MANAGEMENT_API_CREDENTIALS",
@@ -310,16 +308,9 @@ def _load_real_management_init(
 
     _warm_managed_plugins()
 
-    spec = importlib.util.spec_from_file_location(
-        "komari_bot.plugins.komari_management",
-        _REAL_MANAGEMENT_INIT,
-        submodule_search_locations=[str(_REAL_MANAGEMENT_INIT.parent)],
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    module.__package__ = "komari_bot.plugins.komari_management"
-    spec.loader.exec_module(module)
-    return module
+    # 生产包入口必须能被标准 import 直接执行：只移除 conftest 注入的包 shim。
+    monkeypatch.delitem(sys.modules, "komari_bot.plugins.komari_management")
+    return importlib.import_module("komari_bot.plugins.komari_management")
 
 
 async def test_importing_management_plugin_mounts_no_routes_and_lifespan_mounts_all(
@@ -389,6 +380,45 @@ async def test_importing_management_plugin_mounts_no_routes_and_lifespan_mounts_
     # (c) shutdown 对称关闭绑定修复服务，路由保持挂载（进程内不再变更文档）。
     assert lifecycle.calls == ["start", "stop"]
     assert set(mounted_management_prefixes(server_app)) == set(MANAGEMENT_PREFIXES)
+
+
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        [{"credential_id": "weak", "token": "short", "permissions": ["*"]}],
+        [
+            {
+                "credential_id": "bad-permission",
+                "token": _TEST_TOKEN,
+                "permissions": ["Not A Permission"],
+            }
+        ],
+    ],
+    ids=["weak-token", "malformed-permission"],
+)
+def test_prepare_management_cors_ignores_invalid_credentials(
+    credentials: list[dict[str, object]],
+) -> None:
+    """凭据未通过规范化时不登记 CORS，且整个过程保持完全静默。"""
+    driver = _driver()
+    invalid = ManagementConfig.model_construct(
+        komari_management_api_enabled=True,
+        komari_management_api_credentials=credentials,
+        komari_management_api_allowed_origins=[_TEST_ORIGIN],
+    )
+
+    prepare_management_cors_for_driver(driver=driver, config=invalid)
+
+    assert _cors_layer_count(driver.server_app) == 0
+    assert not hasattr(driver.server_app.state, "komari_management_cors_origins")
+
+    valid_driver = _driver()
+    prepare_management_cors_for_driver(
+        driver=valid_driver,
+        config=_management_config(origins=[_TEST_ORIGIN]),
+    )
+
+    assert _cors_layer_count(valid_driver.server_app) == 1
 
 
 def test_managed_prompt_manifest_is_the_single_jev_resource() -> None:
@@ -465,6 +495,16 @@ async def test_production_config_routes_manage_search_and_custom_resources(
     """两个资源必须可列、可读、可写、可重载，且秘密值全程只露掩码。"""
     registry: InMemoryConfigManagerRegistry = install_in_memory_config_managers(
         monkeypatch
+    )
+    audit_events: list[ManagementAuditEvent] = []
+
+    async def _record_audit(event: ManagementAuditEvent) -> None:
+        audit_events.append(event)
+
+    # 只替换缺省落盘审计的写入接缝：事件内容与两阶段语义全部走生产实现。
+    monkeypatch.setattr(
+        "komari_bot.management.management_mounting.record_management_audit_event",
+        _record_audit,
     )
     api_app = FastAPI()
     config = _management_config()
@@ -561,6 +601,15 @@ async def test_production_config_routes_manage_search_and_custom_resources(
     assert custom_reload.status_code == 200
     assert registry.managers["komari_search"].reload_count == 1
     assert registry.managers["komari_custom"].reload_count == 1
+
+    # 审计要真实记录本次秘密字段写入，且绝不回显秘密正文。
+    audited_fields = [event.field_name for event in audit_events]
+    assert "search_api_key" in audited_fields, audited_fields
+    serialized_audit = json.dumps(
+        [event.to_dict() for event in audit_events],
+        ensure_ascii=False,
+    )
+    assert _SENTINEL_SEARCH_API_KEY not in serialized_audit
 
 
 def test_management_config_schema_is_not_a_managed_resource() -> None:

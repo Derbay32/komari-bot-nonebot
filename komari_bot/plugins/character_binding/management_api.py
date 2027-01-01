@@ -344,28 +344,31 @@ def register_character_binding_repair_api(
     """在统一管理应用上注册角色绑定修复 API（幂等，经共享挂载接缝）。
 
     ``character_binding:manage`` 蕴含预览/确认所需的读能力，写端点因此只执行
-    一次管理权限校验，不再叠加路由级/端点级读鉴权。
+    一次管理权限校验，不再叠加路由级/端点级读鉴权。两个鉴权依赖与路由器只在
+    首次挂载时构造：重复注册零装配工作。
     """
-    read_auth_dependency = create_bearer_auth_dependency(
-        api_token,
-        detail="未授权访问角色绑定修复接口",
-        required_permission="character_binding:read",
-    )
-    manage_auth_dependency = create_bearer_auth_dependency(
-        api_token,
-        detail="没有修改角色绑定关系的权限",
-        required_permission="character_binding:manage",
-    )
     getter: Callable[[], object] = service_getter or get_binding_repair_service
+
+    def _factory(recorder: ManagementAuditRecorder) -> APIRouter:
+        return _create_character_binding_repair_router(
+            read_auth_dependency=create_bearer_auth_dependency(
+                api_token,
+                detail="未授权访问角色绑定修复接口",
+                required_permission="character_binding:read",
+            ),
+            manage_auth_dependency=create_bearer_auth_dependency(
+                api_token,
+                detail="没有修改角色绑定关系的权限",
+                required_permission="character_binding:manage",
+            ),
+            recorder=recorder,
+            getter=getter,
+        )
+
     mount_management_router(
         app,
         registration_id="character-binding-repair",
         allowed_origins=allowed_origins,
         audit_recorder=audit_recorder,
-        router_factory=lambda recorder: _create_character_binding_repair_router(
-            read_auth_dependency=read_auth_dependency,
-            manage_auth_dependency=manage_auth_dependency,
-            recorder=recorder,
-            getter=getter,
-        ),
+        router_factory=_factory,
     )

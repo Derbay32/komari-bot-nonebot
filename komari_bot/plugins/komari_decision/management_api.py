@@ -501,7 +501,7 @@ def register_decision_api(
     runtime = get_decision_runtime()
     mount_management_router(
         app,
-        registration_id="komari-decision",
+        registration_id=_REGISTRATION_ID,
         allowed_origins=allowed_origins,
         audit_recorder=audit_recorder,
         router_factory=lambda recorder: create_decision_router(
