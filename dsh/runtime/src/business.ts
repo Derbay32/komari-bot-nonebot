@@ -192,9 +192,30 @@ interface LiveTask {
   handle: AgentHandle | undefined
 }
 
+function cloneTaskDataValue(value: JsonValue): JsonValue {
+  if (Array.isArray(value)) return value.map((item) => cloneTaskDataValue(item))
+  if (isPlainObject(value)) {
+    const clone: { [key: string]: JsonValue } = {}
+    for (const [key, child] of Object.entries(value)) {
+      // defineProperty mirrors JSON.parse: a literal `__proto__` key stays a
+      // data property and never mutates the clone's prototype.
+      Object.defineProperty(clone, key, {
+        value: cloneTaskDataValue(child as JsonValue),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      })
+    }
+    return clone
+  }
+  return value
+}
+
 function snapshotTaskData(data: { readonly [key: string]: JsonValue }): { readonly [key: string]: JsonValue } {
   assertJsonValue(data)
-  return deepFreezeJson(JSON.parse(JSON.stringify(data)) as { [key: string]: JsonValue })
+  // A JSON round-trip would normalize `-0` to `+0`; this clone keeps every
+  // wire value verbatim so the single decoder can reject negative zero.
+  return deepFreezeJson(cloneTaskDataValue(data) as { [key: string]: JsonValue })
 }
 
 function timeoutSentinel<T>(promise: Promise<T>, ms: number): Promise<T | typeof TIMEOUT> {
