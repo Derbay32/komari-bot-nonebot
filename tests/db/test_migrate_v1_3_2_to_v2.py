@@ -24,11 +24,10 @@ from komari_bot.plugins.embedding_provider import (
     DynamicConfigSchema as EmbeddingTuningSchema,
 )
 from komari_bot.plugins.embedding_provider import EmbeddingService
-from komari_bot.plugins.komari_help import engine as help_engine_mod
 from komari_bot.plugins.komari_help.config_schema import (
     DynamicConfigSchema as HelpConfigSchema,
 )
-from komari_bot.plugins.komari_help.engine import HelpEngine
+from komari_bot.plugins.komari_help.engine import create_standalone_help_engine
 from komari_bot.plugins.komari_knowledge.config_schema import (
     DynamicConfigSchema as KnowledgeConfigSchema,
 )
@@ -688,14 +687,7 @@ async def test_migrated_target_chains_with_vector_sync_and_semantic_search() -> 
                     EmbeddingTuningSchema(),
                 )
             )
-            orig_h_mode = help_engine_mod.state.nonebot_mode
-            orig_h_cfg = help_engine_mod.state.standalone_config
-            help_engine_mod.state.nonebot_mode = False
-            help_engine_mod.state.standalone_config = HelpConfigSchema(
-                help_enabled=True,
-                similarity_threshold=0.0,
-            )
-            # 知识库走 ADR-0020 显式独立工厂：连接池、配置与嵌入服务均显式传入。
+            # 知识库与帮助库都走 ADR-0020 显式独立工厂：连接池、配置与嵌入服务均显式传入。
             k_engine = await create_standalone_knowledge_engine(
                 pool=pg_pool,
                 config=KnowledgeConfigSchema(
@@ -704,12 +696,17 @@ async def test_migrated_target_chains_with_vector_sync_and_semantic_search() -> 
                 ),
                 embedding_service=embed_svc,
             )
-            h_engine = HelpEngine()
+            h_engine = await create_standalone_help_engine(
+                pool=pg_pool,
+                config=HelpConfigSchema(
+                    help_enabled=True,
+                    similarity_threshold=0.0,
+                ),
+                embedding_service=embed_svc,
+            )
             try:
                 await k_engine.initialize()
-                h_engine._pool = pg_pool
-                h_engine._embedding_service = embed_svc
-                h_engine._initialized = True
+                await h_engine.initialize()
 
                 k_results = await k_engine.search("小鞠知花非常喜欢吃布丁", limit=5)
                 assert any("小鞠知花非常喜欢吃布丁" in r.content for r in k_results)
@@ -719,10 +716,7 @@ async def test_migrated_target_chains_with_vector_sync_and_semantic_search() -> 
             finally:
                 await k_engine.close()
                 await h_engine.close()
-                await embed_svc.cleanup()
                 await pg_pool.close()
-                help_engine_mod.state.nonebot_mode = orig_h_mode
-                help_engine_mod.state.standalone_config = orig_h_cfg
     finally:
         await drop_scratch_database(str(src_scratch["database"]))
         await drop_scratch_database(str(dst_scratch["database"]))

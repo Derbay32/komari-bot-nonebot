@@ -47,7 +47,7 @@ async def test_unconfigured_database_url_skips_engine_initialization(
 ) -> None:
     called = False
 
-    async def _initialize() -> object:
+    async def _initialize(_build_engine: object) -> object:
         nonlocal called
         called = True
         return None
@@ -67,7 +67,7 @@ async def test_configured_database_url_proceeds_to_engine_initialization(
 ) -> None:
     called = False
 
-    async def _initialize() -> object:
+    async def _initialize(_build_engine: object) -> object:
         nonlocal called
         called = True
         return None

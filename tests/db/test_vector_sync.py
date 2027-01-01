@@ -776,27 +776,18 @@ async def test_e2e_populated_recompute_4096_with_disabled_switches_and_engines(
             )
 
             from komari_bot.plugins.komari_help import engine as help_engine_mod
+            from komari_bot.plugins.komari_help.engine import (
+                create_standalone_help_engine,
+            )
             from komari_bot.plugins.komari_knowledge import engine as know_engine_mod
             from komari_bot.plugins.komari_knowledge.engine import (
                 create_standalone_knowledge_engine,
             )
 
-            orig_h_mode = help_engine_mod.state.nonebot_mode
-            orig_h_cfg = help_engine_mod.state.standalone_config
-            help_engine_mod.state.nonebot_mode = False
-            help_engine_mod.state.standalone_config = (
-                help_engine_mod.DynamicConfigSchema(
-                    help_enabled=True, similarity_threshold=0.0
-                )
-            )
-
             pg_pool = await asyncpg.create_pool(dsn=to_asyncpg_url(url))
             assert pg_pool is not None
-            monkeypatch.setattr(
-                help_engine_mod, "get_shared_orm_connection_pool", lambda: pg_pool
-            )
 
-            # 知识库走 ADR-0020 显式独立工厂：连接池、配置对象显式传入，
+            # 两个插件都走 ADR-0020 显式独立工厂：连接池、配置对象显式传入，
             # 独立嵌入服务由 dotenv + PG 调优参数构造。
             k_engine = await create_standalone_knowledge_engine(
                 pool=pg_pool,
@@ -804,7 +795,12 @@ async def test_e2e_populated_recompute_4096_with_disabled_switches_and_engines(
                     knowledge_enabled=True, similarity_threshold=0.0
                 ),
             )
-            h_engine = help_engine_mod.HelpEngine()
+            h_engine = await create_standalone_help_engine(
+                pool=pg_pool,
+                config=help_engine_mod.DynamicConfigSchema(
+                    help_enabled=True, similarity_threshold=0.0
+                ),
+            )
             try:
                 await k_engine.initialize()
                 await h_engine.initialize()
@@ -812,10 +808,9 @@ async def test_e2e_populated_recompute_4096_with_disabled_switches_and_engines(
                 k_service = k_engine.embedding_service
                 assert k_service is not None
                 assert k_service.config.request_connect_timeout_seconds == 11.5
-                assert (
-                    h_engine._embedding_service.config.request_connect_timeout_seconds
-                    == 11.5
-                )
+                h_service = h_engine.embedding_service
+                assert h_service is not None
+                assert h_service.config.request_connect_timeout_seconds == 11.5
 
                 k_results = await k_engine.search("小鞠喜欢焦糖布丁", limit=5)
                 assert any("小鞠喜欢焦糖布丁" in r.content for r in k_results)
@@ -826,8 +821,6 @@ async def test_e2e_populated_recompute_4096_with_disabled_switches_and_engines(
                 await k_engine.close()
                 await h_engine.close()
                 await pg_pool.close()
-                help_engine_mod.state.nonebot_mode = orig_h_mode
-                help_engine_mod.state.standalone_config = orig_h_cfg
     finally:
         await drop_scratch_database(str(scratch["database"]))
 

@@ -1,21 +1,37 @@
-"""Komari Help 帮助文档核心引擎。"""
+"""Komari Help 帮助文档核心引擎。
+
+本模块只是共享混合检索存储深模块
+（:mod:`komari_bot.db.hybrid_retrieval`）之上的薄领域适配器：
+
+- 初始化、向量维度核对、版本化关键词索引、查询预算与改写、两层混合检索、
+  ``limit <= 0`` 早退、查询前准入回调、分页列表与 ``xmin::text`` 安全更新全部
+  由共享模块承接；
+- 本模块只保留帮助库专属的表级描述（表名、投影、排序、分词匹配、编码文本、
+  可更新列）、插件元数据扫描租约与 ``is_auto_generated`` 同步等帮助领域操作。
+
+运行期依赖（连接池、向量化适配器、配置读取器、期望维度读取器）一律由插件
+入口或 :func:`create_standalone_help_engine` 显式注入：本模块不再探测
+``sys.modules``，也不深导入配置管理插件的内部存储模块。
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 from collections import defaultdict
-from typing import Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
+from komari_bot.db.hybrid_retrieval import (
+    UNSET,
+    HybridRetrievalDescriptor,
+    HybridRetrievalStore,
+    UpdateField,
+)
 from komari_bot.db.orm_connection import get_shared_orm_connection_pool
-from komari_bot.db.pgvector_schema import ensure_vector_column_dimension
 from komari_bot.db.sql_like_utils import escape_like_pattern
-from komari_bot.db.versioned_keyword_index import VersionedKeywordIndex
 from komari_bot.llm.content_budget import (
     CONTENT_TEXT_BUDGET,
     IDENTIFIER_TEXT_BUDGET,
-    KEYWORD_TEXT_BUDGET,
     NOTES_TEXT_BUDGET,
     QUERY_TEXT_BUDGET,
     TITLE_TEXT_BUDGET,
@@ -28,198 +44,364 @@ from komari_bot.llm.content_budget import (
 from .config_schema import DynamicConfigSchema
 from .models import HelpCategory, HelpEntry, HelpSearchResult
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from komari_bot.db.versioned_keyword_index import KeywordIndexEntries
+
+__all__ = [
+    "HELP_RETRIEVAL_DESCRIPTOR",
+    "UNSET",
+    "HelpEngine",
+    "configure_config_reader",
+    "create_standalone_help_engine",
+    "get_config",
+    "get_disabled_auto_help_plugins",
+    "get_engine",
+    "initialize_engine",
+]
+
 
 class PluginState:
     """存放插件全局运行状态的容器。"""
 
     def __init__(self) -> None:
-        self.nonebot_mode: bool = "nonebot" in sys.modules
-        self.standalone_config: DynamicConfigSchema | None = None
         self.engine: HelpEngine | None = None
-        self.logger: logging.Logger | Any = logging.getLogger("komari_help")
+        # 共享层与本模块统一使用标准库 logging：NoneBot 已经把 stdlib 日志
+        # 重定向到 loguru，因此既保持无框架依赖又沿用既有日志出口。
+        self.logger: logging.Logger = logging.getLogger("komari_help")
+        self.config_reader: Callable[[], DynamicConfigSchema] | None = None
 
 
+# 初始化全局状态单例
 state = PluginState()
-_engine_initialize_lock: asyncio.Lock | None = None
-_engine_initialize_lock_loop: asyncio.AbstractEventLoop | None = None
 
 
-def _get_engine_initialize_lock() -> asyncio.Lock:
-    """获取绑定当前事件循环的全局初始化锁。"""
-    global _engine_initialize_lock, _engine_initialize_lock_loop  # noqa: PLW0603
-    loop = asyncio.get_running_loop()
-    if _engine_initialize_lock is None or _engine_initialize_lock_loop is not loop:
-        _engine_initialize_lock = asyncio.Lock()
-        _engine_initialize_lock_loop = loop
-    return _engine_initialize_lock
+def configure_config_reader(reader: Callable[[], DynamicConfigSchema]) -> None:
+    """由插件入口显式注入进程级配置读取器（ADR-0020：不做框架探测）。
 
-if state.nonebot_mode:
-    try:
-        from nonebot import logger as nb_logger
-        from nonebot.plugin import require
-
-        require("config_manager")
-        from komari_bot.plugins import config_manager as config_manager_plugin
-
-        config_manager = config_manager_plugin.get_config_manager(
-            "komari_help", DynamicConfigSchema
-        )
-        state.logger = nb_logger
-    except (ImportError, RuntimeError):
-        state.nonebot_mode = False
-        config_manager = None
-        state.logger = logging.getLogger("komari_help")
-
-
-def _load_standalone_config() -> DynamicConfigSchema:
-    try:
-        from komari_bot.plugins.config_manager.storage import get_config_storage
-
-        stored = get_config_storage().fetch("komari_help")
-    except Exception as exc:
-        state.logger.warning(f"[Komari Help] PG 配置读取失败: {exc}，使用默认配置")
-        return DynamicConfigSchema()
-    if stored is None:
-        state.logger.warning("[Komari Help] PG 中无配置，使用默认配置")
-        return DynamicConfigSchema()
-    state.logger.info("[Komari Help] 已从 PostgreSQL 加载独立模式配置")
-    return DynamicConfigSchema(**stored.config_data)
+    独立非 NoneBot 运行期由 :func:`create_standalone_help_engine` 直接接收配置
+    对象，不需要装配本读取器。
+    """
+    state.config_reader = reader
 
 
 def get_config() -> DynamicConfigSchema:
-    if state.nonebot_mode:
-        assert config_manager is not None, (
-            "config_manager 应该在 NoneBot 模式下已初始化"
-        )
-        return cast("DynamicConfigSchema", config_manager.get())
-    if state.standalone_config is None:
-        state.standalone_config = _load_standalone_config()
-    return state.standalone_config
+    """读取当前帮助插件配置（读取器由插件入口显式注入）。"""
+    reader = state.config_reader
+    if reader is None:
+        msg = "帮助插件配置读取器尚未注入；请通过插件入口或显式工厂装配"
+        raise RuntimeError(msg)
+    return reader()
 
 
-def get_disabled_auto_help_plugins() -> set[str]:
-    raw_value = getattr(get_config(), "disabled_auto_help_plugins", [])
+def _select_disabled_auto_help_plugins(config: DynamicConfigSchema) -> set[str]:
+    raw_value = getattr(config, "disabled_auto_help_plugins", [])
     if not isinstance(raw_value, list):
         return set()
     return {str(plugin_name) for plugin_name in raw_value if str(plugin_name).strip()}
 
 
-UNSET: Final[object] = object()
+def get_disabled_auto_help_plugins() -> set[str]:
+    """读取被排除在自动扫描之外的插件名集合。"""
+    return _select_disabled_auto_help_plugins(get_config())
+
+
 HELP_SCAN_LEASE_NAME: Final[str] = "plugin_metadata"
 HELP_SCAN_LEASE_SECONDS_MIN: Final[int] = 10
 HELP_SCAN_LEASE_SECONDS_MAX: Final[int] = 3600
 HELP_UPDATE_MAX_RETRIES: Final[int] = 5
 
 
-class HelpEngine:
-    """帮助文档检索与管理引擎。"""
+def _tokenize(text: str) -> list[str]:
+    """按 ``/`` 与 ``-`` 切分帮助文本，保留整体与拆分后的 token。"""
+    cleaned = text.strip().lower()
+    if not cleaned:
+        return []
+    parts = {cleaned}
+    for chunk in cleaned.replace("/", " ").replace("-", " ").split():
+        stripped = chunk.strip()
+        if stripped:
+            parts.add(stripped)
+    return sorted(parts)
 
-    def __init__(self) -> None:
-        self._pool: Any = None
-        self._embedding_service: Any = None
-        self._keyword_index = VersionedKeywordIndex("komari_help")
-        self._initialize_lock: asyncio.Lock | None = None
-        self._initialize_lock_loop: asyncio.AbstractEventLoop | None = None
-        self._initialized = False
+
+async def _load_keyword_index_entries(conn: Any) -> dict[str, set[int]]:
+    """从同一数据库快照加载帮助关键词映射（索引全部行）。
+
+    自动生成的帮助条目常常没有 ``keywords``，标题与插件名同样必须进入
+    索引，因此这里不做任何数组长度过滤。
+    """
+    rows = await conn.fetch(
+        """
+        SELECT id, title, plugin_name, keywords
+        FROM komari_help
+        """
+    )
+    entries: dict[str, set[int]] = defaultdict(set)
+    for row in rows:
+        help_id = int(row["id"])
+        pieces = [
+            *list(row.get("keywords") or []),
+            str(row.get("title") or ""),
+            str(row.get("plugin_name") or ""),
+        ]
+        for piece in pieces:
+            for token in _tokenize(piece):
+                entries[token].add(help_id)
+    return entries
+
+
+def _match_keyword_entries(entries: KeywordIndexEntries, query: str) -> set[int]:
+    """第一层匹配：查询 token 精确命中索引 token，或是索引 token 的子串。"""
+    query_tokens = _tokenize(query)
+    matched_ids: set[int] = set()
+    for token in query_tokens:
+        matched_ids.update(entries.get(token, frozenset()))
+        for indexed_token, help_ids in entries.items():
+            if token and token in indexed_token:
+                matched_ids.update(help_ids)
+    return matched_ids
+
+
+def _build_search_result(
+    row: Mapping[str, Any],
+    source: str,
+) -> HelpSearchResult:
+    """把数据库行映射为帮助检索结果。"""
+    return HelpSearchResult(
+        id=int(row["id"]),
+        category=row["category"],
+        plugin_name=row.get("plugin_name"),
+        title=str(row["title"]),
+        content=str(row["content"]),
+        similarity=1.0 if source == "keyword" else float(row["similarity"]),
+        source="keyword" if source == "keyword" else "vector",
+    )
+
+
+def _build_help_entry(row: Mapping[str, Any]) -> HelpEntry:
+    """把数据库记录转换为帮助条目模型。"""
+    return HelpEntry(
+        id=int(row["id"]),
+        category=row["category"],
+        plugin_name=row.get("plugin_name"),
+        keywords=list(row.get("keywords") or []),
+        title=str(row["title"]),
+        content=str(row["content"]),
+        notes=row.get("notes"),
+        is_auto_generated=bool(row.get("is_auto_generated", False)),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _build_list_filter(
+    query: str | None,
+    category: object | None,
+) -> tuple[str, list[object]]:
+    """构造帮助列表过滤条件（标题/正文/插件名/关键词 + 分类）。"""
+    conditions: list[str] = []
+    params: list[object] = []
+    param_idx = 1
+
+    if query is not None:
+        keyword = query.strip()
+        if keyword:
+            validate_text_budget(
+                keyword,
+                label="列表查询文本",
+                budget=QUERY_TEXT_BUDGET,
+            )
+            pattern = f"%{escape_like_pattern(keyword)}%"
+            conditions.append(
+                f"""
+                    (
+                        title ILIKE ${param_idx} ESCAPE '\\'
+                        OR content ILIKE ${param_idx} ESCAPE '\\'
+                        OR COALESCE(plugin_name, '') ILIKE ${param_idx} ESCAPE '\\'
+                        OR EXISTS (
+                            SELECT 1
+                            FROM unnest(COALESCE(keywords, ARRAY[]::text[])) AS keyword
+                            WHERE keyword ILIKE ${param_idx} ESCAPE '\\'
+                        )
+                    )
+                    """
+            )
+            params.append(pattern)
+            param_idx += 1
+
+    if category is not None:
+        conditions.append(f"category = ${param_idx}")
+        params.append(category)
+        param_idx += 1
+
+    if not conditions:
+        return ("", params)
+    return (f"WHERE {' AND '.join(conditions)}", params)
+
+
+def _normalize_update_title(value: object) -> object:
+    assert isinstance(value, str), "title 更新值必须是字符串"
+    return normalize_required_text(
+        value,
+        label="帮助标题",
+        budget=TITLE_TEXT_BUDGET,
+    )
+
+
+def _normalize_update_content(value: object) -> object:
+    assert isinstance(value, str), "content 更新值必须是字符串"
+    return normalize_required_text(
+        value,
+        label="帮助内容",
+        budget=CONTENT_TEXT_BUDGET,
+    )
+
+
+def _normalize_update_keywords(value: object) -> object:
+    assert isinstance(value, list), "keywords 更新值必须是字符串列表"
+    return normalize_keywords(value, require_nonempty=False)
+
+
+def _normalize_update_category(value: object) -> object:
+    assert isinstance(value, str), "category 更新值必须是字符串"
+    return cast("HelpCategory", value)
+
+
+def _normalize_update_plugin_name(value: object) -> object:
+    assert value is None or isinstance(value, str), "plugin_name 更新值必须是字符串或 None"
+    return normalize_optional_text(
+        value,
+        label="插件名",
+        budget=IDENTIFIER_TEXT_BUDGET,
+    )
+
+
+def _normalize_update_notes(value: object) -> object:
+    assert value is None or isinstance(value, str), "notes 更新值必须是字符串或 None"
+    return normalize_optional_text(
+        value,
+        label="备注",
+        budget=NOTES_TEXT_BUDGET,
+    )
+
+
+HELP_RETRIEVAL_DESCRIPTOR: Final[HybridRetrievalDescriptor] = HybridRetrievalDescriptor(
+    table_name="komari_help",
+    index_name="komari_help",
+    dimension_label="KomariHelp",
+    keyword_entries_loader=_load_keyword_index_entries,
+    keyword_matcher=_match_keyword_entries,
+    hit_projection="id, category, plugin_name, title, content",
+    hit_order_clause="ORDER BY created_at DESC",
+    build_hit=_build_search_result,
+    list_projection=(
+        "id, category, plugin_name, keywords, title, content, notes, "
+        "is_auto_generated, created_at, updated_at"
+    ),
+    build_list_entry=_build_help_entry,
+    build_list_filter=_build_list_filter,
+    update_fields=(
+        UpdateField(
+            column="title",
+            normalize=_normalize_update_title,
+            reembed=True,
+        ),
+        UpdateField(
+            column="content",
+            normalize=_normalize_update_content,
+            reembed=True,
+        ),
+        UpdateField(
+            column="keywords",
+            normalize=_normalize_update_keywords,
+        ),
+        UpdateField(
+            column="category",
+            normalize=_normalize_update_category,
+        ),
+        UpdateField(
+            column="plugin_name",
+            normalize=_normalize_update_plugin_name,
+        ),
+        UpdateField(
+            column="notes",
+            normalize=_normalize_update_notes,
+        ),
+    ),
+    build_update_embedding_text=lambda row: f"{row['title']}\n{row['content']}",
+    update_conflict_message="帮助条目被并发修改次数过多，请稍后重试",
+    max_update_attempts=HELP_UPDATE_MAX_RETRIES,
+)
+
+
+class HelpEngine:
+    """帮助文档检索与管理引擎（共享混合检索存储的领域适配器）。"""
+
+    def __init__(
+        self,
+        *,
+        store: HybridRetrievalStore,
+        embedding_service: Any = None,
+        config_reader: Callable[[], DynamicConfigSchema] | None = None,
+    ) -> None:
+        """装配帮助引擎。
+
+        Args:
+            store: 已注入连接池、向量化适配器与配置读取器的共享检索存储。
+            embedding_service: 独立运行模式下本引擎负责关闭的嵌入服务；
+                NoneBot 运行期由插件注入全局适配器，此处为 ``None``。
+            config_reader: 帮助领域配置读取器（扫描排除名单）；缺省回落到
+                由插件入口注入的进程级读取器。
+        """
+        self._store = store
+        self._embedding_service = embedding_service
+        self._config_reader = config_reader
+
+    @property
+    def embedding_service(self) -> Any:
+        """本引擎负责关闭的独立嵌入服务（NoneBot 运行期为 ``None``）。"""
+        return self._embedding_service
+
+    def _read_config(self) -> DynamicConfigSchema:
+        if self._config_reader is not None:
+            return self._config_reader()
+        return get_config()
 
     async def initialize(self) -> None:
-        """单飞初始化帮助引擎。"""
-        async with self._get_initialize_lock():
-            if self._initialized:
-                return
-            await self._initialize_once()
+        """单飞初始化共享检索存储。"""
+        await self._store.initialize()
 
-    def _get_initialize_lock(self) -> asyncio.Lock:
-        """获取绑定当前事件循环的实例初始化锁。"""
-        loop = asyncio.get_running_loop()
-        if self._initialize_lock is None or self._initialize_lock_loop is not loop:
-            self._initialize_lock = asyncio.Lock()
-            self._initialize_lock_loop = loop
-        return self._initialize_lock
+    async def close(self) -> None:
+        """关闭自有嵌入服务并重置共享检索存储的就绪状态。"""
+        errors: list[BaseException] = []
 
-    async def _initialize_once(self) -> None:
-        state.logger.info("[Komari Help] 正在初始化帮助引擎...")
-        get_config()
+        if self._embedding_service is not None:
+            try:
+                await self._embedding_service.cleanup()
+                state.logger.info("[Komari Help] 独立嵌入服务已关闭")
+            except Exception as exc:
+                errors.append(exc)
+                state.logger.exception("[Komari Help] 关闭独立嵌入服务失败")
+            finally:
+                self._embedding_service = None
 
         try:
-            if state.nonebot_mode:
-                state.logger.info("[Komari Help] 使用全局 EmbeddingProvider 服务")
-            elif getattr(self, "_embedding_service", None) is None:
-                from komari_bot.plugins.embedding_provider import (
-                    create_standalone_embedding_service,
-                )
+            await self._store.close()
+        except Exception as exc:
+            errors.append(exc)
+            state.logger.exception("[Komari Help] 关闭检索存储失败")
 
-                pool_for_tuning = (
-                    self._pool
-                    if self._pool is not None
-                    else get_shared_orm_connection_pool()
-                )
-                self._embedding_service = await create_standalone_embedding_service(
-                    "Komari Help",
-                    pool=pool_for_tuning,
-                )
-                state.logger.info("[Komari Help] 独立嵌入服务初始化完成")
+        if state.engine is self:
+            state.engine = None
 
-            if self._pool is None:
-                self._pool = get_shared_orm_connection_pool()
-                state.logger.info("[Komari Help] 已接入共享数据库引擎")
-                expected_dimension = self._resolve_expected_embedding_dimension()
-                await self._validate_embedding_dimension(expected_dimension)
-
-            await self._build_keyword_index()
-            self._initialized = True
-            state.logger.info("[Komari Help] 帮助引擎初始化完成")
-        except Exception:
-            try:
-                await self.close()
-            except Exception:
-                state.logger.exception("[Komari Help] 初始化失败后的清理失败")
-            raise
-
-    def _resolve_expected_embedding_dimension(self) -> int | None:
-        expected_dimension: int | None = None
-        if state.nonebot_mode:
-            from komari_bot.plugins import embedding_provider
-
-            get_dimension = getattr(embedding_provider, "get_embedding_dimension", None)
-            if callable(get_dimension):
-                raw_dimension = get_dimension()
-                if isinstance(raw_dimension, int):
-                    expected_dimension = raw_dimension
-                elif isinstance(raw_dimension, str):
-                    expected_dimension = int(raw_dimension)
-                elif raw_dimension is not None:
-                    msg = f"embedding_provider 返回了无效维度类型: {type(raw_dimension)!r}"
-                    raise TypeError(msg)
-        elif self._embedding_service is not None:
-            expected_dimension = int(self._embedding_service.config.embedding_dimension)
-        return expected_dimension
-
-    async def _validate_embedding_dimension(
-        self, expected_dimension: int | None
-    ) -> None:
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-        await ensure_vector_column_dimension(
-            self._pool,
-            table_name="komari_help",
-            column_name="embedding",
-            expected_dimension=expected_dimension,
-            label="KomariHelp",
-        )
-
-    async def _build_keyword_index(self) -> None:
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-
-        await self._keyword_index.rebuild(
-            self._pool,
-            self._load_keyword_index_entries,
-        )
+        if errors:
+            raise errors[0]
 
     async def rebuild_keyword_index(self) -> None:
         """公开的索引重建入口，避免扫描器依赖引擎私有实现。"""
-        await self._build_keyword_index()
+        await self._store.rebuild_keyword_index()
 
     @staticmethod
     def _validate_scan_lease(owner_token: str, lease_seconds: int) -> str:
@@ -251,10 +433,9 @@ class HelpEngine:
         lease_seconds: int,
     ) -> bool:
         """跨 worker 原子抢占插件元数据扫描租约。"""
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
         normalized_owner = self._validate_scan_lease(owner_token, lease_seconds)
-        async with self._pool.acquire() as conn:
+        pool = self._store.pool
+        async with pool.acquire() as conn:
             claimed_owner = await conn.fetchval(
                 """
                 INSERT INTO komari_help_scan_leases (
@@ -290,10 +471,9 @@ class HelpEngine:
         lease_seconds: int,
     ) -> bool:
         """仅允许当前且尚未过期的 owner 续租扫描任务。"""
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
         normalized_owner = self._validate_scan_lease(owner_token, lease_seconds)
-        async with self._pool.acquire() as conn:
+        pool = self._store.pool
+        async with pool.acquire() as conn:
             renewed_owner = await conn.fetchval(
                 """
                 UPDATE komari_help_scan_leases
@@ -315,12 +495,15 @@ class HelpEngine:
 
     async def release_scan_lease(self, owner_token: str) -> None:
         """幂等释放属于当前 owner 的扫描租约。"""
-        if self._pool is None:
-            return
         normalized_owner = owner_token.strip()
         if not normalized_owner:
             return
-        async with self._pool.acquire() as conn:
+        try:
+            pool = self._store.pool
+        except RuntimeError:
+            # 检索存储尚未初始化：没有本 worker 持有的租约可释放。
+            return
+        async with pool.acquire() as conn:
             await conn.execute(
                 """
                 DELETE FROM komari_help_scan_leases
@@ -331,231 +514,27 @@ class HelpEngine:
                 normalized_owner,
             )
 
-    async def _load_keyword_index_entries(self, conn: Any) -> dict[str, set[int]]:
-        """从同一数据库快照加载帮助关键词映射。"""
-        rows = await conn.fetch(
-            """
-            SELECT id, title, plugin_name, keywords
-            FROM komari_help
-            """
-        )
-        entries: dict[str, set[int]] = defaultdict(set)
-        for row in rows:
-            help_id = int(row["id"])
-            pieces = [
-                *list(row.get("keywords") or []),
-                str(row.get("title") or ""),
-                str(row.get("plugin_name") or ""),
-            ]
-            for piece in pieces:
-                for token in self._tokenize(piece):
-                    entries[token].add(help_id)
-        return entries
-
-    async def _ensure_keyword_index_fresh(self) -> None:
-        """按版本戳刷新其他 worker 已修改的索引。"""
-        if self._pool is None:
-            return
-        await self._keyword_index.ensure_fresh(
-            self._pool,
-            self._load_keyword_index_entries,
-        )
-
-    async def _get_embedding(self, text: str) -> list[float]:
-        if state.nonebot_mode:
-            from komari_bot.plugins import embedding_provider
-
-            return await embedding_provider.embed(text)
-        if self._embedding_service is None:
-            raise RuntimeError("独立嵌入服务未初始化")
-        return await self._embedding_service.embed(text)
-
-    def _rewrite_query(self, query: str) -> str:
-        rewritten = query
-        for old, new in get_config().query_rewrite_rules.items():
-            rewritten = rewritten.replace(old, new)
-        return rewritten
-
-    @staticmethod
-    def _tokenize(text: str) -> list[str]:
-        cleaned = text.strip().lower()
-        if not cleaned:
-            return []
-        parts = {cleaned}
-        for chunk in cleaned.replace("/", " ").replace("-", " ").split():
-            stripped = chunk.strip()
-            if stripped:
-                parts.add(stripped)
-        return sorted(parts)
-
     async def search(
         self,
         query: str,
         limit: int | None = None,
         query_vec: list[float] | None = None,
+        *,
+        embedding_guard: Callable[[], bool] | None = None,
+        raw_query: bool = False,
     ) -> list[HelpSearchResult]:
-        if not query or not query.strip():
-            return []
-        raw_query = query
-        query = normalize_required_text(
+        """混合检索：关键词层优先，向量层在剩余预算内补漏。"""
+        return await self._store.search(
             query,
-            label="查询文本",
-            budget=QUERY_TEXT_BUDGET,
+            limit,
+            query_vec,
+            embedding_guard=embedding_guard,
+            raw_query=raw_query,
         )
-        if query != raw_query:
-            query_vec = None
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-
-        config = get_config()
-        result_limit = config.total_limit if limit is None else limit
-        assert isinstance(result_limit, int), "limit should be int"
-
-        original_query = query
-        query = self._rewrite_query(query)
-        validate_text_budget(
-            query,
-            label="改写后查询文本",
-            budget=QUERY_TEXT_BUDGET,
-        )
-        if query != original_query and query_vec is not None:
-            query_vec = None
-
-        results: list[HelpSearchResult] = []
-        seen_ids: set[int] = set()
-
-        keyword_hits = await self._layer1_keyword_search(
-            query, min(result_limit, config.layer1_limit)
-        )
-        for hit in keyword_hits:
-            if hit.id in seen_ids:
-                continue
-            results.append(hit)
-            seen_ids.add(hit.id)
-
-        vector_limit = min(max(result_limit - len(results), 0), config.layer2_limit)
-        if vector_limit > 0:
-            vector_hits = await self._layer2_vector_search(
-                query,
-                vector_limit,
-                seen_ids,
-                query_vec=query_vec,
-            )
-            for hit in vector_hits:
-                if hit.id in seen_ids:
-                    continue
-                results.append(hit)
-                seen_ids.add(hit.id)
-
-        return results[:result_limit]
 
     async def search_by_keyword(self, keyword: str) -> list[HelpSearchResult]:
-        if not keyword.strip():
-            return []
-        keyword = normalize_required_text(
-            keyword,
-            label="关键词查询",
-            budget=KEYWORD_TEXT_BUDGET,
-        )
-        await self._ensure_keyword_index_fresh()
-        if not self._keyword_index.loaded:
-            return []
-        keyword_lower = keyword.lower().strip()
-        entries = self._keyword_index.entries
-        if keyword_lower not in entries:
-            return []
-        if self._pool is None:
-            return []
-
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT id, category, plugin_name, title, content
-                FROM komari_help
-                WHERE id = ANY($1)
-                ORDER BY created_at DESC
-                """,
-                list(entries[keyword_lower]),
-            )
-        return [
-            self._build_search_result(dict(row), similarity=1.0, source="keyword")
-            for row in rows
-        ]
-
-    async def _layer1_keyword_search(
-        self, query: str, limit: int
-    ) -> list[HelpSearchResult]:
-        await self._ensure_keyword_index_fresh()
-        if not self._keyword_index.loaded or limit <= 0:
-            return []
-        query_tokens = self._tokenize(query)
-        matched_ids: set[int] = set()
-        entries = self._keyword_index.entries
-        for token in query_tokens:
-            matched_ids.update(entries.get(token, frozenset()))
-            for indexed_token, help_ids in entries.items():
-                if token and token in indexed_token:
-                    matched_ids.update(help_ids)
-        if not matched_ids or self._pool is None:
-            return []
-
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT id, category, plugin_name, title, content
-                FROM komari_help
-                WHERE id = ANY($1)
-                ORDER BY created_at DESC
-                LIMIT $2
-                """,
-                list(matched_ids),
-                limit,
-            )
-        return [
-            self._build_search_result(dict(row), similarity=1.0, source="keyword")
-            for row in rows
-        ]
-
-    async def _layer2_vector_search(
-        self,
-        query: str,
-        limit: int,
-        exclude_ids: set[int],
-        query_vec: list[float] | None = None,
-    ) -> list[HelpSearchResult]:
-        if self._pool is None or limit <= 0:
-            return []
-
-        config = get_config()
-        if query_vec is None:
-            query_vec = await self._get_embedding(query)
-
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT
-                    id,
-                    category,
-                    plugin_name,
-                    title,
-                    content,
-                    1 - (embedding <=> $1::vector) AS similarity
-                FROM komari_help
-                WHERE embedding IS NOT NULL AND id != ALL($2)
-                ORDER BY embedding <=> $1::vector
-                LIMIT $3
-                """,
-                str(query_vec),
-                list(exclude_ids) if exclude_ids else [-1],
-                limit,
-            )
-        return [
-            self._build_search_result(
-                dict(row), similarity=row["similarity"], source="vector"
-            )
-            for row in rows
-            if float(row["similarity"]) >= config.similarity_threshold
-        ]
+        """按关键词精确查询帮助。"""
+        return await self._store.search_by_keyword(keyword)
 
     async def add_help(
         self,
@@ -568,8 +547,12 @@ class HelpEngine:
         *,
         is_auto_generated: bool = False,
     ) -> int:
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
+        """新增帮助条目。
+
+        预算校验先于任何数据库与外部向量化访问；向量化发生在释放数据库
+        连接之后。
+        """
+        pool = self._store.pool
         title = normalize_required_text(
             title,
             label="帮助标题",
@@ -591,8 +574,8 @@ class HelpEngine:
             label="备注",
             budget=NOTES_TEXT_BUDGET,
         )
-        embedding = await self._get_embedding(f"{title}\n{content}")
-        async with self._pool.acquire() as conn:
+        embedding = await self._store.embed_text(f"{title}\n{content}")
+        async with pool.acquire() as conn:
             help_id = await conn.fetchval(
                 """
                 INSERT INTO komari_help (
@@ -610,7 +593,7 @@ class HelpEngine:
                 is_auto_generated,
                 str(embedding),
             )
-        await self._build_keyword_index()
+        await self._store.rebuild_keyword_index()
         return int(help_id)
 
     async def sync_auto_generated_help(
@@ -624,11 +607,11 @@ class HelpEngine:
         notes: str | None = None,
         rebuild_index: bool = True,
     ) -> bool:
-        if plugin_name in get_disabled_auto_help_plugins():
+        """同步插件元数据生成的帮助条目（人工条目永不覆盖）。"""
+        if plugin_name in _select_disabled_auto_help_plugins(self._read_config()):
             return False
 
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
+        pool = self._store.pool
 
         plugin_name = normalize_required_text(
             plugin_name,
@@ -652,7 +635,7 @@ class HelpEngine:
             budget=NOTES_TEXT_BUDGET,
         )
 
-        async with self._pool.acquire() as conn:
+        async with pool.acquire() as conn:
             existing_row = await conn.fetchrow(
                 """
                 SELECT
@@ -688,8 +671,8 @@ class HelpEngine:
 
         # 外部 embedding 调用不能占用 PostgreSQL 连接；写回由部分唯一索引和
         # UPSERT 保证多个 worker 即使同时到达也只保留一条自动帮助。
-        embedding = await self._get_embedding(f"{title}\n{content}")
-        async with self._pool.acquire() as conn:
+        embedding = await self._store.embed_text(f"{title}\n{content}")
+        async with pool.acquire() as conn:
             changed_id = await conn.fetchval(
                 """
                 INSERT INTO komari_help (
@@ -746,13 +729,12 @@ class HelpEngine:
         if changed_id is None:
             return False
         if rebuild_index:
-            await self._build_keyword_index()
+            await self._store.rebuild_keyword_index()
         return True
 
     async def get_help(self, hid: int) -> HelpEntry | None:
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-        async with self._pool.acquire() as conn:
+        """按 ID 获取单条帮助条目。"""
+        async with self._store.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT id, category, plugin_name, keywords, title, content, notes,
@@ -764,7 +746,7 @@ class HelpEngine:
             )
         if row is None:
             return None
-        return self._build_help_entry(dict(row))
+        return _build_help_entry(dict(row))
 
     async def list_help(
         self,
@@ -774,65 +756,13 @@ class HelpEngine:
         query: str | None = None,
         category: HelpCategory | None = None,
     ) -> tuple[list[HelpEntry], int]:
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-
-        conditions: list[str] = []
-        params: list[object] = []
-        param_idx = 1
-
-        if query is not None:
-            keyword = query.strip()
-            if keyword:
-                validate_text_budget(
-                    keyword,
-                    label="列表查询文本",
-                    budget=QUERY_TEXT_BUDGET,
-                )
-                pattern = f"%{escape_like_pattern(keyword)}%"
-                conditions.append(
-                    f"""
-                    (
-                        title ILIKE ${param_idx} ESCAPE '\\'
-                        OR content ILIKE ${param_idx} ESCAPE '\\'
-                        OR COALESCE(plugin_name, '') ILIKE ${param_idx} ESCAPE '\\'
-                        OR EXISTS (
-                            SELECT 1
-                            FROM unnest(COALESCE(keywords, ARRAY[]::text[])) AS keyword
-                            WHERE keyword ILIKE ${param_idx} ESCAPE '\\'
-                        )
-                    )
-                    """
-                )
-                params.append(pattern)
-                param_idx += 1
-
-        if category is not None:
-            conditions.append(f"category = ${param_idx}")
-            params.append(category)
-            param_idx += 1
-
-        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-
-        count_query = f"""
-            SELECT COUNT(*)
-            FROM komari_help
-            {where_clause}
-        """
-        data_query = f"""
-            SELECT id, category, plugin_name, keywords, title, content, notes,
-                   is_auto_generated, created_at, updated_at
-            FROM komari_help
-            {where_clause}
-            ORDER BY created_at DESC
-            LIMIT ${param_idx}
-            OFFSET ${param_idx + 1}
-        """
-
-        async with self._pool.acquire() as conn:
-            total = await conn.fetchval(count_query, *params)
-            rows = await conn.fetch(data_query, *params, limit, offset)
-        return [self._build_help_entry(dict(row)) for row in rows], int(total)
+        """分页获取帮助列表，并支持标题/正文/插件名/关键词过滤。"""
+        return await self._store.list_page(
+            limit=limit,
+            offset=offset,
+            query=query,
+            category=category,
+        )
 
     async def delete_auto_generated_help_by_plugins(
         self,
@@ -840,15 +770,15 @@ class HelpEngine:
         *,
         rebuild_index: bool = True,
     ) -> int:
+        """删除指定插件自动生成的帮助条目，返回删除条数。"""
         normalized_plugin_names = {
             plugin_name.strip() for plugin_name in plugin_names if plugin_name.strip()
         }
         if not normalized_plugin_names:
             return 0
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
+        pool = self._store.pool
 
-        async with self._pool.acquire() as conn:
+        async with pool.acquire() as conn:
             result = await conn.execute(
                 """
                 DELETE FROM komari_help
@@ -860,18 +790,18 @@ class HelpEngine:
 
         deleted_count = int(str(result).split()[-1]) if result else 0
         if deleted_count > 0 and rebuild_index:
-            await self._build_keyword_index()
+            await self._store.rebuild_keyword_index()
         return deleted_count
 
     async def delete_help(self, hid: int) -> bool:
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-        async with self._pool.acquire() as conn:
+        """删除帮助条目。"""
+        pool = self._store.pool
+        async with pool.acquire() as conn:
             row = await conn.fetchrow("SELECT id FROM komari_help WHERE id = $1", hid)
             if row is None:
                 return False
             await conn.execute("DELETE FROM komari_help WHERE id = $1", hid)
-        await self._build_keyword_index()
+        await self._store.rebuild_keyword_index()
         return True
 
     async def update_help(
@@ -885,203 +815,20 @@ class HelpEngine:
         plugin_name: str | None | object = UNSET,
         notes: str | None | object = UNSET,
     ) -> bool:
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-        if all(
-            value is UNSET
-            for value in [title, content, keywords, category, plugin_name, notes]
-        ):
-            raise ValueError("至少提供一个要更新的字段")
+        """更新帮助条目。
 
-        has_title_update = title is not UNSET
-        title_value = ""
-        if has_title_update:
-            assert isinstance(title, str)
-            title_value = normalize_required_text(
-                title,
-                label="帮助标题",
-                budget=TITLE_TEXT_BUDGET,
-            )
-
-        has_content_update = content is not UNSET
-        content_value = ""
-        if has_content_update:
-            assert isinstance(content, str)
-            content_value = normalize_required_text(
-                content,
-                label="帮助内容",
-                budget=CONTENT_TEXT_BUDGET,
-            )
-
-        has_keywords_update = keywords is not UNSET
-        keywords_value: list[str] = []
-        if has_keywords_update:
-            assert isinstance(keywords, list)
-            keywords_value = normalize_keywords(keywords, require_nonempty=False)
-
-        has_category_update = category is not UNSET
-        category_value: HelpCategory = "other"
-        if has_category_update:
-            assert isinstance(category, str)
-            category_value = cast("HelpCategory", category)
-
-        has_plugin_name_update = plugin_name is not UNSET
-        plugin_name_value: str | None = None
-        if has_plugin_name_update:
-            assert plugin_name is None or isinstance(plugin_name, str)
-            plugin_name_value = normalize_optional_text(
-                plugin_name,
-                label="插件名",
-                budget=IDENTIFIER_TEXT_BUDGET,
-            )
-
-        has_notes_update = notes is not UNSET
-        notes_value: str | None = None
-        if has_notes_update:
-            assert notes is None or isinstance(notes, str)
-            notes_value = normalize_optional_text(
-                notes,
-                label="备注",
-                budget=NOTES_TEXT_BUDGET,
-            )
-
-        for _attempt in range(HELP_UPDATE_MAX_RETRIES):
-            async with self._pool.acquire() as conn:
-                row = await conn.fetchrow(
-                    """
-                    SELECT
-                        title,
-                        content,
-                        keywords,
-                        category,
-                        plugin_name,
-                        notes,
-                        xmin::text AS row_version
-                    FROM komari_help
-                    WHERE id = $1
-                    """,
-                    hid,
-                )
-            if row is None:
-                return False
-
-            next_title = title_value if has_title_update else str(row["title"])
-            next_content = (
-                content_value if has_content_update else str(row["content"])
-            )
-            row_version = str(row["row_version"])
-            updates: list[str] = []
-            params: list[object] = []
-            param_idx = 3
-
-            if has_title_update:
-                updates.append(f"title = ${param_idx}")
-                params.append(title_value)
-                param_idx += 1
-            if has_content_update:
-                updates.append(f"content = ${param_idx}")
-                params.append(content_value)
-                param_idx += 1
-            if has_keywords_update:
-                updates.append(f"keywords = ${param_idx}")
-                params.append(keywords_value)
-                param_idx += 1
-            if has_category_update:
-                updates.append(f"category = ${param_idx}")
-                params.append(category_value)
-                param_idx += 1
-            if has_plugin_name_update:
-                updates.append(f"plugin_name = ${param_idx}")
-                params.append(plugin_name_value)
-                param_idx += 1
-            if has_notes_update:
-                updates.append(f"notes = ${param_idx}")
-                params.append(notes_value)
-                param_idx += 1
-
-            if has_title_update or has_content_update:
-                # embedding 属于外部网络调用，必须在释放数据库连接后执行。
-                embedding = await self._get_embedding(f"{next_title}\n{next_content}")
-                updates.append(f"embedding = ${param_idx}")
-                params.append(str(embedding))
-
-            updates.append("updated_at = CURRENT_TIMESTAMP")
-            async with self._pool.acquire() as conn:
-                updated_id = await conn.fetchval(
-                    f"""
-                    UPDATE komari_help
-                    SET {", ".join(updates)}
-                    WHERE id = $1
-                      AND xmin::text = $2
-                    RETURNING id
-                    """,
-                    hid,
-                    row_version,
-                    *params,
-                )
-            if updated_id is not None:
-                await self._build_keyword_index()
-                return True
-
-        raise RuntimeError("帮助条目被并发修改次数过多，请稍后重试")
-
-    def _build_help_entry(self, payload: dict[str, Any]) -> HelpEntry:
-        return HelpEntry(
-            id=int(payload["id"]),
-            category=payload["category"],
-            plugin_name=payload.get("plugin_name"),
-            keywords=list(payload.get("keywords") or []),
-            title=str(payload["title"]),
-            content=str(payload["content"]),
-            notes=payload.get("notes"),
-            is_auto_generated=bool(payload.get("is_auto_generated", False)),
-            created_at=payload["created_at"],
-            updated_at=payload["updated_at"],
+        共享模块先读快照并释放数据库连接，再执行外部向量化，最后按
+        ``xmin::text`` 乐观并发提交；并发冲突自动重试，次数耗尽抛错。
+        """
+        return await self._store.update_row(
+            hid,
+            title=title,
+            content=content,
+            keywords=keywords,
+            category=category,
+            plugin_name=plugin_name,
+            notes=notes,
         )
-
-    def _build_search_result(
-        self,
-        payload: dict[str, Any],
-        *,
-        similarity: float,
-        source: str,
-    ) -> HelpSearchResult:
-        return HelpSearchResult(
-            id=int(payload["id"]),
-            category=payload["category"],
-            plugin_name=payload.get("plugin_name"),
-            title=str(payload["title"]),
-            content=str(payload["content"]),
-            similarity=float(similarity),
-            source=source,  # type: ignore[arg-type]
-        )
-
-    async def close(self) -> None:
-        errors: list[BaseException] = []
-        if self._embedding_service is not None:
-            try:
-                await self._embedding_service.cleanup()
-            except Exception as exc:
-                errors.append(exc)
-                state.logger.exception("[Komari Help] 关闭独立嵌入服务失败")
-            finally:
-                self._embedding_service = None
-
-        if self._pool is not None:
-            try:
-                await self._pool.close()
-            except Exception as exc:
-                errors.append(exc)
-                state.logger.exception("[Komari Help] 关闭连接池失败")
-            finally:
-                self._pool = None
-
-        await self._keyword_index.reset()
-        self._initialized = False
-        if state.engine is self:
-            state.engine = None
-        if errors:
-            raise errors[0]
 
 
 def get_engine() -> HelpEngine | None:
@@ -1089,11 +836,91 @@ def get_engine() -> HelpEngine | None:
     return state.engine
 
 
-async def initialize_engine() -> HelpEngine:
-    """初始化全局引擎实例。"""
+async def create_standalone_help_engine(
+    *,
+    pool: Any = None,
+    config: DynamicConfigSchema | None = None,
+    embedding_service: Any = None,
+    logger: logging.Logger | None = None,
+) -> HelpEngine:
+    """ADR-0020 显式独立（非 NoneBot）构造工厂。
+
+    调用方显式传入连接池、配置对象与/或独立嵌入服务，本工厂不做任何框架
+    探测；缺省使用共享 ORM 连接池、Schema 默认配置与 dotenv 构造的独立
+    嵌入服务。
+    """
+    resolved_pool = pool if pool is not None else get_shared_orm_connection_pool()
+    resolved_config = config if config is not None else DynamicConfigSchema()
+    resolved_logger = logger or state.logger
+
+    service = embedding_service
+    if service is None:
+        from komari_bot.plugins.embedding_provider import (
+            create_standalone_embedding_service,
+        )
+
+        service = await create_standalone_embedding_service(
+            "Komari Help",
+            pool=resolved_pool,
+        )
+
+    store = HybridRetrievalStore(
+        descriptor=HELP_RETRIEVAL_DESCRIPTOR,
+        pool=resolved_pool,
+        embed=service.embed,
+        config_reader=lambda: resolved_config,
+        expected_dimension_reader=lambda: int(service.config.embedding_dimension),
+        logger=resolved_logger,
+    )
+    return HelpEngine(
+        store=store,
+        embedding_service=service,
+        config_reader=lambda: resolved_config,
+    )
+
+
+async def initialize_engine(
+    build_engine: Callable[[], HelpEngine],
+) -> HelpEngine:
+    """在全局单飞锁内构造并初始化全局引擎实例。
+
+    构造方式由插件入口显式注入（NoneBot 运行期用全局服务，独立运行期用
+    :func:`create_standalone_help_engine`），引擎模块不再读取任何模块级
+    全局依赖；初始化失败不保留半成品实例。
+
+    Returns:
+        引擎实例
+    """
     async with _get_engine_initialize_lock():
         if state.engine is None:
-            engine = HelpEngine()
-            await engine.initialize()
+            engine = build_engine()
+            try:
+                await engine.initialize()
+            except Exception:
+                await _discard_failed_engine(engine)
+                raise
             state.engine = engine
+
     return state.engine
+
+
+async def _discard_failed_engine(engine: HelpEngine) -> None:
+    """初始化失败时尽力清理半成品引擎，且不覆盖原始异常。"""
+    try:
+        await engine.close()
+    except Exception:
+        state.logger.exception("[Komari Help] 初始化失败后的清理失败")
+
+
+_engine_initialize_lock: asyncio.Lock | None = None
+_engine_initialize_lock_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_engine_initialize_lock() -> asyncio.Lock:
+    """获取绑定当前事件循环的全局初始化锁。"""
+    global _engine_initialize_lock, _engine_initialize_lock_loop  # noqa: PLW0603
+    loop = asyncio.get_running_loop()
+    if _engine_initialize_lock is None or _engine_initialize_lock_loop is not loop:
+        _engine_initialize_lock = asyncio.Lock()
+        _engine_initialize_lock_loop = loop
+    return _engine_initialize_lock

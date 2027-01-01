@@ -3,18 +3,31 @@
 from __future__ import annotations
 
 import importlib
-from typing import cast
+import logging
+from typing import TYPE_CHECKING, cast
 
 from nonebot import get_driver, logger
 from nonebot.plugin import PluginMetadata, require
 
+from komari_bot.db.hybrid_retrieval import HybridRetrievalStore
 from komari_bot.db.orm_config import is_orm_database_url_configured
+from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 
 from .api import register_help_api
 from .config_schema import DynamicConfigSchema
-from .engine import UNSET, HelpEngine, get_engine, initialize_engine
+from .engine import (
+    HELP_RETRIEVAL_DESCRIPTOR,
+    UNSET,
+    HelpEngine,
+    configure_config_reader,
+    get_engine,
+    initialize_engine,
+)
 from .models import HelpCategory, HelpEntry, HelpListResponse, HelpSearchResult
 from .scanner import HelpScanAlreadyRunningError, scan_and_sync
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 require("config_manager")
 from komari_bot.plugins import config_manager as config_manager_plugin
@@ -34,6 +47,10 @@ else:
 config_manager = config_manager_plugin.get_config_manager(
     "komari_help", DynamicConfigSchema
 )
+
+# 引擎模块不探测 ``sys.modules``、也不深导入配置存储：进程级配置读取器由本
+# 入口显式注入（渲染、扫描排除名单与检索共用同一来源）。
+configure_config_reader(lambda: cast("DynamicConfigSchema", config_manager.get()))
 
 __plugin_meta__ = PluginMetadata(
     name="komari-help",
@@ -60,6 +77,27 @@ __all__ = [
     "update_help",
 ]
 
+
+def _build_runtime_engine() -> HelpEngine:
+    """按当前 NoneBot 运行时依赖显式装配帮助引擎。
+
+    共享检索存储只接收已就绪的连接池、向量化适配器、配置读取器与期望
+    维度读取器；引擎模块不再探测 ``sys.modules``，也不再深导入配置管理
+    插件的内部存储模块。
+    """
+    from komari_bot.plugins import embedding_provider
+
+    store = HybridRetrievalStore(
+        descriptor=HELP_RETRIEVAL_DESCRIPTOR,
+        pool=get_shared_orm_connection_pool(),
+        embed=embedding_provider.embed,
+        config_reader=lambda: cast("DynamicConfigSchema", config_manager.get()),
+        expected_dimension_reader=embedding_provider.get_embedding_dimension,
+        logger=logging.getLogger("komari_help"),
+    )
+    return HelpEngine(store=store)
+
+
 if driver is not None:
 
     @driver.on_startup
@@ -77,7 +115,7 @@ if driver is not None:
             return
 
         try:
-            engine = await initialize_engine()
+            engine = await initialize_engine(_build_runtime_engine)
             if config.auto_scan_on_startup:
                 try:
                     updated_count = await scan_and_sync(engine)
@@ -105,7 +143,16 @@ async def search_help(
     query: str,
     limit: int | None = None,
     query_embedding: list[float] | None = None,
+    *,
+    embedding_guard: Callable[[], bool] | None = None,
+    raw_query: bool = False,
 ) -> list[HelpSearchResult]:
+    """检索帮助条目。
+
+    ``embedding_guard`` 只保护需要即时生成查询向量的调用方（群聊准入在
+    实际向量化前裁决）；``raw_query`` 显式跳过旧查询改写规则，默认 False
+    保持既有调用方行为不变。
+    """
     engine = get_engine()
     if engine is None:
         logger.warning("[Komari Help] 引擎未初始化")
@@ -113,7 +160,13 @@ async def search_help(
     config = cast("DynamicConfigSchema", config_manager.get())
     if not config.help_enabled:
         return []
-    return await engine.search(query, limit, query_vec=query_embedding)
+    return await engine.search(
+        query,
+        limit,
+        query_vec=query_embedding,
+        embedding_guard=embedding_guard,
+        raw_query=raw_query,
+    )
 
 
 async def search_by_keyword(keyword: str) -> list[HelpSearchResult]:

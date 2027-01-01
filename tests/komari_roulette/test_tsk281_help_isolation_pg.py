@@ -23,9 +23,9 @@ plugin_name，不 TRUNCATE 任何表）。
 
 替换缝（完整列出，不是只有前两类）
 ----------------------------------
-* embedding 端口：``_RecordingHelpEngine._get_embedding`` 输出本地确定性
-  512 维向量；真实 SQL 检索、真实关键词索引与真实渲染仍执行（不是"假 LLM
-  固定答案"）；
+* embedding 端口：测试注入的 ``_RecordingEmbeddingService.embed`` 输出本地
+  确定性 512 维向量；真实 SQL 检索、真实关键词索引与真实渲染仍执行
+  （不是"假 LLM 固定答案"）；
 * 帮助配置：``engine.get_config`` / ``rendering.get_config`` 换成本用例的
   ``DynamicConfigSchema`` 缺省实例（与既有 ``tests/komari_help`` 测试同一
   模式）；
@@ -70,7 +70,7 @@ from komari_bot.plugins.komari_help import engine as help_engine_module
 from komari_bot.plugins.komari_help import rendering as help_rendering_module
 from komari_bot.plugins.komari_help import scanner as help_scanner_module
 from komari_bot.plugins.komari_help.config_schema import DynamicConfigSchema
-from komari_bot.plugins.komari_help.engine import HelpEngine
+from komari_bot.plugins.komari_help.engine import create_standalone_help_engine
 from komari_bot.plugins.komari_roulette import (
     GroupRef,
     PostgresRouletteStorage,
@@ -201,25 +201,28 @@ _ROULETTE_BOUNDARIES: tuple[tuple[type, str], ...] = (
 )
 
 
-class _RecordingHelpEngine(HelpEngine):
-    """真实 ``HelpEngine`` + 本地确定性 embedding 端口（测试替换缝）。
+class _RecordingEmbeddingService:
+    """本地确定性 embedding 端口（测试替换缝）。
 
-    只替换远程 embedding 端口；``search`` / 关键词索引 / 真实 SQL 检索 /
-    结果构建全部走生产实现，并记录每次 embedding 调用以证明真实查询路径确实
-    走到了向量层。
+    只替换远程 embedding 端口；``HelpEngine`` 的检索 / 关键词索引 / 真实
+    SQL 检索 / 结果构建全部走生产实现，并记录每次 embedding 调用以证明真实
+    查询路径确实走到了向量层。
     """
 
     def __init__(self) -> None:
-        super().__init__()
-        self.embedding_calls: list[str] = []
+        self.config = SimpleNamespace(embedding_dimension=_EMBEDDING_DIMENSION)
+        self.embed_calls: list[str] = []
 
-    async def _get_embedding(self, text: str) -> list[float]:
-        self.embedding_calls.append(text)
+    async def embed(self, text: str) -> list[float]:
+        self.embed_calls.append(text)
         digest = hashlib.sha256(text.encode("utf-8")).digest()
         return [
             digest[index % len(digest)] / 255.0
             for index in range(_EMBEDDING_DIMENSION)
         ]
+
+    async def cleanup(self) -> None:
+        return None
 
 
 class _SqlRecorder:
@@ -620,8 +623,12 @@ async def test_real_help_query_hits_roulette_usage_without_roulette_effects(
                 "get_shared_orm_engine",
                 _scratch_shared_engine,
             )
-            help_engine = _RecordingHelpEngine()
-            help_engine._pool = _RecordingPool(adapter, recorder)
+            help_embedding_service = _RecordingEmbeddingService()
+            help_engine = await create_standalone_help_engine(
+                pool=_RecordingPool(adapter, recorder),
+                config=config,
+                embedding_service=help_embedding_service,
+            )
 
             # 命令路径注入缝：真实 matcher/handler 保持不变，只放行准入裁决、
             # 打开插件开关并把命令引用的引擎换成上面的真实引擎。
@@ -669,7 +676,9 @@ async def test_real_help_query_hits_roulette_usage_without_roulette_effects(
                 "komari_help" in statement.lower()
                 for statement in recorder.statements
             ), recorder.statements
-            assert help_engine.embedding_calls, "真实查询必须走到向量层 embedding 端口"
+            assert help_embedding_service.embed_calls, (
+                "真实查询必须走到向量层 embedding 端口"
+            )
             expected_message = plain_text_message(
                 help_rendering_module.format_results(results)
             )
@@ -691,7 +700,7 @@ async def test_real_help_query_hits_roulette_usage_without_roulette_effects(
             ), sql_sink.statements[control_offset:]
 
             # 打开观察窗口：真实 .docs 帮助查询必须正常回复且零轮盘副作用。
-            window_embedding_before = len(help_engine.embedding_calls)
+            window_embedding_before = len(help_embedding_service.embed_calls)
             recorder.clear()
             sql_sink.clear()
             guard.clear()
@@ -728,7 +737,7 @@ async def test_real_help_query_hits_roulette_usage_without_roulette_effects(
                 "观察窗口内必须实际执行 handler 的帮助检索 SQL，而不是只执行"
                 f"预先算好的搜索: {recorder.statements!r}"
             )
-            assert len(help_engine.embedding_calls) > window_embedding_before, (
+            assert len(help_embedding_service.embed_calls) > window_embedding_before, (
                 "观察窗口内 handler 的真实检索必须走到 embedding 端口（向量层）"
             )
             # 3) 观察窗口内没有经 SQLAlchemy 引擎执行的轮盘语句。

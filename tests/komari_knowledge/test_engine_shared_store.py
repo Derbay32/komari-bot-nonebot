@@ -1,13 +1,11 @@
 """知识库写入路径的无数据库（非 PG）验收测试。
 
-覆盖 ``source_key`` 预查零嵌入短路、更新时释放连接后再向量化，以及
-ADR-0006 / ADR-0020 的静态导入边界。
+覆盖 ``source_key`` 预查零嵌入短路与更新时释放连接后再向量化；跨插件的
+ADR-0006 / ADR-0020 静态导入边界由 ``tests/test_plugin_import_boundaries.py``
+统一覆盖。
 """
 
 from __future__ import annotations
-
-import ast
-from pathlib import Path
 
 import pytest
 
@@ -19,35 +17,6 @@ from tests.komari_knowledge.knowledge_engine_support import (
     configured_schema,
     deterministic_vector,
 )
-
-PLUGIN_DIR = (
-    Path(__file__).resolve().parents[2] / "komari_bot" / "plugins" / "komari_knowledge"
-)
-ENGINE_PATH = PLUGIN_DIR / "engine.py"
-
-
-def _parse(path: Path) -> ast.Module:
-    return ast.parse(path.read_text(encoding="utf-8"))
-
-
-def _imported_modules(tree: ast.Module) -> set[str]:
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            names.add(node.module)
-    return names
-
-
-def _uses_sys_modules(tree: ast.Module) -> bool:
-    return any(
-        isinstance(node, ast.Attribute)
-        and node.attr == "modules"
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "sys"
-        for node in ast.walk(tree)
-    )
 
 
 async def test_add_knowledge_with_existing_source_key_skips_embedding() -> None:
@@ -153,25 +122,3 @@ async def test_update_knowledge_returns_false_when_row_is_gone() -> None:
 
     assert await engine.update_knowledge(11, content="新内容") is False
     assert service.embed_calls == []
-
-
-def test_engine_module_imports_neither_nonebot_nor_config_storage() -> None:
-    tree = _parse(ENGINE_PATH)
-    imported = _imported_modules(tree)
-
-    assert not any(name.startswith("nonebot") for name in imported)
-    assert not any("config_manager" in name for name in imported)
-    assert _uses_sys_modules(tree) is False
-
-
-def test_plugin_has_no_runtime_mode_probing_or_deep_config_imports() -> None:
-    """ADR-0006：插件不得探测 sys.modules，也不得深导入配置存储子模块。"""
-    for path in sorted(PLUGIN_DIR.glob("*.py")):
-        tree = _parse(path)
-        assert _uses_sys_modules(tree) is False, path.name
-        deep_config_imports = {
-            name
-            for name in _imported_modules(tree)
-            if name.startswith("komari_bot.plugins.config_manager.")
-        }
-        assert deep_config_imports == set(), path.name
