@@ -337,3 +337,9 @@ test('callback infrastructure failure is terminal', async () => {
     { kind: 'tool', name: 'final_summary', args: { content: 'never' } },
   ], { failFinalCallback: true }), /callback_failed/)
 })
+
+test('malformed summary task data fails as invalid_task_data before any request', async () => {
+  await assert.rejects(runSummary([], {
+    data: { ...minimalSummaryTaskData(), limits: { default_count: 30 } },
+  }), /invalid_task_data/)
+})
