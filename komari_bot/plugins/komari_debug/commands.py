@@ -746,6 +746,11 @@ async def handle_debug_summary(
     if result.image_base64:
         image_pages = result.image_pages_base64 or (result.image_base64,)
         for image_page in image_pages:
+            # ADR-0012：私聊逐页图片同样是受治理瞬时效果。每页发送前按目标群
+            # 同步裁决一次（与 send 之间不插入其它 await）；撤销即停止剩余页并
+            # 完全静默退出，不补发私聊报告、不发群回执、不发公开摘要。
+            if not group_business_admitted(int(event.group_id)):
+                return
             page_delivered = await send_private_message(
                 bot,
                 int(event.user_id),

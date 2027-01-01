@@ -427,3 +427,125 @@ async def test_reply_stays_silent_when_generation_loses_admission(
     assert scripted.calls != []
     assert dsh_chat.calls == []
     assert bot.api_calls == []
+
+
+# ─── 任务进行中的 DSH 准入撤销：与生成前撤销同为完全静默 ─────────
+
+
+def _full_chat_config() -> Any:
+    """聊天动态配置快照：预算与图片下载预算 8 项必须齐备。"""
+    from komari_bot.plugins.komari_chat.config_schema import KomariChatConfigSchema
+
+    return KomariChatConfigSchema(
+        knowledge_enabled=False,
+        knowledge_limit=3,
+        agent_max_rounds=5,
+        agent_max_tool_calls_per_round=3,
+        agent_max_total_tool_calls=8,
+        vision_image_download_max_count=8,
+        vision_image_download_max_bytes=16 * 1024 * 1024,
+        vision_image_download_total_max_bytes=32 * 1024 * 1024,
+        vision_image_download_max_pixels=100_000_000,
+        vision_image_download_concurrency=2,
+        vision_image_download_connect_timeout_seconds=5.0,
+        vision_image_download_read_timeout_seconds=30.0,
+        vision_image_download_total_timeout_seconds=45.0,
+    )
+
+
+def _context_stub() -> SimpleNamespace:
+    return SimpleNamespace(
+        bot_nickname="小鞠",
+        context_messages_limit=10,
+        context_max_utf8_bytes=24_000,
+        context_max_estimated_tokens=6_000,
+    )
+
+
+class _AdmissionDenyingHost:
+    """真实 DSH 宿主双重：在 admission 回调处撤销准入并终止任务。"""
+
+    def __init__(self, scripted: ScriptedAdjudicate) -> None:
+        self.scripted = scripted
+        self.requests: list[Any] = []
+
+    async def execute(
+        self, request: Any, callbacks: dict[str, Any]
+    ) -> Any:
+        from komari_bot.agent import AgentTaskError
+
+        self.requests.append(request)
+        self.scripted.set_state("restricted")
+        decision = await callbacks["admission"](
+            SimpleNamespace(name="admission", data={"purpose": "conversation"})
+        )
+        assert decision == {"allow": False}
+        raise AgentTaskError("agent_error", "admission revoked")
+
+
+@pytest.mark.asyncio
+async def test_reply_stays_silent_when_dsh_round_loses_admission(
+    debug_commands: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DSH 轮次回调撤销准入：零群回执、零私聊报告、零公开摘要。"""
+    from komari_bot.plugins.komari_chat.services.dsh_chat_service import (
+        DshChatService,
+    )
+
+    scripted = ScriptedAdjudicate("admitted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    host = _AdmissionDenyingHost(scripted)
+    memory = FakeHindsightMemory(response=_recall_response())
+
+    async def _empty_search(**_kwargs: object) -> list[object]:
+        return []
+
+    async def _empty_uid(_uid: str) -> list[object]:
+        return []
+
+    async def _favorability(_user_id: str) -> object:
+        return SimpleNamespace(
+            user_id="u-debug",
+            favorability=4,
+            stage_index=1,
+            stage_name="熟悉",
+            stage_prompt="关系逐渐熟悉。",
+        )
+
+    service = DshChatService(
+        host_getter=lambda: cast("Any", host),
+        knowledge_search=_empty_search,
+        uid_search=_empty_uid,
+        favorability_getter=_favorability,
+        group_bindings_getter=lambda _group: {},
+    )
+    handler = build_handler(
+        redis=NullRecentContext(),
+        hindsight_memory=memory,
+        dsh_chat=service,
+    )
+    _install_real_chat_entry(monkeypatch, debug_commands, handler)
+    monkeypatch.setattr(debug_commands, "SUPERUSER", _allow_superuser)
+    monkeypatch.setattr(message_handler_module, "get_config", _full_chat_config)
+    monkeypatch.setattr(message_handler_module, "get_context_config", _context_stub)
+    service_module = import_module(
+        "komari_bot.plugins.komari_chat.services.dsh_chat_service"
+    )
+    monkeypatch.setattr(
+        service_module,
+        "_user_data_config",
+        lambda: SimpleNamespace(max_favorability_delta_per_reply=3),
+    )
+
+    bot = _RecordingBot()
+    await debug_commands.handle_debug_reply(
+        cast("Any", bot),
+        _build_group_event(reply_message=[]),
+        "--public 看看引用",
+    )
+
+    assert host.requests != [], "用例必须真的把任务交给 DSH 宿主"
+    assert scripted.calls != []
+    assert bot.api_calls == []
+    assert memory.retain_calls == []

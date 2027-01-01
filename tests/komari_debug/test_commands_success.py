@@ -1337,6 +1337,99 @@ async def test_summary_admission_denied_is_completely_silent(
     assert bot.api_calls == []
 
 
+async def _run_summary_with_revocation(
+    debug_commands: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    revoke_after_execute: bool,
+    revoke_after_first_page: bool,
+    pages: tuple[str, ...],
+) -> tuple[list[str], list[dict[str, object]]]:
+    """驱动真实 ``handle_debug_summary``，按脚本在渲染后/分页中途撤销准入。"""
+    from tests.group_admission.chat_admission_support import (
+        ScriptedAdjudicate,
+        install_scripted_adjudicate,
+    )
+
+    scripted = ScriptedAdjudicate("admitted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    private_sends: list[str] = []
+    reports: list[dict[str, object]] = []
+
+    async def _fake_execute(**_kwargs: object) -> SimpleNamespace:
+        if revoke_after_execute:
+            scripted.set_state("restricted")
+        return _summary_result(
+            image_base64=pages[0],
+            image_pages_base64=pages,
+            filtered_message_count=12,
+            filter_label="最近消息",
+            time_range="07-11 22:00 - 07-11 23:00",
+        )
+
+    async def _record_private(
+        _bot: object,
+        _user_id: int,
+        message: object,
+    ) -> bool:
+        private_sends.append(str(message))
+        if revoke_after_first_page and len(private_sends) == 1:
+            scripted.set_state("restricted")
+        return True
+
+    async def _record_report(**kwargs: object) -> None:
+        reports.append(dict(kwargs))
+
+    monkeypatch.setattr(debug_commands, "SUPERUSER", _allow_superuser)
+    monkeypatch.setattr(debug_commands, "execute_group_summary", _fake_execute)
+    monkeypatch.setattr(debug_commands, "send_private_message", _record_private)
+    monkeypatch.setattr(debug_commands, "_deliver_debug_report", _record_report)
+
+    await debug_commands.handle_debug_summary(
+        cast("Any", _SummaryFakeBot()),
+        _build_group_event(".debug summary --public 总结一下", user_id=SU_ID),
+        "--public 总结一下",
+    )
+    return private_sends, reports
+
+
+@pytest.mark.asyncio
+async def test_summary_image_send_stops_after_post_render_revocation(
+    debug_commands: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """渲染后准入撤销：零私聊图片、零私聊报告（ADR-0012 逐效果裁决）。"""
+    private_sends, reports = await _run_summary_with_revocation(
+        debug_commands,
+        monkeypatch,
+        revoke_after_execute=True,
+        revoke_after_first_page=False,
+        pages=("page-a", "page-b"),
+    )
+
+    assert private_sends == []
+    assert reports == []
+
+
+@pytest.mark.asyncio
+async def test_summary_image_send_stops_mid_pagination_revocation(
+    debug_commands: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """分页中途准入撤销：停止剩余图片页并零私聊报告。"""
+    private_sends, reports = await _run_summary_with_revocation(
+        debug_commands,
+        monkeypatch,
+        revoke_after_execute=False,
+        revoke_after_first_page=True,
+        pages=("page-a", "page-b", "page-c"),
+    )
+
+    assert len(private_sends) == 1
+    assert "page-a" in private_sends[0]
+    assert reports == []
+
+
 def _incomplete_history_error() -> Exception:
     from komari_bot.plugins.group_history_summary.history_service import (
         HistoryFetchMetadata,

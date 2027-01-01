@@ -222,10 +222,24 @@ ConversationFlushGetter = Callable[[], ConversationFlushOrchestratorProtocol | N
 
 @dataclass(frozen=True)
 class ResolvedReplyContext:
-    """引用消息解析结果。"""
+    """引用消息解析结果。
+
+    ``admission_denied``（ADR-0012 / TSK-265）标记“引用补取这一受治理平台读取
+    被群准入拒绝”：补取未执行，结果显式区分于“补取失败/无内容”的宽容语义。
+    调试入口据此直接返回准入拒绝终态，不把受限当成正常生成继续推进。
+    """
 
     context: ReplyContext | None
     refetched: bool = False
+    admission_denied: bool = False
+
+
+@dataclass(frozen=True)
+class _PlatformRead[T]:
+    """一次 OneBot 平台读取的结果（区分“拒绝”与“无内容”）。"""
+
+    value: T | None = None
+    admission_denied: bool = False
 
 
 @runtime_checkable
@@ -497,21 +511,21 @@ class MessageHandler:
         bot: Bot,
         reply: Reply,
         group_id: str | None = None,
-    ) -> Reply | None:
+    ) -> _PlatformRead[Reply]:
         # TSK-225：chat.group_read——get_msg 群平台读取前按该群裁决；受限/
         # 故障关闭时安静丢弃，不发起 get_msg，不落可复活状态。
         if not effect_business_admitted(group_id=group_id):
-            return None
+            return _PlatformRead(admission_denied=True)
         try:
             payload = await bot.get_msg(message_id=int(reply.message_id))
-            return type_validate_python(Reply, payload)
+            return _PlatformRead(value=type_validate_python(Reply, payload))
         except Exception:
             logger.debug(
                 "[KomariMemory] 补取引用消息失败: message_id={}",
                 reply.message_id,
                 exc_info=True,
             )
-            return None
+            return _PlatformRead()
 
     @staticmethod
     async def _refetch_reply_context_by_message_id(
@@ -519,12 +533,12 @@ class MessageHandler:
         bot: Bot,
         message_id: str,
         group_id: str | None = None,
-    ) -> ReplyContext | None:
+    ) -> _PlatformRead[ReplyContext]:
         """按消息 ID 补取引用消息并构造上下文。"""
         # TSK-225：get_msg 群平台读取前按该群裁决（chat.group_read）；受限
         # 安静丢弃，不发起 get_msg。
         if not effect_business_admitted(group_id=group_id):
-            return None
+            return _PlatformRead(admission_denied=True)
         try:
             payload = await bot.get_msg(message_id=int(message_id))
             reply = type_validate_python(Reply, payload)
@@ -534,11 +548,13 @@ class MessageHandler:
                 message_id,
                 exc_info=True,
             )
-            return None
+            return _PlatformRead()
 
-        return MessageHandler._build_reply_context(
-            reply=reply,
-            bot_self_id=str(bot.self_id),
+        return _PlatformRead(
+            value=MessageHandler._build_reply_context(
+                reply=reply,
+                bot_self_id=str(bot.self_id),
+            )
         )
 
     async def _resolve_reply_context(
@@ -558,11 +574,19 @@ class MessageHandler:
         if not self._should_refetch_reply_context(context=context):
             return ResolvedReplyContext(context=context, refetched=False)
 
-        refetched_reply = await self._refetch_reply(
+        read = await self._refetch_reply(
             bot=bot,
             reply=event.reply,
             group_id=getattr(event, "group_id", None),
         )
+        if read.admission_denied:
+            # chat.group_read 受限：补取未执行，保留现有上下文并标记显式拒绝。
+            return ResolvedReplyContext(
+                context=context,
+                refetched=True,
+                admission_denied=True,
+            )
+        refetched_reply = read.value
         if refetched_reply is None:
             return ResolvedReplyContext(context=context, refetched=True)
 
@@ -1550,7 +1574,7 @@ class MessageHandler:
             send_reply=attempt.send_reply,
         )
 
-    async def _generate_pending_reply(
+    async def _generate_pending_reply(  # noqa: PLR0911 - 每个终态都是独立安全停止
         self,
         attempt: _ReplyAttempt,
     ) -> tuple[PendingReply | None, bool, ReplyFailureInfo | None]:
@@ -1639,6 +1663,15 @@ class MessageHandler:
             )
 
         reply = reply_result.content
+        if reply_result.admission_denied:
+            # ADR-0012：生成阶段群准入被撤销是正常静默控制流。不记 WARNING、
+            # 不产出空回复失败诊断（因而不会发群错误文本/私聊诊断卡），也不
+            # 发送、不写任何后置动作。
+            logger.debug(
+                "[KomariChat] 生成阶段群准入受限，安静丢弃本次回复: group={}",
+                message.group_id,
+            )
+            return None, stored, None
         if not reply:
             logger.warning(
                 "[KomariMemory] 回复生成失败: group={} reason={}",
@@ -1913,6 +1946,10 @@ class MessageHandler:
 
         reply_context_refetched = False
         refetched_context: ReplyContext | None = None
+        refetch_denied = False
+        # 引用解析载体持有 ``ReplyContext.image_sources``/引用正文；必须先绑定为
+        # None 再解包，解包后立刻重绑，安全异常 unwind 时本帧才不留载荷。
+        resolved: ResolvedReplyContext | None = None
         reply_context_requested = reply_context is not None
         if event is not None:
             image_urls, image_count = extract_image_sources(event.message)
@@ -1927,6 +1964,8 @@ class MessageHandler:
                 )
                 reply_context = resolved.context
                 reply_context_refetched = resolved.refetched
+                refetch_denied = resolved.admission_denied
+                resolved = None
             elif event.reply is not None:
                 reply_context = self._build_reply_context(
                     reply=event.reply,
@@ -1937,14 +1976,33 @@ class MessageHandler:
             and reply_context is not None
             and self._should_refetch_reply_context(context=reply_context)
         ):
-            refetched_context = await self._refetch_reply_context_by_message_id(
+            read = await self._refetch_reply_context_by_message_id(
                 bot=_bot,
                 message_id=reply_context.message_id,
                 group_id=group_id,
             )
             reply_context_refetched = True
+            refetch_denied = read.admission_denied
+            refetched_context = read.value
             if refetched_context is not None:
                 reply_context = refetched_context
+
+        if refetch_denied:
+            # ADR-0012：chat.group_read 已被撤销——引用补取这一受治理平台读取
+            # 未执行。debug 立即以显式准入拒绝终态安静退出：不读缓冲、不生成、
+            # 不发群回执也不发私聊失败报告。
+            refetched_context = None
+            reply_context = None
+            image_urls = None
+            event = None
+            return DebugReplyResult(
+                reply="",
+                reply_to_message_id=None,
+                favorability_delta=None,
+                favorability_reason=None,
+                request_id=trace_id,
+                admission_denied=True,
+            )
 
         # 构造测试 MessageSchema
         message = MessageSchema(
@@ -1990,11 +2048,13 @@ class MessageHandler:
                 exc, (ImageUnderstandingFailureError, ImageTransportTaskError)
             ):
                 # The service has already closed task-owned bytes. Rebind this
-                # frame's URL-bearing locals (including the raw inbound event)
-                # before the safe exception unwinds.
+                # frame's URL-bearing locals (including the raw inbound event
+                # and the reference-resolution carrier) before the safe
+                # exception unwinds.
                 image_urls = None
                 reply_context = None
                 refetched_context = None
+                resolved = None
                 event = None
             raise
         return DebugReplyResult(

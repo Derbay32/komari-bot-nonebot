@@ -23,7 +23,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from PIL import Image
 
-from komari_bot.agent import AgentHostUnavailableError, AgentTaskError, HostState
+from komari_bot.agent import AgentHostUnavailableError, HostState
 from komari_bot.context.redis_store import MessageSchema
 from komari_bot.plugins.group_admission import (
     AdmissionQualification,
@@ -652,9 +652,11 @@ async def test_group_revocation_stops_only_image_chat_while_summary_completes(
         lane.revoked.add("group-image")
         for name in tasks:
             lane.barriers[name].release.set()
-        with pytest.raises(AgentTaskError) as denied:
-            await asyncio.wait_for(tasks["image"], 20)
-        assert denied.value.code == "agent_error"
+        image_result = await asyncio.wait_for(tasks["image"], 20)
+        # ADR-0012：聊天任务进行中撤销是正常静默控制流（准入拒绝终态），
+        # 不再以 DSH 任务错误上抛；同一宿主上的总结任务照常完成。
+        assert image_result.admission_denied is True
+        assert image_result.content == ""
         summary = await asyncio.wait_for(tasks["summary"], 20)
         assert submissions == []
         lane.assert_result("summary", summary)

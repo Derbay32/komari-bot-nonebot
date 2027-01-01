@@ -51,6 +51,8 @@ from .services.conversation_flush import (
     get_conversation_flush_orchestrator,
     get_conversation_flush_runtime,
 )
+from .services.dsh_chat_service import ImageTransportTaskError
+from .services.image_failure import ImageUnderstandingFailureError
 from .services.proactive_reservation import ProactiveReservationService
 from .services.reply_delivery_onebot import (
     OneBotReplySender,
@@ -199,16 +201,22 @@ async def generate_debug_reply(
             "KomariChat 底层服务未初始化（Redis 或 Hindsight Memory 未就绪），无法执行 debug reply。"
         )
 
-    return await handler.generate_debug_reply(
-        group_id=group_id,
-        user_id=user_id,
-        user_nickname=user_nickname,
-        content=content,
-        _bot=bot,
-        event=event,
-        caller_is_superuser=caller_is_superuser,
-        request_trace_id=trace_id,
-    )
+    try:
+        return await handler.generate_debug_reply(
+            group_id=group_id,
+            user_id=user_id,
+            user_nickname=user_nickname,
+            content=content,
+            _bot=bot,
+            event=event,
+            caller_is_superuser=caller_is_superuser,
+            request_trace_id=trace_id,
+        )
+    except (ImageUnderstandingFailureError, ImageTransportTaskError):
+        # 任务自有字节已由服务关闭；本帧同样重绑原始入站事件（引用正文与图片
+        # URL 都在其中）再安全抛出，递归 traceback 投影才不留载荷。
+        event = None
+        raise
 
 
 def _build_send_reply(

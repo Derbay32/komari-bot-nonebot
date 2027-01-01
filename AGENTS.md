@@ -175,7 +175,8 @@ SUPERUSER 消息 → komari_debug（命令处理器）
          │         结果 `admission_denied` 时零群回执、零私聊报告、零公开摘要
          ├─ summary — 调用 group_history_summary 顶层 execute_group_summary（不传配置），
          │            总结图片与完整诊断报告按顺序私聊 SUPERUSER；群内遵循相同回执/
-         │            脱敏规则；结果 `admission_denied` 时完全静默
+         │            脱敏规则；逐页私聊图片各自在发送前按目标群裁决一次（撤销即停止
+         │            剩余页并零报告退出）；结果 `admission_denied` 时完全静默
          └─ notify — on|off 调用 komari_context.set_error_notify_enabled（回复失败 SUPERUSER 通知）
 ```
 
@@ -583,9 +584,11 @@ System One 不提供人为停用开关。
 - 同群缓冲包含已送达的角色回复。
 - `store_current` 控制当前消息入缓冲。
 - `_generate_reply_core()` 执行读取与生成，不执行记忆写入。
+- `DshChatService.generate()` 用 `denied` 闩锁把任务进行中的每一次逐效果裁决拒绝（`admission` 回调 `/` 最终提交 `/` 好感度提交 `/` `ChatQueryTools` 查询工具）统一收敛为 `ReplyResult(admission_denied=True)`；DSH 只能回报固定任务/回调错误码，因此本地闩锁优先于错误码分类（同 `GroupSummaryExecutor`）。
 - 生成结果不再冻结任何远端记忆目标指纹；角色回复经群对话片段写入。
 - 生成核心只向 DSH 提交结构化数据。
 - `process_message()` 在一次请求内完成生成 → 发送 → 后置动作，共享同一个预占租约作用域。
+- 生成阶段群准入被撤销是正常静默控制流：`_generate_pending_reply()` 见到 `ReplyResult.admission_denied` 时直接返回 `(None, stored, None)`，不记 `WARNING`、不产出 `EmptyReplyError` 失败诊断（因而零群错误文本、零私聊诊断卡）、不发送、不执行三项后置动作。
 - 发送窄接缝 `_build_send_reply()` 先做一次 `effect_business_admitted(group_id=…)`，受限时安静丢弃。
 - 平台发送结果是两态：`delivered` 或 `not_delivered`；不存在待确认中间态。
 - `ActionFailed` 时降级为纯文本重试一次；纯文本成功仍记 `delivered`。
@@ -627,8 +630,10 @@ System One 不提供人为停用开关。
   内部复用正式回复的同一份 helper，调用方不得自行解析图片或构造 `ReplyContext`。
 - debug 只执行读取与生成，跳过判定与业务副作用。
 - debug 使用 `debug-reply-*` 任务标识。
-- debug 返回 `DebugReplyResult` 安全生成结果；`admission_denied` 是显式准入拒绝终态
-  （入口、生成、DSH 提交、图片下载或引用补取任一处受限），调用方必须完全静默。
+- debug 返回 `DebugReplyResult` 安全生成结果；`admission_denied` 是显式准入拒绝终态，调用方必须完全静默：
+  入口裁决、生成入口、DSH 轮次回调（`admission` / 最终提交 / 好感度提交 / 查询工具）、
+  图片下载分块、以及引用补取（`ResolvedReplyContext.admission_denied`）任一处受限即成立；
+  引用补取受限时直接返回拒绝终态，不读取缓冲、不进入生成。
 - 底层依赖未初始化时抛出 `RuntimeError`（可展示的错误信息）
 
 #### 原生图片输入
