@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 from komari_bot.context.redis_store import MessageSchema
 from komari_bot.plugins.komari_chat.config_schema import KomariChatConfigSchema
@@ -49,6 +49,7 @@ pytestmark = pytest.mark.asyncio
 
 _QUOTED_URL = "https://example.invalid/private/quoted-source?token=quoted-secret"
 _CURRENT_URL = "https://example.invalid/private/current-source?token=current-secret"
+_RAW_BYTE_CANARY = "private-native-real-raw-bytes-canary-2f5b"
 
 
 def _config() -> KomariChatConfigSchema:
@@ -107,6 +108,7 @@ def _source_image(
     size: tuple[int, int],
     color: tuple[int, int, int],
     noise: bool = False,
+    text_canary: str | None = None,
 ) -> bytes:
     buffer = io.BytesIO()
     if noise:
@@ -114,7 +116,12 @@ def _source_image(
         image = Image.frombytes("RGB", size, os.urandom(width * height * 3))
     else:
         image = Image.new("RGB", size, color)
-    image.save(buffer, format=fmt)
+    save_options: dict[str, object] = {}
+    if text_canary is not None:
+        info = PngImagePlugin.PngInfo()
+        info.add_text("canary", text_canary)
+        save_options["pnginfo"] = info
+    image.save(buffer, format=fmt, **save_options)
     return buffer.getvalue()
 
 
@@ -405,7 +412,13 @@ async def test_terminal_image_model_failure_maps_to_safe_summary(
     """A terminal image-bearing provider failure is safe and never a text success."""
     from tests.komari_agent.dsh_test_support import HttpErrorResponse
 
-    source = _source_image("PNG", size=(32, 32), color=(1, 2, 3))
+    source = _source_image(
+        "PNG",
+        size=(32, 32),
+        color=(1, 2, 3),
+        text_canary=_RAW_BYTE_CANARY,
+    )
+    assert _RAW_BYTE_CANARY.encode("ascii") in source
     downloader = _StaticDownloader({_CURRENT_URL: _image(source, "PNG")})
     monkeypatch.setattr(
         service_module,
@@ -462,11 +475,14 @@ async def test_terminal_image_model_failure_maps_to_safe_summary(
     assert "provider refused" not in rendered
     source_base64 = base64.b64encode(source).decode("ascii")
     source_data_uri = f"data:image/png;base64,{source_base64}"
+    source_repr = repr(source)
     for frame in _iter_komari_chat_frames(excinfo.value):
         frame_locals = _render_frame_locals(frame)
         assert _CURRENT_URL not in frame_locals
         assert source_base64 not in frame_locals
         assert source_data_uri not in frame_locals
+        assert source_repr not in frame_locals
+        assert _RAW_BYTE_CANARY not in frame_locals
         assert "provider refused" not in frame_locals
 
 

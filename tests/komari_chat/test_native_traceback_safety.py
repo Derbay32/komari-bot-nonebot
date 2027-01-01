@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import io
 import os
 import types
 from importlib import import_module
 from typing import Any
 
 import pytest
+from PIL import Image, PngImagePlugin
 
 from komari_bot.agent import AgentTaskError
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
@@ -29,7 +31,6 @@ from tests.komari_chat.test_native_image_transport import (
     _FakeDownloader,
     _image,
     _ImageHost,
-    _png,
     _service,
 )
 
@@ -42,7 +43,20 @@ message_handler_module = import_module(
 
 _URL = "https://evil.example.native/private/photo.png?token=supersecret#frag"
 _URL_B = "https://evil2.example.native/private/second.png?token=anothersecret"
-_SOURCE = _png()
+_RAW_BYTE_CANARY = "private-native-raw-bytes-canary-7e1c"
+
+
+def _source_with_raw_byte_canary() -> bytes:
+    """A real PNG carrying the raw-byte canary verbatim in its payload."""
+    info = PngImagePlugin.PngInfo()
+    info.add_text("canary", _RAW_BYTE_CANARY)
+    buffer = io.BytesIO()
+    Image.new("RGB", (2, 2), (10, 20, 30)).save(buffer, format="PNG", pnginfo=info)
+    return buffer.getvalue()
+
+
+_SOURCE = _source_with_raw_byte_canary()
+_SOURCE_REPR = repr(_SOURCE)
 _BASE64 = base64.b64encode(_SOURCE).decode("ascii")
 _DATA_URI = f"data:image/png;base64,{_BASE64}"
 _BODY = "private-native-body-canary-9d6a"
@@ -142,7 +156,16 @@ def _assert_frames_safe(exc: BaseException) -> list[types.FrameType]:
     assert frames
     for frame in frames:
         rendered = _render_frame_locals(frame)
-        for canary in (_URL, _URL_B, _BASE64, _DATA_URI, _BODY, _VISION):
+        for canary in (
+            _URL,
+            _URL_B,
+            _BASE64,
+            _DATA_URI,
+            _SOURCE_REPR,
+            _RAW_BYTE_CANARY,
+            _BODY,
+            _VISION,
+        ):
             assert canary not in rendered, (
                 f"frame {frame.f_code.co_name} retained canary {canary[:24]!r}"
             )
@@ -282,3 +305,23 @@ def test_terminal_provider_failure_and_projection_failure_frames_are_safe(
     assert projection.value.__cause__ is None
     assert projection.value.__context__ is None
     _assert_frames_safe(projection.value)
+
+
+def test_raw_byte_canaries_would_detect_a_leaked_payload_local() -> None:
+    """Guard: a raw-byte local must be visible to the payload canaries."""
+
+    def _leak(payload: bytes) -> None:
+        _leaked = payload
+        raise RuntimeError("leak")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        _leak(_SOURCE)
+    frames: list[types.FrameType] = []
+    tb = excinfo.tb
+    while tb is not None:
+        frames.append(tb.tb_frame)
+        tb = tb.tb_next
+    leak_frame = next(frame for frame in frames if frame.f_code.co_name == "_leak")
+    rendered = _render_frame_locals(leak_frame)
+    assert _RAW_BYTE_CANARY in rendered
+    assert _SOURCE_REPR in rendered
