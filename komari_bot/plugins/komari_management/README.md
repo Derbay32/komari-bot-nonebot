@@ -593,5 +593,7 @@ Base path：`/api/v2/komari-search`
 - 聊天与总结 Prompt 统一存储于 DSH。
 - 初始数据文件不是运行时回退来源。
 - 业务插件自己的管理 API 挂载逻辑已经移除，统一由本插件注册；
+- 管理面装配由 `komari_management/api_runtime.py` 的声明式清单驱动（14 个受管配置资源、1 个 Jev Prompt 资源、12 个路由适配器），不再有组件传参容器；
+- 导入插件包只在 ASGI lifespan 启动前登记一次管理面 CORS 中间件；路由挂载在 `driver.on_startup` 中完成，导入期不产生路由挂载副作用。
 - 知识库或帮助库依赖未初始化时，对应接口可能返回 `503`；
 - FastAPI OpenAPI 是字段级类型、格式和长度限制的最终机器可读契约，前端类型应优先从 OpenAPI 生成或定期校对。

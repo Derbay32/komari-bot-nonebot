@@ -35,23 +35,40 @@ def _load_schema_class(plugin_name: str, class_name: str) -> type[Any]:
     return cast("type[Any]", model)
 
 
+#: 受管配置表的 apply_mode 规格副本（手写字面量，不从生产代码推导）。
+MANAGED_CONFIG_APPLY_MODES: tuple[tuple[str, str, str], ...] = (
+    ("embedding_provider", "DynamicConfigSchema", "restart"),
+    ("komari_context", "KomariContextConfigSchema", "immediate"),
+    ("komari_memory", "KomariMemoryConfigSchema", "immediate"),
+    ("komari_chat", "KomariChatConfigSchema", "immediate"),
+    ("komari_sentry", "KomariSentryConfigSchema", "restart"),
+    ("user_data", "DynamicConfigSchema", "restart"),
+    ("group_history_summary", "DynamicConfigSchema", "immediate"),
+    ("komari_decision", "KomariDecisionConfigSchema", "immediate"),
+    ("komari_help", "DynamicConfigSchema", "immediate"),
+    ("komari_knowledge", "DynamicConfigSchema", "immediate"),
+    ("sr", "DynamicConfigSchema", "immediate"),
+    ("komari_search", "DynamicConfigSchema", "immediate"),
+    ("komari_custom", "DynamicConfigSchema", "immediate"),
+    ("komari_roulette", "DynamicConfigSchema", "immediate"),
+)
+
+
+def test_managed_config_specs_cover_every_pinned_schema() -> None:
+    """声明式受管资源清单必须与 apply_mode 规格表逐项一致（清单不得漂移）。"""
+    from komari_bot.plugins.komari_management.api_runtime import MANAGED_CONFIG_SPECS
+
+    assert sorted(
+        (spec.resource_id, spec.schema_cls.__name__) for spec in MANAGED_CONFIG_SPECS
+    ) == sorted(
+        (plugin_name, class_name)
+        for plugin_name, class_name, _ in MANAGED_CONFIG_APPLY_MODES
+    )
+
+
 @pytest.mark.parametrize(
     ("plugin_name", "class_name", "expected_mode"),
-    [
-        ("embedding_provider", "DynamicConfigSchema", "restart"),
-        ("komari_context", "KomariContextConfigSchema", "immediate"),
-        ("komari_memory", "KomariMemoryConfigSchema", "immediate"),
-        ("komari_chat", "KomariChatConfigSchema", "immediate"),
-        ("komari_sentry", "KomariSentryConfigSchema", "restart"),
-        ("user_data", "DynamicConfigSchema", "restart"),
-        ("group_history_summary", "DynamicConfigSchema", "immediate"),
-        ("komari_decision", "KomariDecisionConfigSchema", "immediate"),
-        ("komari_help", "DynamicConfigSchema", "immediate"),
-        ("komari_knowledge", "DynamicConfigSchema", "immediate"),
-        ("sr", "DynamicConfigSchema", "immediate"),
-        ("komari_search", "DynamicConfigSchema", "immediate"),
-        ("komari_custom", "DynamicConfigSchema", "immediate"),
-    ],
+    MANAGED_CONFIG_APPLY_MODES,
 )
 def test_managed_config_schemas_declare_default_apply_mode(
     plugin_name: str,

@@ -361,6 +361,14 @@ class _DummyGroupAdmissionPlugin:
     """
 
 
+class _DummyHelpPlugin:
+    """require("komari_help") 只作加载声明；顶层符号来自真实包。"""
+
+
+class _DummyRoulettePlugin:
+    """require("komari_roulette") 只作加载声明；顶层符号来自真实包。"""
+
+
 class _DummyApschedulerPlugin:
     """require("nonebot_plugin_apscheduler") 只作加载声明。
 
@@ -386,6 +394,8 @@ _REQUIRE_REGISTRY: dict[str, object] = {
     "komari_decision": _DummyDecisionPlugin(),
     "komari_agent": _DummyAgentPlugin(),
     "komari_chat": _DummyChatPlugin(),
+    "komari_help": _DummyHelpPlugin(),
+    "komari_roulette": _DummyRoulettePlugin(),
     "group_history_summary": _DummyGroupHistorySummaryPlugin(),
 }
 
@@ -518,6 +528,62 @@ _inject_package_exports(
         "search_by_keyword": _DummyKnowledgePlugin.search_by_keyword,
     },
 )
+
+
+# ---------------------------------------------------------------------------
+# TSK-269：管理面装配清单经依赖插件**顶层包**取 ``register_*_api`` 与 getter。
+# shim 包必须暴露与生产 ``__all__`` 同形的符号，否则真实装配在测试里无法运行。
+# 符号取真实实现（shim 下子模块仍按真实路径加载），不新增任何测试专用接缝。
+# ---------------------------------------------------------------------------
+from komari_bot.plugins.character_binding.management_api import (
+    register_character_binding_repair_api as _real_register_repair_api,
+)
+from komari_bot.plugins.character_binding.repair import (
+    BindingRepairService as _RealBindingRepairService,
+)
+from komari_bot.plugins.character_binding.repair import (
+    get_binding_repair_service as _real_get_binding_repair_service,
+)
+from komari_bot.plugins.character_binding.repair import (
+    set_binding_repair_service as _real_set_binding_repair_service,
+)
+from komari_bot.plugins.komari_knowledge.api import (
+    register_knowledge_api as _real_register_knowledge_api,
+)
+from komari_bot.plugins.komari_knowledge.engine import (
+    get_engine as _real_get_knowledge_engine,
+)
+from komari_bot.plugins.user_ban.api import (
+    register_user_ban_api as _real_register_user_ban_api,
+)
+from komari_bot.plugins.user_ban.service import (
+    get_service as _real_get_user_ban_service,
+)
+
+_inject_package_exports(
+    "komari_knowledge",
+    {
+        "register_knowledge_api": _real_register_knowledge_api,
+        "get_engine": _real_get_knowledge_engine,
+    },
+)
+_inject_package_exports(
+    "user_ban",
+    {
+        "register_user_ban_api": _real_register_user_ban_api,
+        "get_service": _real_get_user_ban_service,
+    },
+)
+_inject_package_exports(
+    "character_binding",
+    {
+        "BindingRepairService": _RealBindingRepairService,
+        "register_character_binding_repair_api": _real_register_repair_api,
+        "get_binding_repair_service": _real_get_binding_repair_service,
+        "set_binding_repair_service": _real_set_binding_repair_service,
+    },
+)
+
 _inject_package_exports(
     "komari_chat",
     {

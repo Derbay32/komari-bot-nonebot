@@ -32,7 +32,9 @@ from komari_bot.plugins.user_ban.api import register_user_ban_api
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    import pytest
     from fastapi import FastAPI
+    from pydantic import BaseModel
 
     from komari_bot.management.management_api import ManagementTokenSource
     from komari_bot.management.management_audit import ManagementAuditRecorder
@@ -262,3 +264,104 @@ def cors_middleware_count(app: FastAPI) -> int:
     return sum(
         1 for middleware in app.user_middleware if middleware.cls is CORSMiddleware
     )
+
+
+class InMemoryConfigManager:
+    """用真实 Schema 实例校验写入的内存配置管理器，不访问存储。
+
+    TSK-269：受管配置资源清单由声明式 ``MANAGED_CONFIG_SPECS`` 驱动，测试只需
+    替换唯一存储接缝 ``get_config_manager``，因此断言仍能覆盖"清单里是哪个 Schema、
+    哪个资源标识"。
+    """
+
+    def __init__(self, schema: type[BaseModel], *, source: str) -> None:
+        from datetime import UTC, datetime
+
+        self._schema = schema
+        self._config = schema()
+        self._source = source
+        self.revision = 1
+        self.updated_at = datetime(2026, 11, 29, 0, 0, 0, tzinfo=UTC)
+        self.update_calls: list[tuple[str, object]] = []
+        self.reload_count = 0
+
+    @property
+    def config_source(self) -> str:
+        return self._source
+
+    @property
+    def config_schema(self) -> type[BaseModel]:
+        return self._schema
+
+    def get_cached_versioned_snapshot_or_none(self) -> Any:
+        from komari_bot.plugins.config_manager import ConfigSnapshot
+
+        return ConfigSnapshot(
+            value=self._config,
+            revision=self.revision,
+            updated_at=self.updated_at,
+        )
+
+    async def get_fresh_snapshot_async(self) -> Any:
+        return self.get_cached_versioned_snapshot_or_none()
+
+    async def update_field_strict_async(
+        self,
+        field_name: str,
+        value: object,
+        *,
+        expected_revision: int,
+    ) -> Any:
+        if expected_revision != self.revision:
+            return None
+        data = self._config.model_dump()
+        if field_name not in data:
+            msg = f"未知的配置字段: {field_name}"
+            raise ValueError(msg)
+        data[field_name] = value
+        self._config = self._schema.model_validate(data)
+        self.revision += 1
+        self.update_calls.append((field_name, value))
+        return self.get_cached_versioned_snapshot_or_none()
+
+    async def reload_snapshot_async(self) -> Any:
+        self.reload_count += 1
+        return self.get_cached_versioned_snapshot_or_none()
+
+
+class InMemoryConfigManagerRegistry:
+    """替换 ``get_config_manager`` 的注册表：按资源标识返回同一内存管理器。"""
+
+    def __init__(self) -> None:
+        self.factory_calls: list[tuple[str, type[BaseModel]]] = []
+        self.managers: dict[str, InMemoryConfigManager] = {}
+
+    def __call__(self, name: str, schema: type[BaseModel]) -> InMemoryConfigManager:
+        self.factory_calls.append((name, schema))
+        manager = self.managers.get(name)
+        if manager is None:
+            manager = InMemoryConfigManager(schema, source=f"memory:{name}")
+            self.managers[name] = manager
+        return manager
+
+
+def install_in_memory_config_managers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> InMemoryConfigManagerRegistry:
+    """把共享配置管理器工厂替换为内存实现（唯一被替换的存储接缝）。
+
+    先预热清单中的 Schema 模块：生产启动时全部插件已加载，管理面挂载不再触发
+    插件导入。预热后注册表只记录管理接口真正发起的工厂调用。
+    """
+    import importlib as _importlib
+
+    from komari_bot.plugins.komari_management.api_runtime import MANAGED_CONFIG_SPECS
+
+    for spec in MANAGED_CONFIG_SPECS:
+        _importlib.import_module(spec.schema_module)
+
+    import komari_bot.plugins.config_manager as manager_plugin
+
+    registry = InMemoryConfigManagerRegistry()
+    monkeypatch.setattr(manager_plugin, "get_config_manager", registry)
+    return registry
