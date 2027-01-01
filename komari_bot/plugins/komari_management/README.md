@@ -484,7 +484,7 @@ Base path：`/api/v2/komari-user-bans`
 
 ## 7. 知识库与帮助库页面
 
-### 8.1 知识库
+### 7.1 知识库
 
 Base path：`/api/v2/komari-knowledge`
 
@@ -499,7 +499,7 @@ Base path：`/api/v2/komari-knowledge`
 
 知识分类：`general`、`character`、`setting`、`plot`、`other`、`custom`。创建时 `content` 和非空 `keywords` 必填；检索请求为 `{"query":"关键词","limit":5}`。
 
-### 8.2 帮助库
+### 7.2 帮助库
 
 Base path：`/api/v2/komari-help`
 
