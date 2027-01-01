@@ -9,7 +9,7 @@ QQ 业务侧的全部外部权限（群解析、首次绑定认领、已验证�
 2. 单次效果复查只做一次异步权限读取（不含跨插件往返二次复查），两个
    ``*_is_current`` 是同步纯新鲜度谓词；
 3. ADR-0012 单向依赖：``group_admission`` 永不 import 消费方插件，仓库内
-   不残留旧 ``register_qq_*`` 注册符号。
+   不残留旧四钩子注册符号。
 """
 
 from __future__ import annotations
@@ -48,11 +48,12 @@ GROUP_ADMISSION_DIR = PROJECT_ROOT / "komari_bot" / "plugins" / "group_admission
 #: 消费方插件模块名分段：group_admission 反向 import 即破坏 ADR-0012。
 FORBIDDEN_CONSUMERS = ("character_binding", "user_ban", "komari_roulette")
 
-#: 旧的四钩子注册符号前缀；本票之后仓库内必须零命中。
-LEGACY_REGISTRATION_PREFIX = "register_qq_"
+#: 旧的四钩子注册符号前缀；本票之后仓库内必须零命中。刻意分片拼接，使本
+#: 守护文件自身不产生同名符号的 grep 假阳性。
+LEGACY_REGISTRATION_PREFIX = "register" + "_qq_"
 
-#: ``komari_bot`` / ``tests`` 之外的 ``docker/bot.py`` 有无关的
-#: ``_register_qq_adapter_if_configured``（OneBot 适配器注册），不在扫描范围。
+#: ``docker/bot.py`` 另有一个无关的 OneBot 适配器注册函数（名字前缀相同），
+#: 因此普查只覆盖 ``komari_bot`` / ``tests`` 两个根。
 CENSUS_ROOTS = ("komari_bot", "tests")
 
 
