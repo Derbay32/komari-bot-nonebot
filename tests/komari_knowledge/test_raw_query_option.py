@@ -1,4 +1,4 @@
-"""TSK-203 automatic knowledge lookup can bypass legacy query rewriting."""
+"""TSK-203 自动聊天原文查询可跳过旧查询改写规则。"""
 
 from __future__ import annotations
 
@@ -11,11 +11,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from tests.db.hybrid_retrieval_support import FakePool
+from tests.komari_knowledge.knowledge_engine_support import (
+    RecordingEmbeddingService,
+    build_knowledge_engine,
+    configured_schema,
+)
+
 if TYPE_CHECKING:
     import pytest
 
 engine_module = import_module("komari_bot.plugins.komari_knowledge.engine")
-plugin_module = import_module("komari_bot.plugins.komari_knowledge")
 
 
 def _config() -> SimpleNamespace:
@@ -28,47 +34,25 @@ def _config() -> SimpleNamespace:
     )
 
 
-class _Engine(engine_module.KnowledgeEngine):
-    def __init__(self) -> None:
-        super().__init__()
-        self._pool = object()
-        self.keyword_queries: list[str] = []
-        self.vector_queries: list[tuple[str, Any]] = []
+async def test_engine_applies_rewrite_by_default_and_raw_query_bypasses_it() -> None:
+    service = RecordingEmbeddingService()
+    engine = build_knowledge_engine(
+        pool=FakePool(),
+        embedding_service=service,
+        config=configured_schema(
+            query_rewrite_rules={"你": "小鞠"},
+            layer1_limit=0,
+            layer2_limit=2,
+        ),
+    )
+    await engine.initialize()
 
-    async def _layer1_keyword_search(self, query: str, limit: int) -> list[Any]:
-        del limit
-        self.keyword_queries.append(query)
-        return []
+    await engine.search("你喜欢什么")
+    assert service.embed_calls == ["小鞠喜欢什么"]
 
-    async def _layer2_vector_search(
-        self,
-        query: str,
-        limit: int,
-        seen_ids: set[int],
-        *,
-        query_vec: list[float] | None = None,
-        embedding_guard: Any = None,
-    ) -> list[Any]:
-        del limit, seen_ids, query_vec
-        self.vector_queries.append((query, embedding_guard))
-        return []
-
-
-def test_engine_default_still_applies_rewrite_and_raw_query_bypasses_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(engine_module, "get_config", _config)
-
-    rewritten = _Engine()
-    asyncio.run(rewritten.search("你喜欢什么"))
-    assert rewritten.keyword_queries == ["小鞠喜欢什么"]
-    assert rewritten.vector_queries[0][0] == "小鞠喜欢什么"
-
-    raw = _Engine()
-    guard = lambda: True  # noqa: E731
-    asyncio.run(raw.search("你喜欢什么", raw_query=True, embedding_guard=guard))
-    assert raw.keyword_queries == ["你喜欢什么"]
-    assert raw.vector_queries == [("你喜欢什么", guard)]
+    service.embed_calls.clear()
+    await engine.search("你喜欢什么", raw_query=True)
+    assert service.embed_calls == ["你喜欢什么"]
 
 
 def _load_public_wrapper(monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -115,7 +99,12 @@ def test_public_search_wrapper_passes_raw_query_only_when_requested(
     wrapper = _load_public_wrapper(monkeypatch)
 
     class _WrapperEngine:
-        async def search(self, query: str, limit: int | None = None, **kwargs: object) -> list[Any]:
+        async def search(
+            self,
+            query: str,
+            limit: int | None = None,
+            **kwargs: object,
+        ) -> list[Any]:
             calls.append({"query": query, "limit": limit, **kwargs})
             return []
 

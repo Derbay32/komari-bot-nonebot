@@ -215,8 +215,7 @@ class _MockEmbeddingServer:
     def _vector_for_text(self, text: str, dim: int) -> list[float]:
         digest = hashlib.sha256(text.encode("utf-8")).digest()
         return [
-            round(((digest[idx % len(digest)] + 1) / 256.0), 6)
-            for idx in range(dim)
+            round(((digest[idx % len(digest)] + 1) / 256.0), 6) for idx in range(dim)
         ]
 
     async def _handle(self, request: web.Request) -> web.Response:
@@ -282,7 +281,9 @@ def _make_service(
         embedding_dimension=dimension,
         embedding_api_key=api_key,
     )
-    tuning = DynamicConfigSchema(request_retry_attempts=1, request_retry_backoff_seconds=0.0)
+    tuning = DynamicConfigSchema(
+        request_retry_attempts=1, request_retry_backoff_seconds=0.0
+    )
     return startup, EmbeddingService(merge_embedding_config(startup, tuning))
 
 
@@ -329,7 +330,9 @@ async def _inspect_pg_state(
         )
         result[spec.table_name] = {
             "column_type": str(dim_type),
-            "indexes": [(str(r["index_name"]), str(r["access_method"])) for r in indexes],
+            "indexes": [
+                (str(r["index_name"]), str(r["access_method"])) for r in indexes
+            ],
             "state": dict(state_row) if state_row is not None else None,
         }
     return result
@@ -579,7 +582,9 @@ async def test_e2e_empty_align_dry_run_and_skip_via_cli_and_module(
             )
 
             # 1. --dry-run previews without modifying DB or calling API
-            dry_rc, dry_stdout, dry_stderr = await _run_vector_sync_cli(env, "--dry-run")
+            dry_rc, dry_stdout, dry_stderr = await _run_vector_sync_cli(
+                env, "--dry-run"
+            )
             assert dry_rc == 0, dry_stderr
             assert "action=align_empty" in dry_stdout
             assert server.requests == []
@@ -772,39 +777,41 @@ async def test_e2e_populated_recompute_4096_with_disabled_switches_and_engines(
 
             from komari_bot.plugins.komari_help import engine as help_engine_mod
             from komari_bot.plugins.komari_knowledge import engine as know_engine_mod
+            from komari_bot.plugins.komari_knowledge.engine import (
+                create_standalone_knowledge_engine,
+            )
 
-            orig_k_mode = know_engine_mod.state.nonebot_mode
-            orig_k_cfg = know_engine_mod.state.standalone_config
             orig_h_mode = help_engine_mod.state.nonebot_mode
             orig_h_cfg = help_engine_mod.state.standalone_config
-            know_engine_mod.state.nonebot_mode = False
-            know_engine_mod.state.standalone_config = know_engine_mod.DynamicConfigSchema(
-                knowledge_enabled=True, similarity_threshold=0.0
-            )
             help_engine_mod.state.nonebot_mode = False
-            help_engine_mod.state.standalone_config = help_engine_mod.DynamicConfigSchema(
-                help_enabled=True, similarity_threshold=0.0
+            help_engine_mod.state.standalone_config = (
+                help_engine_mod.DynamicConfigSchema(
+                    help_enabled=True, similarity_threshold=0.0
+                )
             )
 
             pg_pool = await asyncpg.create_pool(dsn=to_asyncpg_url(url))
             assert pg_pool is not None
             monkeypatch.setattr(
-                know_engine_mod, "get_shared_orm_connection_pool", lambda: pg_pool
-            )
-            monkeypatch.setattr(
                 help_engine_mod, "get_shared_orm_connection_pool", lambda: pg_pool
             )
 
-            k_engine = know_engine_mod.KnowledgeEngine()
+            # 知识库走 ADR-0020 显式独立工厂：连接池、配置对象显式传入，
+            # 独立嵌入服务由 dotenv + PG 调优参数构造。
+            k_engine = await create_standalone_knowledge_engine(
+                pool=pg_pool,
+                config=know_engine_mod.DynamicConfigSchema(
+                    knowledge_enabled=True, similarity_threshold=0.0
+                ),
+            )
             h_engine = help_engine_mod.HelpEngine()
             try:
                 await k_engine.initialize()
                 await h_engine.initialize()
 
-                assert (
-                    k_engine._embedding_service.config.request_connect_timeout_seconds
-                    == 11.5
-                )
+                k_service = k_engine.embedding_service
+                assert k_service is not None
+                assert k_service.config.request_connect_timeout_seconds == 11.5
                 assert (
                     h_engine._embedding_service.config.request_connect_timeout_seconds
                     == 11.5
@@ -819,8 +826,6 @@ async def test_e2e_populated_recompute_4096_with_disabled_switches_and_engines(
                 await k_engine.close()
                 await h_engine.close()
                 await pg_pool.close()
-                know_engine_mod.state.nonebot_mode = orig_k_mode
-                know_engine_mod.state.standalone_config = orig_k_cfg
                 help_engine_mod.state.nonebot_mode = orig_h_mode
                 help_engine_mod.state.standalone_config = orig_h_cfg
     finally:
@@ -866,7 +871,9 @@ async def test_e2e_same_dimension_model_change_and_failure_atomicity() -> None:
         pg_dsn = to_asyncpg_url(url)
 
         # 1. Probe failure keeps original schema, vectors, indexes, and state intact
-        async with _MockEmbeddingServer(dimension=4096, fail_probe=True) as probe_fail_srv:
+        async with _MockEmbeddingServer(
+            dimension=4096, fail_probe=True
+        ) as probe_fail_srv:
             startup, service = _make_service(
                 model="model-4096",
                 api_url=probe_fail_srv.url,
@@ -887,7 +894,9 @@ async def test_e2e_same_dimension_model_change_and_failure_atomicity() -> None:
                 await pool.close()
 
         # 2. Mid-batch failure (call 3 fails after probe + first batch) also leaves DB untouched
-        async with _MockEmbeddingServer(dimension=4096, fail_on_call=3) as batch_fail_srv:
+        async with _MockEmbeddingServer(
+            dimension=4096, fail_on_call=3
+        ) as batch_fail_srv:
             startup, service = _make_service(
                 model="model-4096",
                 api_url=batch_fail_srv.url,
@@ -955,7 +964,9 @@ async def test_e2e_same_dimension_model_change_and_failure_atomicity() -> None:
                 await pool.close()
 
             assert [r.action for r in results] == ["recompute", "recompute"]
-            assert len(same_dim_srv.requests) == 3  # 1 probe + 1 knowledge batch + 1 help batch
+            assert (
+                len(same_dim_srv.requests) == 3
+            )  # 1 probe + 1 knowledge batch + 1 help batch
 
         conn = await asyncpg.connect(**scratch)
         try:
@@ -1005,6 +1016,7 @@ async def test_e2e_embedding_provider_startup_fallback_sync_under_advisory_lock(
         monkeypatch.setattr(driver.config, "sqlalchemy_database_url", url)
 
         async with _MockEmbeddingServer(dimension=1024) as server:
+
             class _Manager:
                 async def get_async(self) -> DynamicConfigSchema:
                     return DynamicConfigSchema()
@@ -1101,7 +1113,9 @@ def _install_cli_sync_seams(
 
     async def _tuning(_conn: Any) -> DynamicConfigSchema:
         events.append("tuning")
-        return DynamicConfigSchema(request_retry_attempts=1, request_retry_backoff_seconds=0.0)
+        return DynamicConfigSchema(
+            request_retry_attempts=1, request_retry_backoff_seconds=0.0
+        )
 
     async def _dispose() -> None:
         events.append("dispose")
@@ -1113,7 +1127,9 @@ def _install_cli_sync_seams(
         vector_sync_module, "load_embedding_tuning_from_connection", _tuning
     )
     monkeypatch.setattr(vector_sync_module, "EmbeddingService", _Service)
-    monkeypatch.setattr(orm_connection, "get_shared_orm_connection_pool", lambda: _Pool())
+    monkeypatch.setattr(
+        orm_connection, "get_shared_orm_connection_pool", lambda: _Pool()
+    )
     monkeypatch.setattr(orm_connection, "dispose_shared_orm_engine", _dispose)
 
 

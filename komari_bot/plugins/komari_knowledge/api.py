@@ -68,13 +68,6 @@ class KnowledgeEngineProtocol(Protocol):
     ) -> list[KnowledgeSearchHit]: ...
 
 
-def _unauthorized() -> HTTPException:
-    return HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="未授权访问 Komari Knowledge 管理接口",
-    )
-
-
 def _validation_error(message: str) -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -106,6 +99,7 @@ def _keywords_required_error() -> HTTPException:
 
 def _category_required_error() -> HTTPException:
     return _validation_error("category 不能为空")
+
 
 def _build_engine_dependency(
     engine_getter: Callable[[], KnowledgeEngineProtocol | None],

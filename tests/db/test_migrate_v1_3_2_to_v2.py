@@ -29,11 +29,12 @@ from komari_bot.plugins.komari_help.config_schema import (
     DynamicConfigSchema as HelpConfigSchema,
 )
 from komari_bot.plugins.komari_help.engine import HelpEngine
-from komari_bot.plugins.komari_knowledge import engine as know_engine_mod
 from komari_bot.plugins.komari_knowledge.config_schema import (
     DynamicConfigSchema as KnowledgeConfigSchema,
 )
-from komari_bot.plugins.komari_knowledge.engine import KnowledgeEngine
+from komari_bot.plugins.komari_knowledge.engine import (
+    create_standalone_knowledge_engine,
+)
 from tests.db.tsk197_gate_support import (
     PROJECT_ROOT,
     SKIP_NO_POSTGRES,
@@ -389,13 +390,17 @@ async def test_dry_run_and_preflight_guards() -> None:
         assert report["tables"]["user_favorability"]["eligible_rows"] == 2
         assert report["tables"]["komari_knowledge"]["eligible_rows"] == 2
         assert report["tables"]["komari_user_bans"]["eligible_rows"] == 1
-        assert report["tables"]["komari_user_ban_cache_state"]["planned_insert_rows"] == 1
+        assert (
+            report["tables"]["komari_user_ban_cache_state"]["planned_insert_rows"] == 1
+        )
         assert report["tables"]["komari_help"]["eligible_rows"] == 1
         assert report["tables"]["komari_help"]["skipped_auto_rows"] == 1
 
         dst_conn = await asyncpg.connect(**dst_scratch)
         try:
-            assert await dst_conn.fetchval("SELECT COUNT(*) FROM user_favorability") == 0
+            assert (
+                await dst_conn.fetchval("SELECT COUNT(*) FROM user_favorability") == 0
+            )
             assert await dst_conn.fetchval("SELECT COUNT(*) FROM komari_knowledge") == 0
             assert await dst_conn.fetchval("SELECT COUNT(*) FROM komari_user_bans") == 0
             assert await dst_conn.fetchval("SELECT COUNT(*) FROM komari_help") == 0
@@ -485,7 +490,10 @@ async def test_apply_idempotency_sequences_and_source_readonly() -> None:
                 "SELECT id, category, keywords, content, notes, source_key, embedding "
                 "FROM komari_knowledge ORDER BY id"
             )
-            assert [(r["id"], r["category"], r["source_key"], r["embedding"]) for r in k_rows] == [
+            assert [
+                (r["id"], r["category"], r["source_key"], r["embedding"])
+                for r in k_rows
+            ] == [
                 (10, "character", None, None),
                 (25, "custom", "proposal:25", None),
             ]
@@ -494,7 +502,10 @@ async def test_apply_idempotency_sequences_and_source_readonly() -> None:
                 "SELECT id, title, content, is_auto_generated, embedding "
                 "FROM komari_help ORDER BY id"
             )
-            assert [(r["id"], r["title"], r["is_auto_generated"], r["embedding"]) for r in h_rows] == [
+            assert [
+                (r["id"], r["title"], r["is_auto_generated"], r["embedding"])
+                for r in h_rows
+            ] == [
                 (5, "神人榜用法", False, None),
             ]
             assert (
@@ -575,7 +586,9 @@ async def test_missing_optional_help_table_skips_smoothly() -> None:
         )
         assert result.returncode == 0, result.stdout + result.stderr
         report = json.loads(result.stdout)
-        assert report["tables"]["komari_help"]["status"] == "skipped_missing_source_table"
+        assert (
+            report["tables"]["komari_help"]["status"] == "skipped_missing_source_table"
+        )
         assert report["tables"]["user_favorability"]["inserted_rows"] == 2
         assert report["tables"]["komari_knowledge"]["inserted_rows"] == 2
         assert report["tables"]["komari_user_bans"]["inserted_rows"] == 1
@@ -675,26 +688,25 @@ async def test_migrated_target_chains_with_vector_sync_and_semantic_search() -> 
                     EmbeddingTuningSchema(),
                 )
             )
-            orig_k_mode = know_engine_mod.state.nonebot_mode
-            orig_k_cfg = know_engine_mod.state.standalone_config
             orig_h_mode = help_engine_mod.state.nonebot_mode
             orig_h_cfg = help_engine_mod.state.standalone_config
-            know_engine_mod.state.nonebot_mode = False
-            know_engine_mod.state.standalone_config = KnowledgeConfigSchema(
-                knowledge_enabled=True,
-                similarity_threshold=0.0,
-            )
             help_engine_mod.state.nonebot_mode = False
             help_engine_mod.state.standalone_config = HelpConfigSchema(
                 help_enabled=True,
                 similarity_threshold=0.0,
             )
-            k_engine = KnowledgeEngine()
+            # 知识库走 ADR-0020 显式独立工厂：连接池、配置与嵌入服务均显式传入。
+            k_engine = await create_standalone_knowledge_engine(
+                pool=pg_pool,
+                config=KnowledgeConfigSchema(
+                    knowledge_enabled=True,
+                    similarity_threshold=0.0,
+                ),
+                embedding_service=embed_svc,
+            )
             h_engine = HelpEngine()
             try:
-                k_engine._pool = pg_pool
-                k_engine._embedding_service = embed_svc
-                k_engine._initialized = True
+                await k_engine.initialize()
                 h_engine._pool = pg_pool
                 h_engine._embedding_service = embed_svc
                 h_engine._initialized = True
@@ -709,8 +721,6 @@ async def test_migrated_target_chains_with_vector_sync_and_semantic_search() -> 
                 await h_engine.close()
                 await embed_svc.cleanup()
                 await pg_pool.close()
-                know_engine_mod.state.nonebot_mode = orig_k_mode
-                know_engine_mod.state.standalone_config = orig_k_cfg
                 help_engine_mod.state.nonebot_mode = orig_h_mode
                 help_engine_mod.state.standalone_config = orig_h_cfg
     finally:

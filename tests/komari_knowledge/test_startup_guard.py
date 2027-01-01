@@ -45,19 +45,20 @@ async def test_unconfigured_database_url_skips_engine_initialization(
     knowledge_module: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    called = False
+    calls: list[object] = []
 
-    async def _initialize() -> object:
-        nonlocal called
-        called = True
+    async def _initialize(build_engine: object) -> object:
+        calls.append(build_engine)
         return None
 
-    monkeypatch.setattr(knowledge_module, "is_orm_database_url_configured", lambda: False)
+    monkeypatch.setattr(
+        knowledge_module, "is_orm_database_url_configured", lambda: False
+    )
     monkeypatch.setattr(knowledge_module, "initialize_engine", _initialize)
 
     await knowledge_module.on_startup()
 
-    assert called is False
+    assert calls == []
 
 
 @pytest.mark.asyncio
@@ -65,16 +66,17 @@ async def test_configured_database_url_proceeds_to_engine_initialization(
     knowledge_module: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    called = False
+    calls: list[object] = []
 
-    async def _initialize() -> object:
-        nonlocal called
-        called = True
+    async def _initialize(build_engine: object) -> object:
+        calls.append(build_engine)
         return None
 
-    monkeypatch.setattr(knowledge_module, "is_orm_database_url_configured", lambda: True)
+    monkeypatch.setattr(
+        knowledge_module, "is_orm_database_url_configured", lambda: True
+    )
     monkeypatch.setattr(knowledge_module, "initialize_engine", _initialize)
 
     await knowledge_module.on_startup()
 
-    assert called is True
+    assert calls == [knowledge_module._build_runtime_engine]

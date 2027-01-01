@@ -1,26 +1,29 @@
-"""KnowledgeEngine 共享引擎连接集成测试。
+"""KnowledgeEngine 共享引擎连接与检索/写入集成测试（真实 PostgreSQL）。
 
-取代 ``test_engine_search.py`` / ``test_engine_management.py`` 及
-``test_engine_lifecycle.py`` 中 asyncpg 池 fake 测试：连接来源统一走引擎
-``initialize()`` 的真实路径或共享引擎租约，检索/管理/生命周期行为全部在
-真实库上断言，覆盖不净减少。每个测试独立事件循环，测试前后 dispose 共享
-引擎；写入的数据按唯一 group/前缀收尾清理。
+连接来源统一走 ``create_standalone_knowledge_engine`` 的显式构造：连接池由
+``get_shared_orm_connection_pool()`` 解析，嵌入适配器由测试替身注入，配置
+对象直接传入。每个测试独立事件循环，测试前后 dispose 共享引擎；写入的
+数据按唯一前缀收尾清理。
 """
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
 from uuid import uuid4
 
-if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
-
+import asyncpg
 import pytest
 
-from komari_bot.plugins.komari_knowledge import engine as engine_module
-from komari_bot.plugins.komari_knowledge.engine import KnowledgeEngine
+from komari_bot.db.orm_connection import get_shared_orm_connection_pool
+from komari_bot.llm.content_budget import ContentValidationError
+from komari_bot.plugins.komari_knowledge.engine import (
+    KnowledgeEngine,
+    create_standalone_knowledge_engine,
+)
+from tests.komari_knowledge.knowledge_engine_support import (
+    RecordingEmbeddingService,
+    configured_schema,
+)
 from tests.pg_support import (
     POSTGRES_URL,
     require_postgres,
@@ -28,7 +31,14 @@ from tests.pg_support import (
     to_asyncpg_url,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from komari_bot.plugins.komari_knowledge.config_schema import DynamicConfigSchema
+
 EMBEDDING_DIMENSION = 512
+
+_INIT_KEYWORD = "初始化词"
 
 
 def _vector(dominant_index: int, value: float = 1.0) -> str:
@@ -37,10 +47,12 @@ def _vector(dominant_index: int, value: float = 1.0) -> str:
     return str(components)
 
 
-async def _cleanup_knowledge(content_prefixes: list[str]) -> None:
-    import asyncpg
+async def _admin_connection() -> asyncpg.Connection:
+    return await asyncpg.connect(to_asyncpg_url())
 
-    admin = await asyncpg.connect(to_asyncpg_url())
+
+async def _cleanup_knowledge(content_prefixes: list[str]) -> None:
+    admin = await _admin_connection()
     try:
         for prefix in content_prefixes:
             await admin.execute(
@@ -59,81 +71,49 @@ _KNOWLEDGE_TEST_PREFIXES = [
     "小鞠喜欢布丁",
     "列表知识-",
     "更新管理内容 ",
+    "并发冲突内容 ",
     "关闭分层内容",
+    "初始化内容 ",
 ]
 
 
 @pytest.fixture
-async def test_config(
-    monkeypatch: pytest.MonkeyPatch,
-) -> "AsyncIterator[engine_module.DynamicConfigSchema]":
-    """模块级 get_config 打桩（配置属于业务输入，不涉及连接来源）。"""
-    config = engine_module.DynamicConfigSchema()
-    monkeypatch.setattr(engine_module, "get_config", lambda: config)
-    yield config
+def test_config() -> DynamicConfigSchema:
+    """测试配置对象（真实构造注入，不 monkeypatch 模块级 get_config）。"""
+    return configured_schema()
 
 
 @pytest.fixture
 async def initialized_engine() -> "AsyncIterator[KnowledgeEngine]":
-    """通过 initialize() 真实路径构造引擎（连接来源切换的验收点）。"""
+    """通过显式工厂 + initialize() 真实路径构造引擎。"""
     await reset_shared_orm_engine()
     require_postgres()
-    original_nonebot_mode = engine_module.state.nonebot_mode
-    original_standalone_config = engine_module.state.standalone_config
-    engine_module.state.nonebot_mode = False
-    engine_module.state.standalone_config = engine_module.DynamicConfigSchema()
-
-    class _FakeEmbeddingService:
-        def __init__(self) -> None:
-            self.config = SimpleNamespace(embedding_dimension=EMBEDDING_DIMENSION)
-            self.cleaned = False
-
-        async def cleanup(self) -> None:
-            self.cleaned = True
-
-    engine = KnowledgeEngine()
-    engine._embedding_service = _FakeEmbeddingService()
+    engine = await create_standalone_knowledge_engine(
+        config=configured_schema(),
+        embedding_service=RecordingEmbeddingService(dimension=EMBEDDING_DIMENSION),
+    )
     try:
         await engine.initialize()
         yield engine
     finally:
         await engine.close()
-        engine_module.state.nonebot_mode = original_nonebot_mode
-        engine_module.state.standalone_config = original_standalone_config
         await reset_shared_orm_engine()
 
 
 @pytest.fixture
-async def data_engine() -> "AsyncIterator[KnowledgeEngine]":
-    """直接挂共享引擎租约的引擎（检索/管理行为断言；非 fake 池）。"""
+async def data_engine(
+    test_config: DynamicConfigSchema,
+) -> "AsyncIterator[KnowledgeEngine]":
+    """连接共享引擎租约的引擎（检索/管理行为断言；非 fake 池）。"""
     await reset_shared_orm_engine()
     require_postgres()
-    from komari_bot.db.orm_connection import get_shared_orm_connection_pool
-
-    engine = KnowledgeEngine()
-    engine._pool = get_shared_orm_connection_pool()
-
-    async def _noop_cleanup() -> None:
-        return None
-
-    engine._embedding_service = SimpleNamespace(
-        config=SimpleNamespace(embedding_dimension=EMBEDDING_DIMENSION),
-        cleanup=_noop_cleanup,
+    engine = await create_standalone_knowledge_engine(
+        pool=get_shared_orm_connection_pool(),
+        config=test_config,
+        embedding_service=RecordingEmbeddingService(dimension=EMBEDDING_DIMENSION),
     )
-
-    async def _fake_embedding(text: str) -> list[float]:
-        # 按内容确定性生成向量，避免外部网络调用
-        import hashlib
-
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        components = [0.0] * EMBEDDING_DIMENSION
-        for index in range(EMBEDDING_DIMENSION):
-            components[index] = digest[index % len(digest)] / 255.0
-        return components
-
-    engine._get_embedding = _fake_embedding  # type: ignore[method-assign]
     try:
-        await engine._build_keyword_index()
+        await engine.initialize()
         yield engine
     finally:
         await engine.close()
@@ -146,18 +126,34 @@ async def data_engine() -> "AsyncIterator[KnowledgeEngine]":
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
-async def test_initialize_bootstraps_pool_from_shared_engine(
-    initialized_engine: KnowledgeEngine,
-) -> None:
-    engine = initialized_engine
-    assert engine._initialized is True
-    assert engine._pool is not None
-    # 验收：初始化建立的连接必须落在 nonebot-plugin-orm 配置的数据库
-    async with engine._pool.acquire() as conn:
-        database = await conn.fetchval("SELECT current_database()")
-    expected = (urlparse(POSTGRES_URL).path or "/").lstrip("/")
-    assert str(database) == expected
-    assert engine._keyword_index.loaded is True
+async def test_initialize_resolves_shared_pool_and_preheats_index() -> None:
+    await reset_shared_orm_engine()
+    require_postgres()
+    keyword = f"{_INIT_KEYWORD}-{uuid4().hex[:8]}"
+    content = f"初始化内容 {uuid4().hex}"
+    admin = await _admin_connection()
+    try:
+        inserted_id = await admin.fetchval(
+            "INSERT INTO komari_knowledge (content, keywords) VALUES ($1, $2)"
+            " RETURNING id",
+            content,
+            [keyword],
+        )
+    finally:
+        await admin.close()
+
+    engine = await create_standalone_knowledge_engine(
+        config=configured_schema(),
+        embedding_service=RecordingEmbeddingService(dimension=EMBEDDING_DIMENSION),
+    )
+    try:
+        await engine.initialize()
+        hits = await engine.search_by_keyword(keyword)
+        assert [hit.id for hit in hits] == [inserted_id]
+    finally:
+        await engine.close()
+        await _cleanup_knowledge(_KNOWLEDGE_TEST_PREFIXES)
+        await reset_shared_orm_engine()
 
 
 # ---------- 检索行为 ----------
@@ -167,13 +163,12 @@ async def test_initialize_bootstraps_pool_from_shared_engine(
 @pytest.mark.asyncio
 async def test_add_knowledge_source_key_is_idempotent(
     data_engine: KnowledgeEngine,
-    test_config: engine_module.DynamicConfigSchema,
 ) -> None:
     engine = data_engine
-    del test_config
     content = f"幂等知识 {uuid4().hex}"
     keyword = f"幂等-{uuid4().hex[:8]}"
     source_key = f"t10:proposal:{uuid4().hex}"
+    service = engine.embedding_service
 
     first_id = await engine.add_knowledge(
         content,
@@ -181,13 +176,17 @@ async def test_add_knowledge_source_key_is_idempotent(
         "custom",
         source_key=source_key,
     )
+    embedding_calls_after_insert = len(service.embed_calls)
     second_id = await engine.add_knowledge(
         content,
         [keyword],
         "custom",
         source_key=source_key,
     )
+
     assert first_id == second_id
+    assert embedding_calls_after_insert == 1
+    assert len(service.embed_calls) == embedding_calls_after_insert
     fetched = await engine.get_knowledge(first_id)
     assert fetched is not None
     assert fetched.content == content
@@ -199,7 +198,7 @@ async def test_add_knowledge_source_key_is_idempotent(
 @pytest.mark.asyncio
 async def test_search_hybrid_keyword_then_vector(
     data_engine: KnowledgeEngine,
-    test_config: engine_module.DynamicConfigSchema,
+    test_config: DynamicConfigSchema,
 ) -> None:
     engine = data_engine
     config = test_config
@@ -229,7 +228,6 @@ async def test_search_hybrid_keyword_then_vector(
     assert hits, "关键词检索至少应命中一条"
     assert hits[0].id == keyword_hit
     assert hits[0].source == "keyword"
-    # 向量层补漏（旧行也会参与排名，只断言来源与去重）
     assert any(hit.source == "vector" for hit in hits)
     assert len({hit.id for hit in hits}) == len(hits)
     assert vector_only in {hit.id for hit in hits}
@@ -237,12 +235,8 @@ async def test_search_hybrid_keyword_then_vector(
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
-async def test_search_by_keyword_exact_match(
-    data_engine: KnowledgeEngine,
-    test_config: engine_module.DynamicConfigSchema,
-) -> None:
+async def test_search_by_keyword_exact_match(data_engine: KnowledgeEngine) -> None:
     engine = data_engine
-    del test_config
     keyword = f"精确词-{uuid4().hex[:8]}"
     knowledge_id = await engine.add_knowledge(
         f"按关键词查询的内容 {uuid4().hex}",
@@ -259,7 +253,7 @@ async def test_search_by_keyword_exact_match(
 @pytest.mark.asyncio
 async def test_search_rewrite_discards_stale_embedding(
     data_engine: KnowledgeEngine,
-    test_config: engine_module.DynamicConfigSchema,
+    test_config: DynamicConfigSchema,
 ) -> None:
     engine = data_engine
     config = test_config
@@ -274,20 +268,13 @@ async def test_search_rewrite_discards_stale_embedding(
         [f"小鞠-{uuid4().hex[:8]}"],
         "general",
     )
-    embedding_queries: list[str] = []
-
-    async def _recording_embedding(text: str) -> list[float]:
-        embedding_queries.append(text)
-        import hashlib
-
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        return [digest[index % len(digest)] / 255.0 for index in range(EMBEDDING_DIMENSION)]
-
-    engine._get_embedding = _recording_embedding  # type: ignore[method-assign]
+    service = engine.embedding_service
+    service.embed_calls.clear()
 
     await engine.search("你喜欢什么", limit=5, query_vec=[1.0] * EMBEDDING_DIMENSION)
+
     # 查询被改写后必须丢弃旧向量重新生成
-    assert embedding_queries == ["小鞠喜欢什么"]
+    assert service.embed_calls == ["小鞠喜欢什么"]
 
 
 # ---------- 管理行为 ----------
@@ -297,10 +284,8 @@ async def test_search_rewrite_discards_stale_embedding(
 @pytest.mark.asyncio
 async def test_list_knowledge_filters_pagination_and_escaping(
     data_engine: KnowledgeEngine,
-    test_config: engine_module.DynamicConfigSchema,
 ) -> None:
     engine = data_engine
-    del test_config
     prefix = f"列表知识-{uuid4().hex[:8]}"
     for index in range(3):
         await engine.add_knowledge(
@@ -330,19 +315,20 @@ async def test_list_knowledge_filters_pagination_and_escaping(
 @pytest.mark.asyncio
 async def test_update_knowledge_clear_notes_and_delete(
     data_engine: KnowledgeEngine,
-    test_config: engine_module.DynamicConfigSchema,
 ) -> None:
     engine = data_engine
-    del test_config
+    service = engine.embedding_service
     knowledge_id = await engine.add_knowledge(
         f"更新管理内容 {uuid4().hex}",
         [f"更新-{uuid4().hex[:8]}"],
         "general",
         notes="旧备注",
     )
+    embedding_calls_after_insert = len(service.embed_calls)
 
     # 仅清空备注：不触碰 embedding（不触发向量重算）
     assert await engine.update_knowledge(knowledge_id, notes=None) is True
+    assert len(service.embed_calls) == embedding_calls_after_insert
     fetched = await engine.get_knowledge(knowledge_id)
     assert fetched is not None
     assert fetched.notes is None
@@ -357,6 +343,66 @@ async def test_update_knowledge_clear_notes_and_delete(
     assert await engine.get_knowledge(knowledge_id) is None
 
 
+@pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
+@pytest.mark.asyncio
+async def test_update_knowledge_retries_after_concurrent_commit(
+    test_config: DynamicConfigSchema,
+) -> None:
+    """外部向量化期间的并发提交必须被 ``xmin::text`` 乐观并发校验发现并重试。"""
+    await reset_shared_orm_engine()
+    require_postgres()
+    content = f"并发冲突内容 {uuid4().hex}"
+    armed = {"value": False}
+    conflict_writes: list[int] = []
+
+    async def _conflict_once(_text: str) -> None:
+        if not armed["value"] or conflict_writes:
+            return
+        conflict_writes.append(1)
+        admin = await _admin_connection()
+        try:
+            await admin.execute(
+                "UPDATE komari_knowledge SET content = $1 WHERE source_key = $2",
+                f"{content}-并发",
+                "tsk260:conflict",
+            )
+        finally:
+            await admin.close()
+
+    service = RecordingEmbeddingService(
+        dimension=EMBEDDING_DIMENSION,
+        on_embed=_conflict_once,
+    )
+    engine = await create_standalone_knowledge_engine(
+        pool=get_shared_orm_connection_pool(),
+        config=test_config,
+        embedding_service=service,
+    )
+    try:
+        await engine.initialize()
+        knowledge_id = await engine.add_knowledge(
+            content,
+            [f"并发-{uuid4().hex[:8]}"],
+            "general",
+            source_key="tsk260:conflict",
+        )
+        service.embed_calls.clear()
+        armed["value"] = True
+
+        assert (
+            await engine.update_knowledge(knowledge_id, content="并发后的新内容")
+            is True
+        )
+        assert len(service.embed_calls) == 2, "一次冲突必须触发一次重试"
+        fetched = await engine.get_knowledge(knowledge_id)
+        assert fetched is not None
+        assert fetched.content == "并发后的新内容"
+    finally:
+        await engine.close()
+        await _cleanup_knowledge(_KNOWLEDGE_TEST_PREFIXES)
+        await reset_shared_orm_engine()
+
+
 # ---------- 生命周期 ----------
 
 
@@ -367,26 +413,23 @@ async def test_close_resets_engine_and_keeps_shared_engine_usable(
 ) -> None:
     engine = initialized_engine
     await engine.close()
-    assert engine._pool is None
-    assert engine._initialized is False
-    assert engine._keyword_index.loaded is False
 
-    from komari_bot.db.orm_connection import get_shared_orm_connection_pool
+    with pytest.raises(RuntimeError, match="数据库连接池未初始化"):
+        await engine.search("布丁")
 
     pool = get_shared_orm_connection_pool()
-    async with pool.acquire() as conn:  # type: ignore[attr-defined]
-        value = await conn.fetchval("SELECT 1")
-        assert value == 1
+    async with pool.acquire() as conn:
+        assert await conn.fetchval("SELECT 1") == 1
 
 
-# ---------- 编排行为（原 fake 测试上移） ----------
+# ---------- 编排行为 ----------
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
 async def test_search_skips_disabled_layers_and_respects_limits(
     data_engine: KnowledgeEngine,
-    test_config: engine_module.DynamicConfigSchema,
+    test_config: DynamicConfigSchema,
 ) -> None:
     engine = data_engine
     config = test_config
@@ -398,7 +441,9 @@ async def test_search_skips_disabled_layers_and_respects_limits(
 
     await engine.add_knowledge("关闭分层内容", [f"关闭-{uuid4().hex[:8]}"], "general")
     assert (
-        await engine.search("关闭分层内容", limit=5, query_vec=[1.0] * EMBEDDING_DIMENSION)
+        await engine.search(
+            "关闭分层内容", limit=5, query_vec=[1.0] * EMBEDDING_DIMENSION
+        )
         == []
     )
 
@@ -415,23 +460,30 @@ async def test_search_skips_disabled_layers_and_respects_limits(
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
+async def test_search_zero_limit_costs_no_database_round_trip(
+    data_engine: KnowledgeEngine,
+) -> None:
+    engine = data_engine
+
+    assert (
+        await engine.search(
+            "关闭分层内容",
+            limit=0,
+            query_vec=[1.0] * EMBEDDING_DIMENSION,
+        )
+        == []
+    )
+    assert engine.embedding_service.embed_calls == []
+
+
+@pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
+@pytest.mark.asyncio
 async def test_add_knowledge_rejects_budget_before_embedding(
     data_engine: KnowledgeEngine,
-    test_config: engine_module.DynamicConfigSchema,
 ) -> None:
-    from komari_bot.llm.content_budget import ContentValidationError
-
     engine = data_engine
-    del test_config
-    embedding_called = False
-
-    async def _unexpected_embedding(_text: str) -> list[float]:
-        nonlocal embedding_called
-        embedding_called = True
-        return []
-
-    engine._get_embedding = _unexpected_embedding  # type: ignore[method-assign]
+    engine.embedding_service.embed_calls.clear()
 
     with pytest.raises(ContentValidationError, match="估算 token 上限"):
         await engine.add_knowledge("测" * 6_001, ["测试"])
-    assert embedding_called is False
+    assert engine.embedding_service.embed_calls == []

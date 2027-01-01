@@ -6,17 +6,22 @@ Komari Knowledge 常识库插件。
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, cast
 
 from nonebot import get_driver, logger
 from nonebot.plugin import PluginMetadata, require
 
+from komari_bot.db.hybrid_retrieval import HybridRetrievalStore
 from komari_bot.db.orm_config import is_orm_database_url_configured
+from komari_bot.db.orm_connection import get_shared_orm_connection_pool
 
 from .api import register_knowledge_api
 from .config_schema import DynamicConfigSchema
 from .engine import (
+    KNOWLEDGE_RETRIEVAL_DESCRIPTOR,
     UNSET,
+    KnowledgeEngine,
     SearchResult,
     get_engine,
     initialize_engine,
@@ -67,6 +72,26 @@ __all__ = [
 driver = get_driver()
 
 
+def _build_runtime_engine() -> KnowledgeEngine:
+    """按当前 NoneBot 运行时依赖显式装配知识库引擎。
+
+    共享检索存储只接收已就绪的连接池、向量化适配器、配置读取器与期望
+    维度读取器；引擎模块不再探测 ``sys.modules``，也不再深导入配置管理
+    插件的内部存储模块。
+    """
+    from komari_bot.plugins import embedding_provider
+
+    store = HybridRetrievalStore(
+        descriptor=KNOWLEDGE_RETRIEVAL_DESCRIPTOR,
+        pool=get_shared_orm_connection_pool(),
+        embed=embedding_provider.embed,
+        config_reader=lambda: cast("DynamicConfigSchema", config_manager.get()),
+        expected_dimension_reader=embedding_provider.get_embedding_dimension,
+        logger=logging.getLogger("komari_knowledge"),
+    )
+    return KnowledgeEngine(store=store)
+
+
 @driver.on_startup
 async def on_startup() -> None:
     """Bot 启动时初始化常识库引擎。"""
@@ -84,7 +109,7 @@ async def on_startup() -> None:
         return
 
     try:
-        await initialize_engine()
+        await initialize_engine(_build_runtime_engine)
         logger.info("[Komari Knowledge] 插件启动完成")
     except Exception as e:
         logger.error(f"[Komari Knowledge] 初始化失败: {e}")

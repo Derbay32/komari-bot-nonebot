@@ -1,136 +1,138 @@
-"""KnowledgeEngine lifecycle tests."""
+"""KnowledgeEngine 生命周期测试（公开构造注入，不再操纵全局模式标志）。"""
 
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import TYPE_CHECKING
 
 import pytest
 from pydantic import ValidationError
 
-from komari_bot.plugins.komari_knowledge import engine as engine_module
-from komari_bot.plugins.komari_knowledge.engine import KnowledgeEngine, state
+from komari_bot.plugins.komari_knowledge.engine import (
+    KnowledgeEngine,
+    create_standalone_knowledge_engine,
+    initialize_engine,
+    state,
+)
+from tests.db.hybrid_retrieval_support import FakePool
+from tests.komari_knowledge.knowledge_engine_support import (
+    EMBEDDING_DIMENSION,
+    RecordingEmbeddingService,
+    build_knowledge_engine,
+    configured_schema,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
-def test_initialize_engine_does_not_keep_failed_instance(monkeypatch: Any) -> None:
+class _ScriptedEngine:
+    """可脚本化的引擎替身：只实现全局初始化所需的生命周期。"""
+
+    def __init__(self, *, fail: bool = False, delay: float = 0.0) -> None:
+        self.fail = fail
+        self.delay = delay
+        self.initialize_calls = 0
+        self.closed = False
+
+    async def initialize(self) -> None:
+        self.initialize_calls += 1
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.fail:
+            raise RuntimeError("boom")
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_initialize_engine_does_not_keep_failed_instance() -> None:
     original_engine = state.engine
-
-    async def _raise_initialize(self: KnowledgeEngine) -> None:
-        del self
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(engine_module.KnowledgeEngine, "initialize", _raise_initialize)
+    failing = _ScriptedEngine(fail=True)
     state.engine = None
-
     try:
-        try:
-            asyncio.run(engine_module.initialize_engine())
-        except RuntimeError as exc:
-            assert str(exc) == "boom"
-        else:
-            raise AssertionError
+        with pytest.raises(RuntimeError, match="boom"):
+            await initialize_engine(lambda: failing)  # type: ignore[arg-type]
         assert state.engine is None
+        assert failing.closed is True
     finally:
         state.engine = original_engine
 
 
-def test_initialize_engine_is_single_flight(monkeypatch: Any) -> None:
+async def test_initialize_engine_is_single_flight() -> None:
     original_engine = state.engine
-    initialize_calls = 0
+    built: list[_ScriptedEngine] = []
 
-    async def _record_initialize(self: KnowledgeEngine) -> None:
-        nonlocal initialize_calls
-        del self
-        initialize_calls += 1
-        await asyncio.sleep(0)
+    def _build() -> _ScriptedEngine:
+        engine = _ScriptedEngine(delay=0.01)
+        built.append(engine)
+        return engine
 
-    async def _run_concurrently() -> tuple[KnowledgeEngine, KnowledgeEngine]:
-        first, second = await asyncio.gather(
-            engine_module.initialize_engine(),
-            engine_module.initialize_engine(),
-        )
-        return first, second
-
-    monkeypatch.setattr(engine_module.KnowledgeEngine, "initialize", _record_initialize)
     state.engine = None
     try:
-        first, second = asyncio.run(_run_concurrently())
+        first, second = await asyncio.gather(
+            initialize_engine(_build),  # type: ignore[arg-type]
+            initialize_engine(_build),  # type: ignore[arg-type]
+        )
         assert first is second
-        assert initialize_calls == 1
+        assert len(built) == 1
+        assert built[0].initialize_calls == 1
     finally:
         state.engine = original_engine
 
 
-def test_engine_instance_initialize_is_single_flight(monkeypatch: Any) -> None:
-    engine = KnowledgeEngine()
-    initialize_calls = 0
+async def test_engine_initialize_is_idempotent() -> None:
+    pool = FakePool()
+    engine = build_knowledge_engine(pool=pool)
 
-    async def _initialize_once() -> None:
-        nonlocal initialize_calls
-        initialize_calls += 1
-        await asyncio.sleep(0)
-        engine._initialized = True
+    await asyncio.gather(engine.initialize(), engine.initialize())
 
-    async def _run_concurrently() -> None:
-        await asyncio.gather(engine.initialize(), engine.initialize())
-
-    monkeypatch.setattr(engine, "_initialize_once", _initialize_once)
-
-    asyncio.run(_run_concurrently())
-
-    assert initialize_calls == 1
+    assert pool.version_polls == 1
 
 
-@pytest.mark.asyncio
-async def test_standalone_initialize_uses_dotenv_embedding_config(
+async def test_standalone_factory_uses_dotenv_embedding_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    original_nonebot_mode = state.nonebot_mode
-    original_standalone = state.standalone_config
-    state.nonebot_mode = False
-    state.standalone_config = engine_module.DynamicConfigSchema()
-
-    class _FakePool:
-        async def close(self) -> None:
-            return None
-
-    async def _noop_async(*_args: object, **_kwargs: object) -> None:
-        return None
-
+    pool = FakePool(vector_type=f"vector({EMBEDDING_DIMENSION})")
     monkeypatch.setenv("EMBEDDING_MODEL", "bge-m3-standalone")
     monkeypatch.setenv("EMBEDDING_API_URL", "https://embed.invalid/v1/embeddings")
-    monkeypatch.setenv("EMBEDDING_DIMENSION", "1024")
+    monkeypatch.setenv("EMBEDDING_DIMENSION", str(EMBEDDING_DIMENSION))
     monkeypatch.setenv("EMBEDDING_API_KEY", "")
-    monkeypatch.setattr(
-        engine_module, "get_shared_orm_connection_pool", lambda: _FakePool()
-    )
-    monkeypatch.setattr(
-        engine_module, "ensure_vector_column_dimension", _noop_async
-    )
-    monkeypatch.setattr(KnowledgeEngine, "_build_keyword_index", _noop_async)
 
-    engine = KnowledgeEngine()
+    engine = await create_standalone_knowledge_engine(
+        pool=pool,
+        config=configured_schema(),
+    )
     try:
         await engine.initialize()
-        assert engine._embedding_service is not None
-        assert engine._embedding_service.config.embedding_model == "bge-m3-standalone"
-        assert engine._embedding_service.config.embedding_dimension == 1024
-        assert engine._resolve_expected_embedding_dimension() == 1024
+        service = engine.embedding_service
+        assert service is not None
+        assert service.config.embedding_model == "bge-m3-standalone"
+        assert service.config.embedding_dimension == EMBEDDING_DIMENSION
     finally:
         await engine.close()
-        state.nonebot_mode = original_nonebot_mode
-        state.standalone_config = original_standalone
 
 
-@pytest.mark.asyncio
-async def test_standalone_initialize_fails_fast_without_embedding_env(
-    tmp_path: Any,
+async def test_standalone_factory_accepts_injected_embedding_service() -> None:
+    pool = FakePool()
+    service = RecordingEmbeddingService()
+    engine = await create_standalone_knowledge_engine(
+        pool=pool,
+        config=configured_schema(),
+        embedding_service=service,
+    )
+
+    await engine.initialize()
+    await engine.close()
+
+    assert engine.embedding_service is None
+    assert service.cleaned is True
+
+
+async def test_standalone_factory_fails_fast_without_embedding_env(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    original_nonebot_mode = state.nonebot_mode
-    original_standalone = state.standalone_config
-    state.nonebot_mode = False
-    state.standalone_config = engine_module.DynamicConfigSchema()
     monkeypatch.chdir(tmp_path)
     for var in ("EMBEDDING_MODEL", "EMBEDDING_API_URL", "EMBEDDING_DIMENSION"):
         monkeypatch.delenv(var, raising=False)
@@ -139,11 +141,13 @@ async def test_standalone_initialize_fails_fast_without_embedding_env(
         lambda: (_ for _ in ()).throw(ValueError("no driver")),
     )
 
-    engine = KnowledgeEngine()
-    try:
-        with pytest.raises(ValidationError):
-            await engine.initialize()
-    finally:
-        await engine.close()
-        state.nonebot_mode = original_nonebot_mode
-        state.standalone_config = original_standalone
+    with pytest.raises(ValidationError):
+        await create_standalone_knowledge_engine(
+            pool=FakePool(),
+            config=configured_schema(),
+        )
+
+
+def test_knowledge_engine_requires_explicit_store() -> None:
+    with pytest.raises(TypeError):
+        KnowledgeEngine()  # type: ignore[call-arg]
