@@ -319,83 +319,6 @@ def _invalid_arguments(candidate: SummaryCandidate) -> JsonValue:
     )
 
 
-class _SummaryHistoryOperations:
-    """任务私有历史操作：绑定受信任的 bot/群/角色名与平台拉取适配器。"""
-
-    __slots__ = (
-        "_bot",
-        "_bot_self_id",
-        "_config",
-        "_group_id",
-        "_history_fetcher",
-        "_name_resolver",
-    )
-
-    def __init__(
-        self,
-        *,
-        bot: Bot,
-        group_id: str,
-        bot_self_id: str,
-        config: FrozenSummaryTaskConfig,
-        name_resolver: NameResolver,
-        history_fetcher: HistoryFetcher,
-    ) -> None:
-        self._bot = bot
-        self._group_id = group_id
-        self._bot_self_id = bot_self_id
-        self._config = config
-        self._name_resolver = name_resolver
-        self._history_fetcher = history_fetcher
-
-    async def fetch_recent(
-        self,
-        arguments: Mapping[str, object],
-    ) -> SummaryToolResult:
-        return await execute_recent_tool(
-            bot=self._bot,
-            group_id=self._group_id,
-            bot_self_id=self._bot_self_id,
-            batch_size=self._config.fetch_batch_size,
-            min_summary_count=self._config.limits.min_count,
-            max_summary_count=self._config.limits.max_count,
-            history_min_coverage_ratio=self._config.history_min_coverage_ratio,
-            arguments=arguments,
-            name_resolver=self._name_resolver,
-            history_fetcher=self._history_fetcher,
-        )
-
-    async def fetch_user(self, arguments: Mapping[str, object]) -> SummaryToolResult:
-        return await execute_user_tool(
-            bot=self._bot,
-            group_id=self._group_id,
-            bot_self_id=self._bot_self_id,
-            batch_size=self._config.fetch_batch_size,
-            min_summary_count=self._config.limits.min_count,
-            max_summary_count=self._config.limits.max_count,
-            summary_tool_scan_limit=self._config.limits.scan_limit,
-            history_min_coverage_ratio=self._config.history_min_coverage_ratio,
-            arguments=arguments,
-            name_resolver=self._name_resolver,
-            history_fetcher=self._history_fetcher,
-        )
-
-    async def fetch_topic(self, arguments: Mapping[str, object]) -> SummaryToolResult:
-        return await execute_topic_tool(
-            bot=self._bot,
-            group_id=self._group_id,
-            bot_self_id=self._bot_self_id,
-            batch_size=self._config.fetch_batch_size,
-            min_summary_count=self._config.limits.min_count,
-            max_summary_count=self._config.limits.max_count,
-            summary_tool_scan_limit=self._config.limits.scan_limit,
-            history_min_coverage_ratio=self._config.history_min_coverage_ratio,
-            arguments=arguments,
-            name_resolver=self._name_resolver,
-            history_fetcher=self._history_fetcher,
-        )
-
-
 class GroupSummaryExecutor:
     """一次群聊总结的完整生命周期（能力、群锁、DSH 任务、渲染与投影）。
 
@@ -634,14 +557,6 @@ class GroupSummaryExecutor:
             raise SummaryGenerationError("invalid_trace_id")
 
         candidate = SummaryCandidate(bot_self_id=bot_self_id)
-        operations = _SummaryHistoryOperations(
-            bot=bot,
-            group_id=group_id,
-            bot_self_id=bot_self_id,
-            config=config,
-            name_resolver=self._name_resolver,
-            history_fetcher=self._history_fetcher,
-        )
         denied = False
         incomplete: HistoryFetchMetadata | None = None
 
@@ -677,41 +592,94 @@ class GroupSummaryExecutor:
         async def admission(_request: AgentCallbackRequest) -> JsonValue:
             return {"allow": _admitted()}
 
-        async def fetch_recent(request: AgentCallbackRequest) -> JsonValue:
-            payload = _validate_recent_arguments(request.data)
+        async def _fetch_recent(
+            arguments: Mapping[str, object],
+        ) -> SummaryToolResult:
+            return await execute_recent_tool(
+                bot=bot,
+                group_id=group_id,
+                bot_self_id=bot_self_id,
+                batch_size=config.fetch_batch_size,
+                min_summary_count=config.limits.min_count,
+                max_summary_count=config.limits.max_count,
+                history_min_coverage_ratio=config.history_min_coverage_ratio,
+                arguments=arguments,
+                name_resolver=self._name_resolver,
+                history_fetcher=self._history_fetcher,
+            )
+
+        async def _fetch_user(
+            arguments: Mapping[str, object],
+        ) -> SummaryToolResult:
+            return await execute_user_tool(
+                bot=bot,
+                group_id=group_id,
+                bot_self_id=bot_self_id,
+                batch_size=config.fetch_batch_size,
+                min_summary_count=config.limits.min_count,
+                max_summary_count=config.limits.max_count,
+                summary_tool_scan_limit=config.limits.scan_limit,
+                history_min_coverage_ratio=config.history_min_coverage_ratio,
+                arguments=arguments,
+                name_resolver=self._name_resolver,
+                history_fetcher=self._history_fetcher,
+            )
+
+        async def _fetch_topic(
+            arguments: Mapping[str, object],
+        ) -> SummaryToolResult:
+            return await execute_topic_tool(
+                bot=bot,
+                group_id=group_id,
+                bot_self_id=bot_self_id,
+                batch_size=config.fetch_batch_size,
+                min_summary_count=config.limits.min_count,
+                max_summary_count=config.limits.max_count,
+                summary_tool_scan_limit=config.limits.scan_limit,
+                history_min_coverage_ratio=config.history_min_coverage_ratio,
+                arguments=arguments,
+                name_resolver=self._name_resolver,
+                history_fetcher=self._history_fetcher,
+            )
+
+        async def _tool_callback(
+            request: AgentCallbackRequest,
+            *,
+            validate: Callable[[Mapping[str, object]], dict[str, object] | None],
+            fetch: Callable[[Mapping[str, object]], Awaitable[SummaryToolResult]],
+        ) -> JsonValue:
+            """历史工具的共用回调：校验 → 执行 → 准入拒绝归因 → 选择与描述符。"""
+            payload = validate(request.data)
             if payload is None:
                 return _invalid_arguments(candidate)
             try:
-                result = await _call_operations(operations.fetch_recent(payload))
+                result = await _call_operations(fetch(payload))
             except SummaryAdmissionDeniedError:
                 _mark_denied()
                 raise
             candidate.replace_selection(result)
             return cast("JsonValue", candidate.descriptor())
+
+        async def fetch_recent(request: AgentCallbackRequest) -> JsonValue:
+            return await _tool_callback(
+                request,
+                validate=_validate_recent_arguments,
+                fetch=_fetch_recent,
+            )
 
         async def fetch_user(request: AgentCallbackRequest) -> JsonValue:
-            payload = _validate_user_arguments(request.data)
-            if payload is None:
-                return _invalid_arguments(candidate)
-            try:
-                result = await _call_operations(operations.fetch_user(payload))
-            except SummaryAdmissionDeniedError:
-                _mark_denied()
-                raise
-            candidate.replace_selection(result)
-            return cast("JsonValue", candidate.descriptor())
+            return await _tool_callback(
+                request,
+                validate=_validate_user_arguments,
+                fetch=_fetch_user,
+            )
 
         async def fetch_topic(request: AgentCallbackRequest) -> JsonValue:
-            payload = _validate_topic_arguments(request.data)
-            if payload is None:
-                return _invalid_arguments(candidate)
-            try:
-                result = await _call_operations(operations.fetch_topic(payload))
-            except SummaryAdmissionDeniedError:
-                _mark_denied()
-                raise
-            candidate.replace_selection(result)
-            return cast("JsonValue", candidate.descriptor())
+            return await _tool_callback(
+                request,
+                validate=_validate_topic_arguments,
+                fetch=_fetch_topic,
+            )
 
         async def history_page(request: AgentCallbackRequest) -> JsonValue:
             generation, offset = _validate_page_arguments(request.data)

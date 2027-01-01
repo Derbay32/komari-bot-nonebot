@@ -44,6 +44,7 @@ from .execution_service import (
     SummaryGenerationError,
     SummaryServiceUnavailableError,
     SummaryTaskConfigError,
+    denied_summary_result,
 )
 from .font_asset import ensure_font_asset
 from .group_lock import close_group_summary_lock_manager
@@ -159,7 +160,13 @@ async def execute_group_summary(
 
     缺省不传 ``config`` 时自行读取本插件动态配置；可选覆写仅供已有配置快照的
     调用方与测试使用。
+
+    ADR-0012：受限群在读取动态配置之前即返回显式准入拒绝终态（``admission_denied``）——
+    不因配置读取失败而泄漏 ``SummaryTaskConfigError``，也不取群锁、不发模型请求、
+    不渲染、不发任何群消息。
     """
+    if not effect_business_admitted(group_id=group_id):
+        return denied_summary_result()
     effective_config = config
     if effective_config is None:
         try:

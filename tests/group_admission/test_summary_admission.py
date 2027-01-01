@@ -24,6 +24,7 @@ from komari_bot.plugins.group_history_summary.history_tools import fetch_history
 from tests.group_admission.chat_admission_support import (
     ScriptedAdjudicate,
     install_scripted_adjudicate,
+    result_for_state,
 )
 from tests.group_history_summary.summary_executor_support import (
     FakeHistoryFetcher,
@@ -480,3 +481,85 @@ async def test_handler_group_output_skips_admission_denied_result(
 
     assert bot.sent == []
     assert scripted.calls == []
+
+
+# ---------------------------------------------------------------------------
+# AC-1 anchor: 正式入口消费准入拒绝终态（不是仅私有输出 seam）
+# ---------------------------------------------------------------------------
+
+
+class _SendRecordingBot:
+    """记录 ``send`` 与 self_id 的最小 OneBot 替身。"""
+
+    self_id = "999"
+
+    def __init__(self) -> None:
+        self.sent: list[Any] = []
+
+    async def send(self, event: Any, message: Any) -> None:
+        del event
+        self.sent.append(message)
+
+
+async def test_formal_summary_entry_sends_nothing_on_admission_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """正式 handler 入口消费 admission_denied 终态：零 bot.send。"""
+    import komari_bot.plugins.group_history_summary as summary_module
+    from komari_bot.plugins.group_history_summary.execution_service import (
+        denied_summary_result,
+    )
+
+    scripted = ScriptedAdjudicate("admitted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    # 正式入口的初始门禁直接 import 了包级 adjudicate 符号，单独锁定为获准，
+    # 使本用例真正走到执行入口而不是在门禁处空转。
+    monkeypatch.setattr(
+        summary_module, "adjudicate", lambda *_a, **_k: result_for_state("admitted")
+    )
+    monkeypatch.setattr(
+        summary_module,
+        "config_manager",
+        SimpleNamespace(get=build_summary_config),
+    )
+
+    async def _supported(_bot: object) -> bool:
+        return True
+
+    execute_calls: list[dict[str, object]] = []
+
+    async def _denied_execute(**kwargs: object) -> Any:
+        execute_calls.append(dict(kwargs))
+        return denied_summary_result()
+
+    class _Dispatch:
+        async def claim_handoff(self, route: str) -> bool:
+            assert route == "summary"
+            return True
+
+    class _SummaryHit:
+        status = "success"
+        route = "summary"
+
+    async def _evaluate(*_args: object, **_kwargs: object) -> tuple[object, object]:
+        return _Dispatch(), _SummaryHit()
+
+    monkeypatch.setattr(summary_module, "check_group_history_supported", _supported)
+    monkeypatch.setattr(summary_module, "execute_group_summary", _denied_execute)
+    monkeypatch.setattr(summary_module, "_evaluate_summary_candidate", _evaluate)
+    monkeypatch.setattr(summary_module, "_stop_both_paths", lambda: None)
+
+    bot = _SendRecordingBot()
+    event = SimpleNamespace(
+        group_id=int(GROUP_ID),
+        user_id=42,
+        message_id=1,
+        get_plaintext=lambda: "总结一下",
+    )
+
+    await summary_module.handle_group_history_summary(
+        cast("Any", bot), cast("Any", event), {}
+    )
+
+    assert execute_calls != [], "用例必须真的走到总结执行入口"
+    assert bot.sent == [], "准入拒绝终态不得发出任何群消息"

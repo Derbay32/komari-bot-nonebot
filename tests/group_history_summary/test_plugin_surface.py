@@ -110,6 +110,71 @@ async def test_entry_reads_plugin_config_when_omitted(
 
 
 @pytest.mark.asyncio
+async def test_entry_skips_config_read_when_group_is_restricted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """受限群在读取动态配置之前即返回显式准入拒绝终态。
+
+    ADR-0012：受限群不得因配置读取失败而泄漏错误报告（``SummaryTaskConfigError``），
+    也不进入执行器、不取群锁、不发模型请求。
+    """
+    from tests.group_admission.chat_admission_support import (
+        ScriptedAdjudicate,
+        install_scripted_adjudicate,
+    )
+
+    scripted = ScriptedAdjudicate("restricted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    config_reads: list[bool] = []
+
+    def _fail_get() -> object:
+        config_reads.append(True)
+        raise RuntimeError("配置存储不可用")
+
+    monkeypatch.setattr(summary_module, "config_manager", SimpleNamespace(get=_fail_get))
+    executor = _RecordingExecutor()
+    monkeypatch.setattr(summary_module, "GroupSummaryExecutor", _executor_factory(executor))
+
+    result = await execute_group_summary(
+        bot=cast("Any", object()),
+        group_id="123",
+        bot_self_id="999",
+        user_request="总结",
+    )
+
+    assert result.admission_denied is True
+    assert result.summary_text == ""
+    assert result.image_pages_base64 == ()
+    assert config_reads == [], "受限群不得读取动态配置"
+    assert executor.calls == [], "受限群不得进入执行器"
+    assert scripted.calls != []
+
+
+@pytest.mark.asyncio
+async def test_entry_converts_config_read_failure_into_task_config_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """获准群但配置读取失败：顶层入口只暴露 SummaryTaskConfigError。"""
+
+    def _fail_get() -> object:
+        raise RuntimeError("配置存储不可用")
+
+    monkeypatch.setattr(summary_module, "config_manager", SimpleNamespace(get=_fail_get))
+    executor = _RecordingExecutor()
+    monkeypatch.setattr(summary_module, "GroupSummaryExecutor", _executor_factory(executor))
+
+    with pytest.raises(SummaryTaskConfigError):
+        await execute_group_summary(
+            bot=cast("Any", object()),
+            group_id="123",
+            bot_self_id="999",
+            user_request="总结",
+        )
+
+    assert executor.calls == []
+
+
+@pytest.mark.asyncio
 async def test_entry_keeps_explicit_config_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
