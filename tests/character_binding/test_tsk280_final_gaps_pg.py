@@ -463,15 +463,17 @@ async def test_confirm_started_audit_failure_keeps_token_and_rows_for_retry(
 # ──────────────── 缺陷 2：提交后快照安全失效（refresh 失败） ────────────────
 
 
-def _install_load_all_failure(
+def _install_refresh_failure(
     monkeypatch: pytest.MonkeyPatch,
     harness: Harness,
 ) -> None:
-    async def _fail_load_all() -> list[dict[str, object]]:
-        msg = "injected load_all failure"
+    """注入公开 refresh 失败：提交后的整体快照刷新必须失败。"""
+
+    async def _fail_refresh() -> None:
+        msg = "injected refresh failure"
         raise RuntimeError(msg)
 
-    monkeypatch.setattr(harness.binding_manager._database, "load_all", _fail_load_all)
+    monkeypatch.setattr(harness.binding_manager, "refresh_snapshot", _fail_refresh)
 
 
 async def test_committed_member_delete_survives_refresh_failure(
@@ -488,7 +490,7 @@ async def test_committed_member_delete_survives_refresh_failure(
     other = make_scope("final-cache-other")
     other_member = other.with_member(1)
     await bind_member(harness.binding_manager, other, 1, name="丙")
-    _install_load_all_failure(monkeypatch, harness)
+    _install_refresh_failure(monkeypatch, harness)
 
     audit_events: list[ManagementAuditEvent] = []
     service = _make_service(harness)
@@ -528,7 +530,7 @@ async def test_committed_member_delete_survives_refresh_failure(
     finally:
         set_binding_repair_service(None)
 
-    # 预览不依赖 load_all（提交前纯读路径）。
+    # 预览不依赖快照刷新（提交前纯读路径）。
     assert preview.status_code == 200
     # 提交已确定：不得因 refresh 失败回报 503/failed。
     assert confirm.status_code == 200
@@ -601,7 +603,7 @@ async def test_committed_group_delete_survives_refresh_failure(
     other = make_scope("final-cache-group-other")
     other_member = other.with_member(1)
     await bind_member(harness.binding_manager, other, 1, name="丙")
-    _install_load_all_failure(monkeypatch, harness)
+    _install_refresh_failure(monkeypatch, harness)
 
     audit_events: list[ManagementAuditEvent] = []
     service = _make_service(harness)

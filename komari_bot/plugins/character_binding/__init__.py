@@ -37,7 +37,13 @@ from .reply_evidence import (
     get_runtime_collectors,
     set_runtime_collectors,
 )
-from .transaction import BindingTransaction, GroupBindingGroup
+from .transaction import (
+    BindingTransaction,
+    GroupBindingGroup,
+    new_session,
+    resolve_canonical_group,
+    resolve_canonical_member,
+)
 from .wizard import BindingWizard, get_binding_wizard, set_binding_wizard
 
 __plugin_meta__ = PluginMetadata(
@@ -76,29 +82,9 @@ async def _resolve_qq_group(app_id: str, group_openid: str) -> int | None:
     """Resolve one canonical QQ group for admission via a lock-free committed read.
 
     该解析器会被持组锁的 confirm 重审调用；若另开 session 再取同一 advisory
-    lock 会形成跨 session 自锁，因此这里只读取已提交 canonical 行。
+    lock 会形成跨 session 自锁，因此规范事务持久化实现只读取已提交 canonical 行。
     """
-    from .database import _open_session
-
-    session = _open_session()
-    try:
-        async with session.begin():
-            group = await BindingTransaction(session).resolve_group(
-                app_id=app_id,
-                group_openid=group_openid,
-                lock=False,
-            )
-            if group is None:
-                return None
-            try:
-                group_id = int(group.group_id)
-            except (TypeError, ValueError):
-                raise RuntimeError("invalid canonical QQ group identity") from None  # noqa: TRY003
-            if group_id <= 0:
-                raise RuntimeError("invalid canonical QQ group identity")  # noqa: TRY003
-            return group_id
-    finally:
-        await session.close()
+    return await resolve_canonical_group(app_id, group_openid)
 
 
 async def _resolve_qq_member(
@@ -110,28 +96,7 @@ async def _resolve_qq_member(
 
     与 group resolver 相同：准入只读，不加组锁，只读取已提交 canonical 行。
     """
-    from .database import _open_session
-
-    session = _open_session()
-    try:
-        async with session.begin():
-            member = await BindingTransaction(session).resolve_member(
-                app_id=app_id,
-                group_openid=group_openid,
-                member_openid=member_openid,
-                lock=False,
-            )
-            if member is None:
-                return None
-            try:
-                member_qq = int(member.member_qq)
-            except (TypeError, ValueError):
-                raise RuntimeError("invalid canonical QQ member identity") from None  # noqa: TRY003
-            if member_qq <= 0:
-                raise RuntimeError("invalid canonical QQ member identity")  # noqa: TRY003
-            return member_qq
-    finally:
-        await session.close()
+    return await resolve_canonical_member(app_id, group_openid, member_openid)
 
 
 async def _qq_ban_checker(member_qq: int, scope: str) -> bool:
@@ -215,12 +180,10 @@ async def init_plugin() -> None:
     )
     _qq_plugin_state.coordinator = coordinator
     await coordinator.start()
-    from .database import _open_session
-
     set_binding_wizard(
         BindingWizard(
             coordinator=coordinator,
-            session_factory=_open_session,
+            session_factory=new_session,
             clock=lambda: datetime.now(UTC),
             manager=manager,
         )
