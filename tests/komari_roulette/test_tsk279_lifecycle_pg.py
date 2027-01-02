@@ -12,7 +12,7 @@ pins the **assembly** the production ``lifecycle.py`` will build:
 * maintenance admission translates the canonical ``(app_id, group_openid)`` to
   the numeric group and consults ``group_admission`` - it never gates on the
   business ``roulette_enabled`` switch;
-* ``maintenance.close()`` is bounded but does not return while an in-flight
+* the owner's bounded shutdown does not return while an in-flight
   cleanup round is still running.
 
 All cases are `PG_REQUIRED`; production ``komari_roulette.lifecycle`` does not
@@ -60,7 +60,9 @@ from .tsk279_lifecycle_support import (
     require_single_startup_hook,
 )
 from .tsk279_support import (
+    ScriptedConfig,
     Tsk279Harness,
+    build_runtime,
     harness_fixture_body,
     insert_waiting_game,
     scope_counts,
@@ -411,15 +413,15 @@ async def test_maintenance_admission_is_canonical_and_ignores_business_switch(
 
 
 @PG_REQUIRED
-async def test_maintenance_close_waits_for_the_in_flight_cleanup_round(
+async def test_runtime_close_waits_for_the_in_flight_cleanup_round(
     harness: Tsk279Harness,
 ) -> None:
-    """``close`` must not return while a bounded cleanup round is still running.
+    """The owner's bounded shutdown must not return while a cleanup round runs.
 
-    The maintenance docstring promises "in-flight rounds finish their bounded
-    page"; returning immediately after flipping ``_stopped`` lets a round keep
-    deleting after shutdown returned.  This is a real production-behaviour gap
-    (``RouletteMaintenance`` already exists), not a missing-seam RED.
+    The maintenance worker promises "in-flight rounds finish their bounded page";
+    returning immediately after flipping ``_stopped`` lets a round keep deleting
+    after shutdown returned.  TSK-261 moved that bounded drain onto the runtime
+    owner, so this case pins it at the seam that now owns it.
     """
 
     from komari_bot.plugins.komari_roulette.maintenance import RouletteMaintenance
@@ -428,6 +430,11 @@ async def test_maintenance_close_waits_for_the_in_flight_cleanup_round(
         session_factory=harness.session_factory,
         service=service_for(harness, random_source=CountingRandom()),
         admission=lambda _app, _group: True,
+    )
+    runtime = build_runtime(
+        config_manager=ScriptedConfig(roulette_enabled=False),
+        maintenance=maintenance,
+        session_factory=harness.session_factory,
     )
     async with harness.scope("close-drain") as current:
         await seed_aged_receipt(
@@ -446,10 +453,10 @@ async def test_maintenance_close_waits_for_the_in_flight_cleanup_round(
             close_task: asyncio.Task[None] | None = None
             try:
                 await wait_for_blocked(harness.session_factory, blocker_pid)
-                close_task = asyncio.create_task(maintenance.close())
+                close_task = asyncio.create_task(runtime.close())
                 await asyncio.sleep(0.2)
                 assert not close_task.done(), (
-                    "maintenance.close() must wait for the in-flight cleanup "
+                    "the owner's close() must wait for the in-flight cleanup "
                     "round instead of returning immediately"
                 )
             finally:
@@ -461,19 +468,17 @@ async def test_maintenance_close_waits_for_the_in_flight_cleanup_round(
                     with suppress(Exception):
                         await round_task
         assert await _scope_receipts(harness, current) == 0
+        assert maintenance.stopped is True
 
 
 # ---------------------------------------------------------------------------
 # Lifecycle → QQ business wiring: the *real* composition root, not a manual
-# ``install_roulette_qq_runtime``.
+# ``install_roulette_qq_adapter``.
 #
-# C1 review gap: every persisted GREEN "installed" probe builds its own runtime
-# with ``install_roulette_qq_runtime`` and test-owned gates, so it cannot show
-# that the *real* lifecycle installs gates that read the real authority. These
-# cases never install a runtime and never replace its three gates: they drive the
-# real driver startup hook and then the globally installed ``handle_roulette_qq``
-# over real ``AdmissionRuntime`` / ``BindingTransaction`` / ``UserBanService``.
-# They are RED until ``komari_roulette.lifecycle`` exists.
+# These cases never install an adapter themselves and never replace the
+# runtime's authority checks: they drive the real driver startup hook and then
+# the globally installed ``handle_roulette_qq`` over the real ``RouletteRuntime``
+# owner, real ``AdmissionRuntime`` / ``BindingTransaction`` / ``UserBanService``.
 # ---------------------------------------------------------------------------
 
 
@@ -486,7 +491,7 @@ class _InstalledQQAuthority:
     current: Any
     storage: Any
     ban_service: Any
-    business_gate: Any
+    runtime: Any
     numeric_group: int
     member_qq: int
 
@@ -580,16 +585,17 @@ async def _installed_lifecycle_qq_authority(
                     # install, so the gate under test is exactly the one the
                     # composition root installs.
                     lifecycle_module = importlib.import_module(LIFECYCLE_MODULE)
-                    real_install = lifecycle_module.install_roulette_qq_runtime
-                    captured_gate: dict[str, Any] = {}
+                    real_install = lifecycle_module.install_roulette_qq_adapter
+                    captured: dict[str, Any] = {}
 
                     def _recording_install(**kwargs: Any) -> Any:
-                        captured_gate["business_gate"] = kwargs["business_gate"]
+                        captured["service"] = kwargs["service"]
+                        captured["runtime"] = kwargs["runtime"]
                         return real_install(**kwargs)
 
                     monkeypatch.setattr(
                         lifecycle_module,
-                        "install_roulette_qq_runtime",
+                        "install_roulette_qq_adapter",
                         _recording_install,
                     )
                     # 4. Real driver startup: the composition root reads the real
@@ -605,10 +611,11 @@ async def _installed_lifecycle_qq_authority(
                         "the lifecycle config manager must carry the requested "
                         "live switch"
                     )
-                    assert "business_gate" in captured_gate, (
-                        "the composition root must install the QQ runtime through "
-                        "the package install helper"
+                    assert "runtime" in captured, (
+                        "the composition root must install the QQ adapter from "
+                        "the application's own service and runtime owner"
                     )
+                    assert captured["runtime"] is app.runtime
                     yield _InstalledQQAuthority(
                         app=app,
                         manager=manager,
@@ -617,7 +624,7 @@ async def _installed_lifecycle_qq_authority(
                         ban_service=ban_service,
                         numeric_group=numeric_group,
                         member_qq=member_qq,
-                        business_gate=captured_gate["business_gate"],
+                        runtime=captured["runtime"],
                     )
             finally:
                 group_admission.clear_qq_authority()
@@ -683,7 +690,7 @@ async def test_lifecycle_installed_qq_handler_commits_valid_token_and_captures_r
         numeric_group=279501,
     ) as authority:
         qq = __import__(QQ_MODULE, fromlist=["handle_roulette_qq"])
-        assert qq.get_roulette_qq_runtime() is not None, (
+        assert qq.get_roulette_qq_adapter() is not None, (
             "the real startup hook must install the QQ runtime globally"
         )
         token, _mint_bot, event = await _mint_business_token(
@@ -992,17 +999,18 @@ async def test_lifecycle_stop_rejects_the_old_installed_gate_before_maintenance_
     harness: Tsk279Harness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stop must close the old installed gate before maintenance drains.
+    """A stop must close the old installed gate before the worker drains.
 
-    ``stop_roulette_application`` clears QQ dispatch and then bounded-closes
-    maintenance *before* closing the runtime, so ``runtime.accepting`` only turns
-    false after the (up to ``CLOSE_ROUND_TIMEOUT_SECONDS``) maintenance close.  A
-    handler already holding the old installed gate must already be rejected when
-    stop begins - not only after the drain - and the released stop must not
-    resurrect any state.
+    ``stop_roulette_application`` bumps the generation, removes the owned jobs,
+    clears QQ dispatch and then bounded-drains the runtime; the runtime's
+    ``freeze()`` is synchronous and precedes that drain, so a handler already
+    holding the old installed gate is rejected the moment stop begins - not only
+    after the (up to ``CLOSE_ROUND_TIMEOUT_SECONDS``) maintenance drain.  The
+    drain is observed through the worker's in-flight round registry, and the
+    released stop must not resurrect any state.
     """
 
-    from .tsk279_lifecycle_support import QQ_MODULE, RecordingQQBot
+    from .tsk279_lifecycle_support import QQ_MODULE
 
     async with _installed_lifecycle_qq_authority(
         harness,
@@ -1010,42 +1018,48 @@ async def test_lifecycle_stop_rejects_the_old_installed_gate_before_maintenance_
         roulette_enabled=True,
         numeric_group=279550,
     ) as authority:
-        token, _mint_bot, event = await _mint_business_token(
+        token, _mint_bot, _event = await _mint_business_token(
             authority.current, "lifecycle-stop-gate-1"
         )
-        bot = RecordingQQBot(authority.current.app_id)
 
+        # One simulated in-flight maintenance round is the work the owner's
+        # bounded drain waits for, so the stop really stays in progress while the
+        # old gate is probed.  The gate itself is never replaced.
         drain_entered = asyncio.Event()
-        drain_release = asyncio.Event()
-        real_close = authority.app.maintenance.close
 
-        async def gated_close() -> None:
+        async def drain_round() -> None:
             drain_entered.set()
-            await drain_release.wait()
-            await real_close()
+            await asyncio.Event().wait()
 
-        authority.app.maintenance.close = gated_close
-        stop_application = application_api()["stop_roulette_application"]
+        round_task = asyncio.create_task(drain_round())
+        authority.app.maintenance.in_flight_rounds = lambda: {round_task}
 
-        stop_task = asyncio.create_task(stop_application())
+        stop_task = asyncio.create_task(
+            application_api()["stop_roulette_application"]()
+        )
         try:
             async with asyncio.timeout(10):
                 await drain_entered.wait()
-            rejected = await authority.business_gate(bot, event, token)
+            assert not stop_task.done(), (
+                "stop must still be draining the in-flight maintenance round"
+            )
+            rejected = await authority.runtime.check_qq_business_effect(token)
             assert rejected is False, (
                 "the old installed gate must reject as soon as stop begins, not "
-                "only after maintenance drains"
+                "only after the maintenance drain"
             )
         finally:
-            drain_release.set()
-            async with asyncio.timeout(10):
-                await stop_task
+            async with asyncio.timeout(20):
+                with suppress(Exception):
+                    await stop_task
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait({round_task}, timeout=5)
 
         assert application_api()["get_roulette_application"]() is None, (
             "a released stop must not resurrect the application"
         )
-        qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_runtime"])
-        assert qq.get_roulette_qq_runtime() is None, (
+        qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
+        assert qq.get_roulette_qq_adapter() is None, (
             "a released stop must not resurrect QQ dispatch"
         )
 

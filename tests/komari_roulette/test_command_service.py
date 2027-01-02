@@ -13,14 +13,14 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from komari_bot.plugins.character_binding.manager import CharacterBindingManager
-from komari_bot.plugins.komari_roulette import (
+from komari_bot.plugins.komari_roulette.command_service import (
     CommandReceipt,
     CommitOutcomeUnknownError,
     ExpiryAdvance,
     IdempotencyKeyConflictError,
     RouletteCommandService,
-    StorageUnavailableError,
 )
+from komari_bot.plugins.komari_roulette.storage import StorageUnavailableError
 from tests.pg_support import backend_pid, reset_shared_orm_engine, wait_for_blocked
 
 from .command_support import (

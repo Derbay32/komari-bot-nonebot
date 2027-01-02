@@ -11,9 +11,14 @@ Correctness boundaries:
 * the group scope advisory lock is the only ordering primitive.  It is taken
   *before* any row lock (never the other way round) by delegating to
   ``RouletteCommandService.advance_expired`` / ``lock_group_scope``;
-* every admission / retention boundary is re-evaluated against the PostgreSQL
+* every *recovery* admission boundary is re-evaluated against the PostgreSQL
   clock *after* that lock is held, so a decision that changed while the worker
   queued cannot leak through;
+* retention is ADR-0012 ``TECHNICAL_CLEANUP``: it takes the group scope lock and
+  performs **no** group-admission recheck, because a restricted group must not
+  let its receipts outlive the seven-day bound;
+* the worker owns no shutdown loop.  It exposes :meth:`in_flight_rounds` and lets
+  the runtime owner apply the single bounded-cancellation mechanism;
 * APScheduler's ``max_instances=1`` purely throttles; it is never relied on for
   correctness.
 
@@ -61,8 +66,8 @@ CLEANUP_MINUTE = 0
 #: never busy-loop the scheduler.  Each round is still one bounded page.
 CLEANUP_DRAIN_MAX_ROUNDS = 1000
 
-#: Bounded wait for an in-flight dispatch round to release the round gate on
-#: ``close``.  A round that never settles cannot drag shutdown past the bound.
+#: Bounded wait the runtime owner applies to the in-flight dispatch rounds on
+#: shutdown.  A round that never settles cannot drag shutdown past the bound.
 CLOSE_ROUND_TIMEOUT_SECONDS = 5.0
 
 #: Retention boundaries, measured in PostgreSQL time (the storage is UTC).
@@ -177,8 +182,8 @@ class RecoveryTickResult:
     """Bounded, identity-free summary of one recovery scan.
 
     ``cursor`` is an opaque internal pagination token.  It must never be logged
-    or copied into an observation; :meth:`RouletteObservability.note_scan` drops
-    it precisely because it encodes scan position.
+    or copied into an observation; the runtime owner's scan record drops it
+    precisely because it encodes scan position.
     """
 
     scanned: int
@@ -260,93 +265,6 @@ def _merge_cleanup(
     )
 
 
-async def _drain_cleanup(maintenance: RouletteMaintenance) -> CleanupResult:
-    """Consume the multi-batch retention backlog in one scheduled run.
-
-    Each round is still a single bounded :meth:`cleanup_retention` page; the
-    loop only continues while that page reported ``more_pending``.  It stops
-    when the maintenance owner is closed, when a round makes no progress (so a
-    stuck ``more_pending`` cannot busy-loop), or after a hard round bound.  The
-    whole drain is one tracked round, so ``close`` waits for the next page
-    boundary instead of slipping through the gap between pages.
-    """
-
-    total = CleanupResult(
-        receipts_deleted=0,
-        games_deleted=0,
-        results_deleted=0,
-        more_pending=False,
-    )
-    async with maintenance._round_scope():
-        for _ in range(CLEANUP_DRAIN_MAX_ROUNDS):
-            if getattr(maintenance, "stopped", False):
-                break
-            result = await maintenance.cleanup_retention(batch_size=CLEANUP_BATCH_SIZE)
-            total = _merge_cleanup(total, result)
-            if not result.more_pending:
-                break
-            if result.receipts_deleted <= 0 and result.games_deleted <= 0:
-                break
-    return total
-
-
-async def drain_cleanup(maintenance: RouletteMaintenance) -> CleanupResult:
-    """Consume the multi-batch retention backlog in one scheduled run.
-
-    Public entry point so the production composition root can register the same
-    bounded drain behaviour on its own scheduler without re-implementing the
-    loop; the semantics are exactly :func:`_drain_cleanup`.
-    """
-
-    return await _drain_cleanup(maintenance)
-
-
-def register_maintenance_jobs(
-    scheduler: Any,
-    maintenance: RouletteMaintenance,
-) -> None:
-    """Register the two fixed jobs on the caller's scheduler singleton.
-
-    The recovery job is one bounded page per 60s; the daily cron job is a real
-    drain callable that keeps pulling ``more_pending`` pages until the backlog
-    is gone (or the maintenance owner closes).  The triggers are passed as the
-    string aliases ``"interval"`` / ``"cron"`` on purpose: APScheduler then
-    injects the *scheduler's* timezone, so "04:00" means 04:00 in the
-    deployment timezone instead of the host's or UTC's.
-    """
-
-    async def _daily_cleanup() -> CleanupResult:
-        return await drain_cleanup(maintenance)
-
-    scheduler.add_job(
-        maintenance.advance_due,
-        trigger="interval",
-        seconds=RECOVERY_INTERVAL_SECONDS,
-        id=RECOVERY_JOB_ID,
-        replace_existing=True,
-        coalesce=True,
-        max_instances=1,
-    )
-    scheduler.add_job(
-        _daily_cleanup,
-        trigger="cron",
-        hour=CLEANUP_HOUR,
-        minute=CLEANUP_MINUTE,
-        id=CLEANUP_JOB_ID,
-        replace_existing=True,
-        coalesce=True,
-        max_instances=1,
-    )
-
-
-def unregister_maintenance_jobs(scheduler: Any) -> None:
-    """Remove the two fixed jobs if they are still registered."""
-
-    for job_id in (RECOVERY_JOB_ID, CLEANUP_JOB_ID):
-        if scheduler.get_job(job_id) is not None:
-            scheduler.remove_job(job_id)
-
-
 class RouletteMaintenance:
     """Recover due games and clean aged rows under the real group lock."""
 
@@ -367,16 +285,15 @@ class RouletteMaintenance:
         #: saturated sorting-first group cannot starve the later ones.
         self._receipt_group_cursor: tuple[str, str] | None = None
         self._terminal_group_cursor: tuple[str, str] | None = None
-        #: Set by :meth:`mark_stopped` / :meth:`close`; stops dispatch and the
-        #: daily drain.
+        #: Set by :meth:`mark_stopped`; stops dispatch and the daily drain.
         self._stopped = False
-        #: Serializes every dispatch round and lets :meth:`close` observe a
+        #: Serializes every dispatch round so the owner's shutdown observes a
         #: round boundary instead of returning mid-page.
         self._round_gate = asyncio.Lock()
         #: Every round task currently holding (or *waiting for*) the round gate,
         #: with a re-entrancy depth so a nested round never drops the outer one
-        #: early.  ``close`` uses it to bounded-join, then cancel, a round the
-        #: gate alone cannot settle.
+        #: early.  :meth:`in_flight_rounds` hands them to the owner, which
+        #: bounded-joins (then cancels) a round the gate alone cannot settle.
         self._in_flight: dict[asyncio.Task[Any], int] = {}
 
     @property
@@ -388,9 +305,9 @@ class RouletteMaintenance:
     def mark_stopped(self) -> None:
         """Flip the stop flag synchronously, before any ``await``.
 
-        A shutdown must reject a queued round *immediately*: the bounded drain
-        in :meth:`close` runs later, and a blocked round's post-lock gate reads
-        this flag when the group lock is finally handed over.
+        A shutdown must reject a queued round *immediately*: the owner's bounded
+        drain runs later, and a blocked round's post-lock gate reads this flag
+        when the group lock is finally handed over.
         """
 
         self._stopped = True
@@ -424,9 +341,9 @@ class RouletteMaintenance:
     async def _round_scope(self) -> AsyncIterator[None]:
         """Track the current task for the *whole* round it is about to run.
 
-        Used by every entry point (including the multi-page daily drain) so
-        ``close`` can bounded-join a round that is waiting on the gate, deleting
-        a page, or between pages of a drain.
+        Used by every entry point (including the multi-page daily drain) so the
+        owner can bounded-join a round that is waiting on the gate, deleting a
+        page, or between pages of a drain.
         """
 
         task = self._enter_round()
@@ -435,40 +352,56 @@ class RouletteMaintenance:
         finally:
             self._leave_round(task)
 
-    async def close(self) -> None:
-        """Stop new dispatch; bounded-join (then cancel) the in-flight rounds.
+    def in_flight_rounds(self) -> set[asyncio.Task[Any]]:
+        """Tasks currently holding, or waiting for, the round gate.
 
-        Flipping the stop flag alone lets a bounded page keep deleting after
-        shutdown returned.  Every round registers its task *before* it waits for
-        the round gate (and keeps the registration for the whole drain), so
-        ``close`` marks ``_stopped`` first - the blocked round's post-lock gate
-        then observes it and abandons the effect - and then waits, bounded, for
-        the registered rounds.  A round that cannot settle inside the bound is
-        cancelled and joined, so shutdown never returns while a late ``DELETE``
-        is still in flight.  Maintenance owns no long-lived task and no shared
-        ORM engine, and the caller's own task is never awaited (or cancelled)
-        here.
+        The owner applies its own bounded cancellation to this set, so the
+        worker itself owns no shutdown loop.  Flipping the stop flag alone lets
+        a bounded page keep deleting after shutdown returned: every round
+        registers its task *before* it waits for the round gate (and keeps the
+        registration for the whole drain), so the owner marks the worker stopped
+        first - the blocked round's post-lock gate then observes it and abandons
+        the effect - and then bounds these tasks.  The caller's own task is
+        never returned, so a shutdown can never await or cancel itself.
         """
 
-        self._stopped = True
         current = asyncio.current_task()
-        tasks = {
+        return {
             task
             for task in self._in_flight
             if task is not current and not task.done()
         }
-        if not tasks:
-            return
-        _done, pending = await asyncio.wait(
-            tasks,
-            timeout=CLOSE_ROUND_TIMEOUT_SECONDS,
+
+    async def drain_cleanup(self) -> CleanupResult:
+        """Consume the multi-batch retention backlog in one scheduled run.
+
+        Each round is still a single bounded :meth:`cleanup_retention` page; the
+        loop only continues while that page reported ``more_pending``.  It stops
+        when the worker is marked stopped, when a round makes no progress (so a
+        stuck ``more_pending`` cannot busy-loop), or after a hard round bound.
+        The whole drain is one tracked round, so a shutdown waits for the next
+        page boundary instead of slipping through the gap between pages.
+        """
+
+        total = CleanupResult(
+            receipts_deleted=0,
+            games_deleted=0,
+            results_deleted=0,
+            more_pending=False,
         )
-        pending = {task for task in pending if not task.done()}
-        if not pending:
-            return
-        for task in pending:
-            task.cancel()
-        await asyncio.wait(pending, timeout=CLOSE_ROUND_TIMEOUT_SECONDS)
+        async with self._round_scope():
+            for _ in range(CLEANUP_DRAIN_MAX_ROUNDS):
+                if self._stopped:
+                    break
+                result = await self.cleanup_retention(
+                    batch_size=CLEANUP_BATCH_SIZE
+                )
+                total = _merge_cleanup(total, result)
+                if not result.more_pending:
+                    break
+                if result.receipts_deleted <= 0 and result.games_deleted <= 0:
+                    break
+        return total
 
     async def advance_due(
         self,
@@ -674,10 +607,10 @@ class RouletteMaintenance:
         return gate
 
     async def _resolve_admission(self, app_id: str, group_openid: str) -> bool:
-        """Resolve the group-level admission port, failing closed on error.
+        """Resolve the group-level admission gate, failing closed on error.
 
-        The port is intentionally group-level only: maintenance never invents a
-        member identity.  A port that raises (or an awaitable port that rejects)
+        The gate is intentionally group-level only: maintenance never invents a
+        member identity.  A gate that raises (or an awaitable gate that rejects)
         is a refusal - never silently "allowed".
         """
 
@@ -908,7 +841,4 @@ __all__ = [
     "CleanupResult",
     "RecoveryTickResult",
     "RouletteMaintenance",
-    "drain_cleanup",
-    "register_maintenance_jobs",
-    "unregister_maintenance_jobs",
 ]

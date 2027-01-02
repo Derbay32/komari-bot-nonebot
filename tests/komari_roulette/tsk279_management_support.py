@@ -30,15 +30,21 @@ import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import httpx
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
-from komari_bot.plugins.komari_roulette.observability import RouletteObservation
+from komari_bot.plugins.komari_roulette.runtime import RouletteObservation
 
-from .tsk279_support import load_module, load_symbol
+from .tsk279_support import (
+    build_runtime,
+    empty_cleanup_page,
+    load_module,
+    load_symbol,
+)
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -55,6 +61,7 @@ if TYPE_CHECKING:
 ROULETTE_PACKAGE = "komari_bot.plugins.komari_roulette"
 ROULETTE_MANAGEMENT_MODULE = f"{ROULETTE_PACKAGE}.management_api"
 ROULETTE_STORAGE_MODULE = f"{ROULETTE_PACKAGE}.storage"
+ROULETTE_MAPPER_MODULE = f"{ROULETTE_PACKAGE}.mapper"
 ROULETTE_LIFECYCLE_MODULE = f"{ROULETTE_PACKAGE}.lifecycle"
 
 #: Frozen REST surface (see §14 of the C2 contract).
@@ -145,39 +152,116 @@ T0 = datetime(2026, 9, 20, 12, 0, tzinfo=UTC)
 UNSET: object = object()
 
 #: ``(status, reason)`` pairs the control plane must surface without rejecting.
-STATUS_LIFECYCLE_CASES: tuple[tuple[str, str], ...] = (
-    ("ready", "policy_admitted"),
+#: The reason is the one the real runtime owner publishes for that status
+#: (``READY`` carries no failure reason at all).
+STATUS_LIFECYCLE_CASES: tuple[tuple[str, str | None], ...] = (
+    ("ready", None),
     ("disabled", "plugin_disabled"),
     ("failed", "recovery_failed"),
 )
 
 
-def install_real_observation_owner(
+class _StatusConfig:
+    """Minimal ``ConfigManager`` read API double (no database, no driver)."""
+
+    def __init__(self, *, roulette_enabled: bool) -> None:
+        self._enabled = roulette_enabled
+
+    def _snapshot(self) -> Any:
+        return SimpleNamespace(roulette_enabled=self._enabled)
+
+    async def initialize_async(self) -> Any:
+        return self._snapshot()
+
+    def get(self) -> Any:
+        return self._snapshot()
+
+    async def get_async(self) -> Any:
+        return self._snapshot()
+
+
+class _StatusWorker:
+    """Maintenance-worker double: one bounded page, no database."""
+
+    def __init__(self, *, tick_error: BaseException | None = None) -> None:
+        self.tick_error = tick_error
+        self.stopped = False
+
+    async def advance_due(self) -> Any:
+        if self.tick_error is not None:
+            raise self.tick_error
+        from komari_bot.plugins.komari_roulette.maintenance import (
+            RecoveryTickResult,
+        )
+
+        return RecoveryTickResult(
+            scanned=0,
+            advanced=0,
+            skipped_restricted=0,
+            failed=0,
+        )
+
+    async def drain_cleanup(self) -> Any:
+        return empty_cleanup_page()
+
+    def mark_stopped(self) -> None:
+        self.stopped = True
+
+    def in_flight_rounds(self) -> set[Any]:
+        return set()
+
+
+class _StatusPendingSession:
+    """Read-only pending counter session: this case owns no receipt rows."""
+
+    async def __aenter__(self) -> "_StatusPendingSession":
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> bool:
+        return False
+
+    async def scalar(self, *_args: Any, **_kwargs: Any) -> int:
+        return 0
+
+
+def _status_pending_factory() -> _StatusPendingSession:
+    return _StatusPendingSession()
+
+
+async def install_real_observation_owner(
     monkeypatch: Any,
     *,
     status: str,
-    reason: str,
+    reason: str | None,
 ) -> Any:
-    """Point the real ``get_roulette_observation`` getter at a structural owner.
+    """Install a *real* runtime owner driven into the requested lifecycle state.
 
-    Only the process-local owner slot is replaced.  The getter, the runtime-state
-    normalization and the observability snapshot projection remain the real
-    production code paths, so a route that returns this observation through the
-    default getter proves the status surface, not a hand-built projection.
+    Only the process-local owner slot is replaced: the state itself is produced by
+    the production runtime (its own live config read, single-flight recovery and
+    snapshot projection), so a route that returns this observation through the
+    default getter proves the status surface instead of a hand-built projection.
     """
 
-    from types import SimpleNamespace
-
     from komari_bot.plugins.komari_roulette import lifecycle
-    from komari_bot.plugins.komari_roulette.observability import RouletteObservability
 
-    runtime_state = SimpleNamespace(status=status, reason_code=reason)
-    owner = SimpleNamespace(
-        runtime=SimpleNamespace(get_state=lambda: runtime_state),
-        observability=RouletteObservability(),
+    tick_error = (
+        RuntimeError("initial recovery failed (C2 support)")
+        if status == "failed"
+        else None
     )
-    monkeypatch.setattr(lifecycle._state, "app", owner)
-    return owner
+    runtime = build_runtime(
+        config_manager=_StatusConfig(roulette_enabled=status != "disabled"),
+        maintenance=_StatusWorker(tick_error=tick_error),
+        session_factory=_status_pending_factory,
+    )
+    await runtime.start()
+    # Fixture guard: the requested case must really be the state the production
+    # runtime publishes (both fields are computed by the runtime itself).
+    state = runtime.get_state()
+    assert state.status.value == status, (state.status.value, status)
+    assert state.reason_code == reason, (state.reason_code, reason)
+    monkeypatch.setattr(lifecycle._state, "app", SimpleNamespace(runtime=runtime))
+    return runtime
 
 
 __all__ = [
@@ -291,9 +375,9 @@ def leaderboard_entry(
     wins: int,
     last_won_at: datetime,
 ) -> Any:
-    """Build one safe ``LeaderboardEntry`` through the real top-level type."""
+    """Build one safe ``LeaderboardEntry`` from its defining mapper module."""
 
-    entry_type = load_symbol(ROULETTE_PACKAGE, "LeaderboardEntry")
+    entry_type = load_symbol(ROULETTE_MAPPER_MODULE, "LeaderboardEntry")
     return entry_type(
         display_name=display_name,
         wins=wins,
@@ -310,13 +394,12 @@ def make_inspection(
     discrepancy_codes: Sequence[str] = (),
     consistent: bool | None = None,
 ) -> Any:
-    """Build a real ``LeaderboardInspection`` through the new storage seam type.
+    """Build a real ``LeaderboardInspection`` from its defining mapper module.
 
-    The concrete home module is not pinned: the type only has to be re-exported
-    from the roulette top-level surface (ADR-0006).
+    TSK-270 收窄顶层导出面后，内部类型一律从定义它们的子模块引用。
     """
 
-    inspection_type = load_symbol(ROULETTE_PACKAGE, "LeaderboardInspection")
+    inspection_type = load_symbol(ROULETTE_MAPPER_MODULE, "LeaderboardInspection")
     resolved = not discrepancy_codes if consistent is None else consistent
     return inspection_type(
         app_id=app_id,

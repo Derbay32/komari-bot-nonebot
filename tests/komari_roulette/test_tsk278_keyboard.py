@@ -34,7 +34,9 @@ from .tsk278_support import (
 if TYPE_CHECKING:
     from typing import Any
 
-    from komari_bot.plugins.komari_roulette import ReplyProjectionContext
+    from komari_bot.plugins.komari_roulette.command_service import (
+        ReplyProjectionContext,
+    )
 
 
 def _labels(rows: list[list[ButtonSpec]]) -> list[list[str]]:

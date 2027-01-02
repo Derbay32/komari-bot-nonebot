@@ -296,7 +296,7 @@ async def test_manager_cache_cannot_authorize_a_cleared_member(
             member_openid=current.member_openid,
         )
         await session.commit()
-    from komari_bot.plugins.komari_roulette import (
+    from komari_bot.plugins.komari_roulette.command_service import (
         ReplyProjection,
         RouletteCommandService,
     )
@@ -429,7 +429,7 @@ async def test_binding_write_and_join_share_scope_lock_for_both_commit_orders(
     current = scope(f"binding-join-{operation}-{operation_first}")
     member = await seed_binding(binding_manager, current, 1)
     joining = await seed_binding(binding_manager, current, 2, name="丙")
-    from komari_bot.plugins.komari_roulette import (
+    from komari_bot.plugins.komari_roulette.command_service import (
         ReplyProjection,
         RouletteCommandService,
     )

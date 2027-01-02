@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import text
 
 from komari_bot.plugins.character_binding.manager import CharacterBindingManager
-from komari_bot.plugins.komari_roulette import (
+from komari_bot.plugins.komari_roulette.command_service import (
     CommandReceipt,
     FulfillmentConflictError,
     FulfillmentState,

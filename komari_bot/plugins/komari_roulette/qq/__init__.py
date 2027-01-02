@@ -1,20 +1,18 @@
-"""QQ adapter seams for the Russian roulette plugin (TSK-278).
+"""QQ ingress package for the Russian roulette plugin.
 
 Importing this subpackage registers the single QQ group-@ entry matcher.  The
-matcher owns no policy: it delegates to a runtime installed by the application
-composition root (TSK-279, which owns the roulette configuration and
-lifecycle), and does nothing at all while that runtime is absent.  Roulette
-``roulette_enabled`` defaults to ``false``, so failing closed is the contract
-default rather than a degraded mode.
+matcher owns no policy: it delegates to the deep QQ adapter installed by the
+application composition root and does nothing at all while that adapter is
+absent.  Roulette ``roulette_enabled`` defaults to ``false``, so failing closed
+is the contract default rather than a degraded mode.
 
-Installation requires explicit ``business_gate``, ``runtime_check`` and
-``send_gate`` callables on purpose: this plugin never fabricates an always-true
-authority.
+The package itself stays minimal on purpose: :mod:`.adapter` is the one deep
+module for the whole QQ lane, and :mod:`.keyboard` / :mod:`.parser` /
+:mod:`.renderer` stay focused on their single pure concern.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from nonebot import on_message
@@ -24,89 +22,62 @@ from nonebot.adapters.qq.event import (
 )
 from nonebot.typing import T_State  # noqa: TC002 - NoneBot DI 注解
 
-from .delivery import DeliveryOutcome, RouletteDelivery, SendNotAcceptedError
-from .handler import BusinessGate, RouletteQQHandler
+from . import adapter, keyboard, parser, renderer
+from .adapter import (
+    DeliveryOutcome,
+    QQMessageSender,
+    RouletteQQAdapter,
+    SendNotAcceptedError,
+    build_qq_message,
+)
 from .keyboard import build_keyboard, keyboard_from_spec
 from .parser import parse_command
 from .renderer import render_reply
 
 if TYPE_CHECKING:
     from ..command_service import RouletteCommandService
-    from .delivery import PayloadBuilder, RuntimeCheck
-    from .handler import SendGate
-
-
-@dataclass(frozen=True, slots=True)
-class RouletteQQRuntime:
-    """The installed QQ adapter runtime the matcher delegates to."""
-
-    handler: RouletteQQHandler
+    from ..runtime import RouletteRuntime
 
 
 class _QQState:
-    """Process-local runtime holder; a new runtime atomically replaces it."""
+    """Process-local adapter slot; a new adapter atomically replaces it."""
 
-    __slots__ = ("runtime",)
+    __slots__ = ("adapter",)
 
     def __init__(self) -> None:
-        self.runtime: RouletteQQRuntime | None = None
+        self.adapter: RouletteQQAdapter | None = None
 
 
 _state = _QQState()
 
 
-def install_roulette_qq_runtime(
+def install_roulette_qq_adapter(
     *,
     service: RouletteCommandService,
-    business_gate: BusinessGate,
-    runtime_check: RuntimeCheck,
-    send_gate: SendGate,
-    post_window_check: RuntimeCheck | None = None,
-    payload_builder: PayloadBuilder | None = None,
-) -> RouletteQQRuntime:
-    """Install the QQ adapter runtime from explicit, non-optional authority.
+    runtime: RouletteRuntime,
+) -> RouletteQQAdapter:
+    """Install the deep QQ adapter over the real service and runtime owner.
 
-    ``business_gate`` runs immediately before the single domain execution (the
-    live plugin switch + group-admission recheck), ``send_gate`` runs before the
-    atomic claim and receives *this call's* ``CommandRequest``, and
-    ``runtime_check`` runs after the claim and immediately before the platform
-    send and receives *this receipt's* ``CommandReceipt``.  All three are
-    required keyword arguments so no caller can wire an always-true gate by
-    omission, and none of them may read a process-global "current event".
-
-    ``post_window_check`` is the optional *pure-local* runtime-state recheck the
-    delivery runs after the final DB-clock credential window; it must not touch
-    the network or database (see :class:`RouletteDelivery`).
+    Both collaborators are required keyword arguments on purpose: authority is
+    never fabricated here, and a missing runtime can never degrade into an
+    always-true gate.
     """
 
-    delivery = RouletteDelivery(
-        service,
-        runtime_check=runtime_check,
-        post_window_check=post_window_check,
-        payload_builder=payload_builder,
-    )
-    runtime = RouletteQQRuntime(
-        handler=RouletteQQHandler(
-            service,
-            delivery,
-            business_gate=business_gate,
-            send_gate=send_gate,
-        )
-    )
-    _state.runtime = runtime
-    return runtime
+    installed = RouletteQQAdapter(service=service, runtime=runtime)
+    _state.adapter = installed
+    return installed
 
 
-def clear_roulette_qq_runtime() -> None:
+def clear_roulette_qq_adapter() -> None:
     """Stop distributing new roulette commands (shutdown or disable)."""
 
-    _state.runtime = None
+    _state.adapter = None
 
 
-def get_roulette_qq_runtime() -> RouletteQQRuntime | None:
-    """Return the installed runtime; ``None`` means the matcher fails closed."""
+def get_roulette_qq_adapter() -> RouletteQQAdapter | None:
+    """Return the installed adapter; ``None`` means the matcher fails closed."""
 
-    return _state.runtime
+    return _state.adapter
 
 
 roulette_qq = on_message(priority=2, block=False)
@@ -118,28 +89,31 @@ async def handle_roulette_qq(
     event: GroupAtMessageCreateEvent,
     state: T_State,
 ) -> None:
-    """Delegate one admitted QQ group-@ command; otherwise do nothing."""
+    """Delegate one QQ group-@ message; otherwise do nothing at all."""
 
-    runtime = _state.runtime
-    if runtime is None:
+    installed = _state.adapter
+    if installed is None:
         return
-    await runtime.handler.handle(bot, event, state=state)
+    await installed.handle(bot, event, state=state)
 
 
 __all__ = [
-    "BusinessGate",
     "DeliveryOutcome",
-    "RouletteDelivery",
-    "RouletteQQHandler",
-    "RouletteQQRuntime",
+    "QQMessageSender",
+    "RouletteQQAdapter",
     "SendNotAcceptedError",
+    "adapter",
     "build_keyboard",
-    "clear_roulette_qq_runtime",
-    "get_roulette_qq_runtime",
+    "build_qq_message",
+    "clear_roulette_qq_adapter",
+    "get_roulette_qq_adapter",
     "handle_roulette_qq",
-    "install_roulette_qq_runtime",
+    "install_roulette_qq_adapter",
+    "keyboard",
     "keyboard_from_spec",
     "parse_command",
+    "parser",
     "render_reply",
+    "renderer",
     "roulette_qq",
 ]

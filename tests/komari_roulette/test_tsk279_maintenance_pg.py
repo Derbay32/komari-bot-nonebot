@@ -51,9 +51,10 @@ from .command_support import (
 )
 from .tsk279_support import (
     MAINTENANCE_MODULE,
-    RUNTIME_MODULE,
+    ScriptedMaintenance,
     Tsk279Harness,
     age_game,
+    build_runtime,
     harness_fixture_body,
     insert_waiting_game,
     load_symbol,
@@ -78,8 +79,6 @@ def _maintenance_api() -> dict[str, Any]:
             "RECOVERY_JOB_ID",
             "RecoveryTickResult",
             "RouletteMaintenance",
-            "register_maintenance_jobs",
-            "unregister_maintenance_jobs",
         )
     }
 
@@ -1350,7 +1349,7 @@ async def test_recovery_and_cleanup_do_not_require_redis(
                     maintenance, harness, done=aged_gone, batch_size=100
                 )
             finally:
-                await maintenance.close()
+                maintenance.mark_stopped()
         assert attempts == []
 
         # Independent PG truth: the real recovery expired the waiting game and
@@ -1793,31 +1792,6 @@ async def test_advance_expired_runs_gate_only_after_group_lock_is_held(
 # ---------------------------------------------------------------------------
 
 
-def _admit_everything() -> Any:
-    """A real ``AdmissionResult`` lookup for a runtime that only starts/closes."""
-
-    from komari_bot.plugins.group_admission.contracts import (
-        AdmissionIntent,
-        AdmissionQualification,
-        AdmissionResult,
-    )
-
-    def lookup(
-        associated_group_ids: Sequence[str],
-        *,
-        intent: AdmissionIntent,
-    ) -> AdmissionResult:
-        del associated_group_ids
-        assert intent is AdmissionIntent.BUSINESS
-        return AdmissionResult(
-            qualification=AdmissionQualification.BUSINESS,
-            effective_revision=1,
-            reason_code="policy_admitted",
-        )
-
-    return lookup
-
-
 class _EnabledConfig:
     """Minimal read API mirroring ``ConfigManager`` for runtime start/close."""
 
@@ -1829,20 +1803,6 @@ class _EnabledConfig:
 
     async def initialize_async(self) -> Any:
         return SimpleNamespace(roulette_enabled=True)
-
-
-class _NoopRecovery:
-    async def run_recovery_tick(self) -> Any:
-        result_cls = _maintenance_api()["RecoveryTickResult"]
-        return result_cls(
-            scanned=0,
-            advanced=0,
-            skipped_restricted=0,
-            failed=0,
-        )
-
-    async def close(self) -> None:
-        return None
 
 
 @PG_REQUIRED
@@ -1955,7 +1915,6 @@ async def test_maintenance_rechecks_closed_runtime_after_group_lock_wait(
     harness: Tsk279Harness,
 ) -> None:
     api = _maintenance_api()
-    runtime_cls = load_symbol(RUNTIME_MODULE, "RouletteRuntime")
     from nonebot import require
 
     require("nonebot_plugin_orm")
@@ -1981,10 +1940,9 @@ async def test_maintenance_rechecks_closed_runtime_after_group_lock_wait(
             group_openid=group_openid,
             member_openid=f"m-{group_openid}",
         )
-        runtime = runtime_cls(
+        runtime = build_runtime(
             config_manager=_EnabledConfig(),
-            recovery=_NoopRecovery(),
-            admission=_admit_everything(),
+            maintenance=ScriptedMaintenance(),
         )
         await runtime.start()
         assert runtime.accepting is True

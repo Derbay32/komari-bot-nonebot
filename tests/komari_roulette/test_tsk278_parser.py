@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from komari_bot.plugins.komari_roulette import CanonicalCommand
+from komari_bot.plugins.komari_roulette.command_service import CanonicalCommand
 from komari_bot.plugins.komari_roulette.qq.parser import parse_command
 
 SYNTAX = "syntax_failure"

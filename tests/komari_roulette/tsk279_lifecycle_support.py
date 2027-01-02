@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 PACKAGE = "komari_bot.plugins.komari_roulette"
 LIFECYCLE_MODULE = f"{PACKAGE}.lifecycle"
 QQ_MODULE = f"{PACKAGE}.qq"
+RUNTIME_MODULE = f"{PACKAGE}.runtime"
 
 #: Public lifecycle functions the C1 seam must expose.
 APPLICATION_FUNCTIONS: tuple[str, ...] = (
@@ -63,6 +64,8 @@ __all__ = [
     "LIFECYCLE_MODULE",
     "PACKAGE",
     "QQ_MODULE",
+    "RELOADABLE_MODULES",
+    "RUNTIME_MODULE",
     "AdmissionRuntimeToggle",
     "BindingManagerToggle",
     "FakeScheduler",
@@ -281,16 +284,28 @@ def _install_config_manager_getter_fake(
     return calls, cache, state
 
 
-def _pop_reloadable_roulette_modules() -> None:
-    """Pop the modules that register hooks / install the QQ runtime.
+#: Modules a reload window must re-execute.  ``runtime`` owns the assembly and
+#: captures the ``character_binding`` / ``group_admission`` module objects, so it
+#: has to be re-imported together with the hook/QQ modules; otherwise a reload
+#: window would keep the previous (closed) dependency modules.
+RELOADABLE_MODULES: tuple[str, ...] = (
+    RUNTIME_MODULE,
+    LIFECYCLE_MODULE,
+    QQ_MODULE,
+)
 
-    Pops ``lifecycle`` and ``qq`` (plus ``qq`` submodules) so reloading the
-    package re-executes whichever module registers the driver hooks, and gives
-    the QQ install state a clean module identity.
+
+def _pop_reloadable_roulette_modules() -> None:
+    """Pop the modules that assemble / register hooks / install the QQ adapter.
+
+    Pops ``runtime``, ``lifecycle`` and ``qq`` (plus ``qq`` submodules) so
+    reloading the package re-executes the assembly with the freshly imported
+    dependency modules, re-registers the driver hooks, and gives the QQ install
+    state a clean module identity.
     """
 
     pkg = sys.modules.get(PACKAGE)
-    popped = [LIFECYCLE_MODULE, QQ_MODULE]
+    popped = list(RELOADABLE_MODULES)
     popped.extend(
         name for name in list(sys.modules) if name.startswith(QQ_MODULE + ".")
     )
@@ -464,7 +479,7 @@ async def lifecycle_context(
                 api = application_api()
                 await api["stop_roulette_application"]()
             with suppress(Exception):
-                importlib.import_module(QQ_MODULE).clear_roulette_qq_runtime()
+                importlib.import_module(QQ_MODULE).clear_roulette_qq_adapter()
             if apscheduler_mod is not None:
                 apscheduler_mod.scheduler = previous_scheduler
 

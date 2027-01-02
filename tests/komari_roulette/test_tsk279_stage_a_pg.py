@@ -30,7 +30,7 @@ from pydantic import ValidationError
 from sqlalchemy import text
 
 from komari_bot.plugins.config_manager.manager import ConfigManager
-from komari_bot.plugins.komari_roulette import RouletteCommandService
+from komari_bot.plugins.komari_roulette.command_service import RouletteCommandService
 from komari_bot.plugins.komari_roulette.config_schema import DynamicConfigSchema
 from komari_bot.plugins.komari_roulette.copy_pool import (
     DEFAULT_ACTION_COPY_POOL,
