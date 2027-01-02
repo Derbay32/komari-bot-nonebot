@@ -750,7 +750,7 @@ async def test_stop_while_owned_recovery_waits_on_group_lock_settles(
             assert ctx.scheduler.get_job(CLEANUP_JOB_ID) is None
             assert ctx.scheduler.get_job("foreign-other-plugin-job") is not None
     finally:
-        group_admission.register_qq_group_resolver(None)
+        group_admission.clear_qq_authority()
         await delete_roulette_config(harness.engine)
 
 
@@ -889,22 +889,16 @@ async def test_stop_bounded_cancels_a_startup_blocked_in_config_initialize(
 # ---------------------------------------------------------------------------
 
 
-async def test_character_binding_manager_is_ready_is_false_after_failed_initialize(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_character_binding_manager_is_ready_is_false_after_failed_initialize() -> None:
     """The public ``is_ready`` property must report a failed initialize as not
     ready, without reading private state."""
 
-    from komari_bot.plugins.character_binding.database import CharacterBindingDB
     from komari_bot.plugins.character_binding.manager import CharacterBindingManager
 
-    manager = CharacterBindingManager()
-
-    async def _boom(self: object) -> None:
-        del self
+    def _unavailable_session():
         raise RuntimeError("binding storage unavailable (C1 test)")  # noqa: TRY003
 
-    monkeypatch.setattr(CharacterBindingDB, "initialize", _boom)
+    manager = CharacterBindingManager(session_factory=_unavailable_session)
     await manager.initialize()
     assert manager.is_ready is False
 

@@ -41,7 +41,7 @@ PACKAGE_PATH = (
 _PRESERVE_REAL_PACKAGE_MODULES = frozenset(
     {
         f"{PACKAGE_NAME}.orm_models",
-        f"{PACKAGE_NAME}.database",
+        f"{PACKAGE_NAME}.domain",
         f"{PACKAGE_NAME}.manager",
     }
 )

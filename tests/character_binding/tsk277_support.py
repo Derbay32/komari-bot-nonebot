@@ -1,8 +1,9 @@
-"""TSK-277 测试共享件：窄 seam 守卫、权威文案常量、可替换协调器与载荷读取。
+"""TSK-277 测试共享件：权威文案常量、可控时钟、事件/token 构造与载荷读取。
 
 本模块只承载测试语义，不实现任何生产行为。所有定稿文案逐字取自
 ``/private/tmp/tsk277-authoritative-views.json``（视图 6a9ec36d / 6a9eb957 /
 6a9eb9c2 / 6a9ebece / 6a9ebf29 / 6a9ec12f / 6a9ec1bf / 6a9ec2bc / 6a9ec423）。
+生产 seam 的加载器与真实工作流装配在 ``qq_workflow_support``。
 """
 
 from __future__ import annotations
@@ -12,34 +13,19 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
-import pytest
-
 from komari_bot.plugins.group_admission import (
     QQAdmissionToken,
     QQBindClaim,
-    QQEffectDecision,
-    QQInitialBindRequest,
     QQVerifiedBindingSession,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    import pytest
     from nonebot.adapters.qq.event import GroupAtMessageCreateEvent
 
-WIZARD_MODULE = "komari_bot.plugins.character_binding.wizard"
 HANDLER_MODULE = "komari_bot.plugins.character_binding.qq_commands"
-WIZARD_CONTRACT = (
-    "BindingWizard",
-    "WizardScope",
-    "WizardSessionView",
-    "WizardReply",
-    "WizardButton",
-    "WizardStep",
-    "BindingCommitOutcomeUnknownError",
-    "get_binding_wizard",
-    "set_binding_wizard",
-)
 
 SESSION_TTL = timedelta(minutes=10)
 
@@ -116,18 +102,6 @@ class FrozenClock:
 
     def advance(self, delta: timedelta) -> None:
         self.current += delta
-
-
-def require_wizard_contract(*names: str) -> Any:
-    """加载真实 wizard 模块；生产 seam 缺失时给出明确业务 RED 而不是 import 崩。"""
-    try:
-        module = importlib.import_module(WIZARD_MODULE)
-    except ModuleNotFoundError as error:
-        pytest.fail(f"TSK-277 生产 seam 缺失：{WIZARD_MODULE}（{error}）")
-    missing = [name for name in (names or WIZARD_CONTRACT) if not hasattr(module, name)]
-    if missing:
-        pytest.fail(f"TSK-277 wizard 公共契约缺失：{missing}")
-    return module
 
 
 def freeze_qq_now(
@@ -216,67 +190,6 @@ def make_token(
         claim=claim,
         verified_session=verified_session,
     )
-
-
-class FakeCoordinator:
-    """wizard 依赖的协调器端口替身，记录调用并按脚本返回资格。"""
-
-    def __init__(
-        self,
-        *,
-        claim: QQBindClaim | None = None,
-        verified: QQVerifiedBindingSession | None = None,
-        recheck_allowed: bool = True,
-        allow_first_rechecks: int | None = None,
-    ) -> None:
-        self.claim = claim
-        self.verified = verified
-        self.recheck_allowed = recheck_allowed
-        self.allow_first_rechecks = allow_first_rechecks
-        self.recheck_script: list[bool] = []
-        self.claim_calls: list[QQInitialBindRequest] = []
-        self.recheck_calls: list[tuple[QQAdmissionToken, str]] = []
-        self.cancelled: list[str] = []
-        self.session_resolver_calls: list[tuple[str, str, str]] = []
-
-    async def claim_initial_bind(
-        self,
-        request: QQInitialBindRequest,
-    ) -> QQBindClaim | None:
-        self.claim_calls.append(request)
-        return self.claim
-
-    async def resolve_verified_binding_session(
-        self,
-        app_id: str,
-        group_openid: str,
-        member_openid: str,
-    ) -> QQVerifiedBindingSession | None:
-        self.session_resolver_calls.append((app_id, group_openid, member_openid))
-        return self.verified
-
-    async def recheck(
-        self,
-        token: QQAdmissionToken,
-        *,
-        effect: str,
-    ) -> QQEffectDecision:
-        self.recheck_calls.append((token, effect))
-        if self.recheck_script:
-            allowed = self.recheck_script.pop(0)
-        elif self.allow_first_rechecks is not None:
-            allowed = len(self.recheck_calls) <= self.allow_first_rechecks
-        else:
-            allowed = self.recheck_allowed
-        return QQEffectDecision(
-            allowed=allowed,
-            effect=cast("Any", effect),
-            reason_code="policy_admitted" if allowed else "policy_restricted",
-            effective_policy_revision=1,
-        )
-
-    async def cancel(self, session_code: str) -> None:
-        self.cancelled.append(session_code)
 
 
 def make_event(
@@ -388,11 +301,8 @@ __all__ = [
     "UNBIND_BUTTON",
     "UNBIND_CONFIRM",
     "UNBIND_SUCCESS",
-    "WIZARD_CONTRACT",
-    "WIZARD_MODULE",
     "WRONG_GROUP",
     "WRONG_STEP",
-    "FakeCoordinator",
     "FrozenClock",
     "buttons_of",
     "freeze_qq_now",
@@ -403,5 +313,4 @@ __all__ = [
     "markdown_content",
     "payload_buttons",
     "reference_message_id",
-    "require_wizard_contract",
 ]

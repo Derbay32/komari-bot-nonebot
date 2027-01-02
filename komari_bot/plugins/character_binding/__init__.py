@@ -1,7 +1,6 @@
 """角色绑定插件 - 提供跨插件的角色名管理功能。"""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -23,7 +22,11 @@ from .manager import (
     character_name_key,
     get_manager,
 )
-from .qq_coordinator import QQBindingCoordinator
+from .qq_workflow import (
+    QQBindingWorkflow,
+    get_qq_binding_workflow,
+    set_qq_binding_workflow,
+)
 from .repair import (
     BindingRepairService,
     get_binding_repair_service,
@@ -37,8 +40,13 @@ from .reply_evidence import (
     get_runtime_collectors,
     set_runtime_collectors,
 )
-from .transaction import BindingTransaction, GroupBindingGroup
-from .wizard import BindingWizard, get_binding_wizard, set_binding_wizard
+from .transaction import (
+    BindingTransaction,
+    GroupBindingGroup,
+    new_session,
+    resolve_canonical_group,
+    resolve_canonical_member,
+)
 
 __plugin_meta__ = PluginMetadata(
     name="character_binding",
@@ -58,80 +66,10 @@ __plugin_meta__ = PluginMetadata(
 type CommandBanScope = Literal["command"]
 
 
-@dataclass(slots=True)
-class _QQPluginState:
-    coordinator: QQBindingCoordinator | None = None
-
-
-_qq_plugin_state = _QQPluginState()
-
-
 async def _unavailable_message_fetcher(
     _message_id: int,
 ) -> Mapping[str, object]:
     raise RuntimeError("receiving OneBot bot is required for message evidence")  # noqa: TRY003
-
-
-async def _resolve_qq_group(app_id: str, group_openid: str) -> int | None:
-    """Resolve one canonical QQ group for admission via a lock-free committed read.
-
-    该解析器会被持组锁的 confirm 重审调用；若另开 session 再取同一 advisory
-    lock 会形成跨 session 自锁，因此这里只读取已提交 canonical 行。
-    """
-    from .database import _open_session
-
-    session = _open_session()
-    try:
-        async with session.begin():
-            group = await BindingTransaction(session).resolve_group(
-                app_id=app_id,
-                group_openid=group_openid,
-                lock=False,
-            )
-            if group is None:
-                return None
-            try:
-                group_id = int(group.group_id)
-            except (TypeError, ValueError):
-                raise RuntimeError("invalid canonical QQ group identity") from None  # noqa: TRY003
-            if group_id <= 0:
-                raise RuntimeError("invalid canonical QQ group identity")  # noqa: TRY003
-            return group_id
-    finally:
-        await session.close()
-
-
-async def _resolve_qq_member(
-    app_id: str,
-    group_openid: str,
-    member_openid: str,
-) -> int | None:
-    """Resolve the current trusted numeric member identity, if bound.
-
-    与 group resolver 相同：准入只读，不加组锁，只读取已提交 canonical 行。
-    """
-    from .database import _open_session
-
-    session = _open_session()
-    try:
-        async with session.begin():
-            member = await BindingTransaction(session).resolve_member(
-                app_id=app_id,
-                group_openid=group_openid,
-                member_openid=member_openid,
-                lock=False,
-            )
-            if member is None:
-                return None
-            try:
-                member_qq = int(member.member_qq)
-            except (TypeError, ValueError):
-                raise RuntimeError("invalid canonical QQ member identity") from None  # noqa: TRY003
-            if member_qq <= 0:
-                raise RuntimeError("invalid canonical QQ member identity")  # noqa: TRY003
-            return member_qq
-    finally:
-        await session.close()
 
 
 async def _qq_ban_checker(member_qq: int, scope: str) -> bool:
@@ -195,47 +133,40 @@ def _configured_qq_collectors() -> tuple[ReplyEvidenceCollector, ...]:
 
 
 async def init_plugin() -> None:
-    """初始化管理器后安装 QQ 准入、证据接线与绑定向导。"""
+    """初始化管理器后安装 QQ 准入、证据接线与单一绑定工作流。"""
     manager = get_manager()
     await manager.initialize()
     if not manager.is_ready:
         return
-    previous_wizard = get_binding_wizard()
-    if previous_wizard is not None:
-        await previous_wizard.close()
-        set_binding_wizard(None)
-    if _qq_plugin_state.coordinator is not None:
-        await _qq_plugin_state.coordinator.close()
-    coordinator = QQBindingCoordinator(
+    previous = get_qq_binding_workflow()
+    if previous is not None:
+        await previous.close()
+        set_qq_binding_workflow(None)
+    workflow = QQBindingWorkflow(
         collectors=_configured_qq_collectors(),
-        group_resolver=_resolve_qq_group,
-        clock=lambda: datetime.now(UTC),
-        member_resolver=_resolve_qq_member,
+        group_resolver=resolve_canonical_group,
+        member_resolver=resolve_canonical_member,
         ban_checker=_qq_ban_checker,
+        clock=lambda: datetime.now(UTC),
+        session_factory=new_session,
+        manager=manager,
     )
-    _qq_plugin_state.coordinator = coordinator
-    await coordinator.start()
-    from .database import _open_session
-
-    set_binding_wizard(
-        BindingWizard(
-            coordinator=coordinator,
-            session_factory=_open_session,
-            clock=lambda: datetime.now(UTC),
-            manager=manager,
-        )
-    )
+    try:
+        await workflow.start()
+        set_qq_binding_workflow(workflow)
+    except BaseException:
+        # 半途失败必须撤销已注入的全局状态，绝不让已启动的工作流泄漏。
+        set_qq_binding_workflow(None)
+        await workflow.close()
+        raise
 
 
 async def close_plugin() -> None:
-    """先撤销向导与 QQ 准入接缝，再释放绑定数据库租约。"""
-    wizard = get_binding_wizard()
-    if wizard is not None:
-        await wizard.close()
-    set_binding_wizard(None)
-    if _qq_plugin_state.coordinator is not None:
-        await _qq_plugin_state.coordinator.close()
-        _qq_plugin_state.coordinator = None
+    """先撤销单一工作流与 QQ 准入接缝，再释放绑定数据库租约。"""
+    workflow = get_qq_binding_workflow()
+    set_qq_binding_workflow(None)
+    if workflow is not None:
+        await workflow.close()
     await get_manager().close()
 
 
@@ -292,7 +223,7 @@ __all__ = [
     "CharacterNameValidationError",
     "GroupBindingGroup",
     "GroupBindingRecord",
-    "QQBindingCoordinator",
+    "QQBindingWorkflow",
     "ReplyEvidence",
     "ReplyEvidenceCollector",
     "ReplyEvidenceSession",
@@ -302,10 +233,12 @@ __all__ = [
     "get_binding_repair_service",
     "get_character_name",
     "get_legacy_character_name",
+    "get_qq_binding_workflow",
     "get_qq_character_name",
     "get_runtime_collectors",
     "register_character_binding_repair_api",
     "set_binding_repair_service",
+    "set_qq_binding_workflow",
     "set_runtime_collectors",
 ]
 

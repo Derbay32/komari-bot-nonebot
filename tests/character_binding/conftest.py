@@ -8,12 +8,26 @@ from uuid import uuid4
 import pytest
 
 from komari_bot.plugins.character_binding.manager import CharacterBindingManager
+from tests.character_binding.qq_workflow_support import _FlowRegistry
 
 #: 本包内多个真实库用例的共享守卫（实现只有 ``tests.pg_support`` 一处）。
 from tests.pg_support import require_postgres, reset_shared_orm_engine
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+@pytest.fixture
+async def flows(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_FlowRegistry]:
+    """真实单一 QQ 绑定工作流夹具：用例结束时有界收束全部窗口。
+
+    生产 seam 缺失时由 ``_FlowRegistry.start`` 的契约加载器给出明确 RED。
+    """
+    registry = _FlowRegistry(monkeypatch)
+    try:
+        yield registry
+    finally:
+        await registry.close()
+
 
 @pytest.fixture
 def app_id() -> str:

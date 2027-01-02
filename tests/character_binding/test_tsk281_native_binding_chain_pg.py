@@ -1,9 +1,9 @@
 """TSK-281 阶段 B1a：真实首次绑定链端到端贯通（测试专用装配）。
 
 只覆盖一条链：真实 ``character_binding.init_plugin`` 安装的 OneBot 监听器
-（真实 ``reply_evidence`` matcher）经 ``get_msg`` 采集引用证据 → 真实
-``QQBindingCoordinator`` 核验身份 → 真实 ``BindingWizard`` 完成
-``/bind name`` / ``/bind confirm`` → 真实 ``CharacterBindingManager`` /
+（真实 ``reply_evidence`` matcher）经 ``get_msg`` 采集引用证据 → 真实单一
+``QQBindingWorkflow`` 核验身份并完成 ``/bind name`` / ``/bind confirm`` →
+真实 ``CharacterBindingManager`` /
 ``BindingTransaction`` 在真实 PostgreSQL 上原子提交群/成员/角色名并发布
 进程内快照。OneBot 侧只允许 ``get_msg`` 读取，绝不发送。
 
@@ -19,8 +19,8 @@
   缓存未被本用例执行。
 
 真实保留：包导入注册的 OneBot 监听器、``group_admission`` 事件门禁
-（``event_gate_context`` 重载注册）、``QQBindingCoordinator``、
-``BindingWizard``、``CharacterBindingManager``、``BindingTransaction`` 与
+（``event_gate_context`` 重载注册）、``QQBindingWorkflow``、
+``CharacterBindingManager``、``BindingTransaction`` 与
 PostgreSQL（共享 ORM 引擎、canonical 群/成员表、组级 advisory 事务锁）。
 
 正式绑定不通过 ``bind_group_member`` 预置，证据不经合成后直接
@@ -88,9 +88,8 @@ async def test_first_binding_chain_commits_once_through_real_onebot_evidence(
         await reset_shared_orm_engine()
         try:
             async with binding_chain_window(monkeypatch, scope=current) as package:
-                wizard = package.get_binding_wizard()
-                assert wizard is not None, "init_plugin 必须安装真实向导"
-                coordinator = wizard._coordinator
+                workflow = package.get_qq_binding_workflow()
+                assert workflow is not None, "init_plugin 必须安装真实单一工作流"
                 qq = QQProbeBot(current.app_id)
 
                 # 两端消息 id 本就互不相通：QQ 入站 id 是不可当 OneBot
@@ -163,7 +162,7 @@ async def test_first_binding_chain_commits_once_through_real_onebot_evidence(
                     ("get_msg", {"message_id": onebot_original_message_id})
                 ]
 
-                verified = await coordinator.resolve_verified_binding_session(
+                verified = await workflow.resolve_verified_binding_session(
                     current.app_id,
                     current.group_openid,
                     current.member_openid,
@@ -261,16 +260,17 @@ async def test_first_binding_chain_commits_once_through_real_onebot_evidence(
             await reset_shared_orm_engine()
 
 
-async def test_init_failure_after_coordinator_start_still_closes(
+async def test_init_failure_after_workflow_start_still_closes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """真实 init 在 coordinator.start 之后半途失败仍必须关闭自有 manager/coordinator。
+    """真实 init 在工作流 start 之后半途失败仍必须关闭自有 manager/workflow。
 
-    故障注入点在 ``init_plugin`` 最后一步的 ``BindingWizard`` 构造：此时真实
-    ``QQBindingCoordinator`` 已经 ``start()`` 并写入全局状态，属于“真实启动后
-    失败”的最小真实路径。把 ``init_plugin`` 放在必达关闭范围之外时，窗口退出
-    不会执行 ``close_plugin``，自有 coordinator / manager 会泄漏；本用例正以
-    “失败后全局 coordinator 已清空、manager 已 close”作为区分性证据。
+    故障注入点在 ``init_plugin`` 最后一步的全局安装：此时真实
+    ``QQBindingWorkflow`` 已经 ``start()``（运行时收集器非空、QQ 权限适配器已
+    装载），属于“真实启动后失败”的最小真实路径。把 ``init_plugin`` 放在必达
+    关闭范围之外时，窗口退出不会执行 ``close_plugin``，自有工作流 / manager 会
+    泄漏；本用例正以“失败后全局工作流已清空、运行时收集器已清空、manager 已
+    close”作为区分性证据。
     """
     require_postgres()
     current = native_scope("init-fault")
@@ -278,20 +278,23 @@ async def test_init_failure_after_coordinator_start_still_closes(
 
     def before_init(package: Any) -> None:
         captured["package"] = package
+        original_install = package.set_qq_binding_workflow
 
-        def _fail_wizard_construction(*_args: Any, **_kwargs: Any) -> Any:
-            # 真实 coordinator 已 start，manager 已 initialize：这里取证后才失败。
-            coordinator = package._qq_plugin_state.coordinator
+        def _fail_after_start(workflow: Any) -> None:
+            if captured.get("raised"):
+                # 失败分支自身的撤销调用必须放行，否则无法证明真实收束。
+                original_install(workflow)
+                return
+            captured["raised"] = True
+            # 真实 start() 已完成：运行时收集器与权限适配器都已装配。
             manager = package.get_manager()
-            captured["coordinator"] = coordinator
+            captured["workflow"] = workflow
             captured["manager"] = manager
-            captured["coordinator_started"] = (
-                coordinator is not None and coordinator._active is True
-            )
+            captured["collectors_installed"] = package.get_runtime_collectors()
             captured["manager_ready"] = manager.is_ready
             raise RuntimeError("tsk281 injected post-start init failure")  # noqa: TRY003
 
-        monkeypatch.setattr(package, "BindingWizard", _fail_wizard_construction)
+        monkeypatch.setattr(package, "set_qq_binding_workflow", _fail_after_start)
 
     async for engine, _factory in create_engine_and_factory():
         await reset_shared_orm_engine()
@@ -304,20 +307,20 @@ async def test_init_failure_after_coordinator_start_still_closes(
 
             package = captured["package"]
             manager = captured["manager"]
-            assert captured["coordinator"] is not None, (
-                "故障必须发生在真实 coordinator.start 之后"
+            assert captured["workflow"] is not None, (
+                "故障必须发生在真实 workflow.start 之后"
             )
-            assert captured["coordinator_started"] is True, (
-                "取证时真实 coordinator 必须已启动"
+            assert captured["collectors_installed"] != (), (
+                "取证时真实工作流必须已启动（运行时收集器已装载）"
             )
             assert captured["manager_ready"] is True, "取证时真实 manager 必须已就绪"
-            assert package._qq_plugin_state.coordinator is None, (
-                "失败窗口退出后必须清空自有 coordinator"
+            assert package.get_qq_binding_workflow() is None, (
+                "失败窗口退出后必须清空自有工作流"
+            )
+            assert package.get_runtime_collectors() == (), (
+                "失败窗口退出后不得残留运行时收集器"
             )
             assert manager.is_ready is False, "失败窗口退出后必须 close 自有 manager"
-            assert package.get_binding_wizard() is None, (
-                "失败窗口退出后不得残留向导"
-            )
         finally:
             await cleanup_scope_rows(engine, current)
             await reset_shared_orm_engine()
