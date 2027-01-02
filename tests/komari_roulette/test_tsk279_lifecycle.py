@@ -205,7 +205,7 @@ async def test_package_import_registers_single_driver_hooks(
 
 
 @PG_REQUIRED
-async def test_start_installs_qq_runtime_and_registers_owned_jobs_once(
+async def test_start_installs_qq_adapter_and_registers_owned_jobs_once(
     harness: Tsk279Harness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -229,8 +229,8 @@ async def test_start_installs_qq_runtime_and_registers_owned_jobs_once(
                 ("komari_roulette", DynamicConfigSchema)
             ]
 
-            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_runtime"])
-            assert qq.get_roulette_qq_runtime() is not None, (
+            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
+            assert qq.get_roulette_qq_adapter() is not None, (
                 "startup must install the QQ runtime"
             )
 
@@ -356,7 +356,7 @@ async def test_business_disabled_keeps_maintenance_and_never_allows(
 
 
 @PG_REQUIRED
-async def test_stop_removes_owned_jobs_and_clears_qq_runtime(
+async def test_stop_removes_owned_jobs_and_clears_qq_adapter(
     harness: Tsk279Harness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -374,13 +374,13 @@ async def test_stop_removes_owned_jobs_and_clears_qq_runtime(
             app = application_api()["get_roulette_application"]()
             assert app is not None
 
-            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_runtime"])
-            assert qq.get_roulette_qq_runtime() is not None
+            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
+            assert qq.get_roulette_qq_adapter() is not None
 
             await invoke_hook(shutdown)
 
             assert application_api()["get_roulette_application"]() is None
-            assert qq.get_roulette_qq_runtime() is None
+            assert qq.get_roulette_qq_adapter() is None
             assert ctx.scheduler.jobs == []
             assert set(ctx.scheduler.removed_job_ids) == {
                 RECOVERY_JOB_ID,
@@ -518,14 +518,14 @@ async def test_real_scheduler_observes_owned_jobs_and_real_shutdown_clears_them(
                 "the cleanup job must fire at 04:00 in the deployment timezone"
             )
 
-            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_runtime"])
-            assert qq.get_roulette_qq_runtime() is not None
+            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
+            assert qq.get_roulette_qq_adapter() is not None
 
             await invoke_hook(shutdown)
             assert real_scheduler.get_jobs() == [], (
                 "the real shutdown hook must remove both owned jobs"
             )
-            assert qq.get_roulette_qq_runtime() is None
+            assert qq.get_roulette_qq_adapter() is None
             assert application_api()["get_roulette_application"]() is None
 
             # Repeated real shutdown: no exception, still nothing left.
@@ -632,8 +632,8 @@ async def test_start_config_acquisition_failure_is_safe_and_recovers(
             startup = require_single_startup_hook(ctx)
             await invoke_hook(startup)
 
-            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_runtime"])
-            assert qq.get_roulette_qq_runtime() is None, (
+            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
+            assert qq.get_roulette_qq_adapter() is None, (
                 "a failed config acquisition must never install the QQ runtime"
             )
 
@@ -663,7 +663,7 @@ async def test_start_config_acquisition_failure_is_safe_and_recovers(
             )
             assert disabled.recovery_completed is True
             assert app.runtime.accepting is False
-            assert qq.get_roulette_qq_runtime() is not None, (
+            assert qq.get_roulette_qq_adapter() is not None, (
                 "recovery must install the QQ runtime once the dependency is "
                 "healthy"
             )
@@ -728,7 +728,7 @@ async def test_stop_while_owned_recovery_waits_on_group_lock_settles(
             shutdown = require_single_shutdown_hook(ctx)
             await invoke_hook(startup)
 
-            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_runtime"])
+            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
             async with harness.scope("stop-lock") as current:
                 # Canonical numeric mapping so the installed maintenance
                 # admission can really adjudicate this group.
@@ -785,7 +785,7 @@ async def test_stop_while_owned_recovery_waits_on_group_lock_settles(
                     "the game after shutdown"
                 )
 
-            assert qq.get_roulette_qq_runtime() is None
+            assert qq.get_roulette_qq_adapter() is None
             assert ctx.scheduler.get_job(RECOVERY_JOB_ID) is None
             assert ctx.scheduler.get_job(CLEANUP_JOB_ID) is None
             assert ctx.scheduler.get_job("foreign-other-plugin-job") is not None
@@ -850,8 +850,8 @@ async def test_stop_during_blocking_config_initialize_never_installs_later(
             with suppress(asyncio.CancelledError, Exception):
                 await asyncio.wait_for(start_task, timeout=10)
 
-            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_runtime"])
-            assert qq.get_roulette_qq_runtime() is None, (
+            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
+            assert qq.get_roulette_qq_adapter() is None, (
                 "a startup that lost the race with shutdown must never install "
                 "the QQ runtime"
             )
@@ -911,8 +911,8 @@ async def test_stop_bounded_cancels_a_startup_blocked_in_config_initialize(
                 "in config initialization instead of leaving it pending"
             )
             assert application_api()["get_roulette_application"]() is None
-            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_runtime"])
-            assert qq.get_roulette_qq_runtime() is None
+            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
+            assert qq.get_roulette_qq_adapter() is None
     finally:
         # Never leak the blocked task if the assertion above went red.
         blocked = holder.get("port")
@@ -980,8 +980,8 @@ async def test_start_fails_closed_when_dependency_not_ready_and_recovers(
             )
             assert state.recovery_completed is False
             assert app.runtime.accepting is False
-            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_runtime"])
-            assert qq.get_roulette_qq_runtime() is None, (
+            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
+            assert qq.get_roulette_qq_adapter() is None, (
                 "a not-ready dependency must never install QQ dispatch"
             )
 
@@ -995,7 +995,7 @@ async def test_start_fails_closed_when_dependency_not_ready_and_recovers(
                 "the periodic entry must recover to ready/disabled once the "
                 f"dependency is healthy, got {recovered.status.value}"
             )
-            assert qq.get_roulette_qq_runtime() is not None, (
+            assert qq.get_roulette_qq_adapter() is not None, (
                 "recovery must install QQ dispatch"
             )
     finally:
@@ -1267,8 +1267,8 @@ async def test_stop_then_failed_config_initialize_never_installs_bootstrap(
                 "a failed startup that raced a completed shutdown must not "
                 "install the fail-closed bootstrap application"
             )
-            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_runtime"])
-            assert qq.get_roulette_qq_runtime() is None
+            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
+            assert qq.get_roulette_qq_adapter() is None
             assert ctx.scheduler.get_job(RECOVERY_JOB_ID) is None, (
                 "a failed startup that raced a completed shutdown must not "
                 "re-register the recovery job"

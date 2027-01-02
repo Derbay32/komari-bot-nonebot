@@ -758,8 +758,8 @@ class Chain:
         async with self.harness.session_factory() as session:
             return await PostgresRouletteStorage(session).load_current(group)
 
-    def qq_runtime(self) -> Any:
-        return importlib.import_module(QQ_MODULE).get_roulette_qq_runtime()
+    def qq_adapter(self) -> Any:
+        return importlib.import_module(QQ_MODULE).get_roulette_qq_adapter()
 
     def _params(self) -> dict[str, str]:
         return {
@@ -777,8 +777,8 @@ class Chain:
         group, not a missing handler.
         """
 
-        assert self.qq_runtime() is not None, (
-            "真实组合根必须已安装 QQ runtime，否则『未开局』断言失去意义"
+        assert self.qq_adapter() is not None, (
+            "真实组合根必须已安装 QQ 适配器，否则『未开局』断言失去意义"
         )
         assert await self.receipt_rows() == []
         assert await self.game_rows() == []
@@ -934,8 +934,8 @@ async def _assemble_roulette(
     await invoke_hook(new_startup[0])
     app = application_api()["get_roulette_application"]()
     assert app is not None, "真实 startup hook 必须安装 roulette 应用"
-    assert importlib.import_module(QQ_MODULE).get_roulette_qq_runtime() is not None, (
-        "真实组合根必须安装 QQ runtime（依赖就绪路径）"
+    assert importlib.import_module(QQ_MODULE).get_roulette_qq_adapter() is not None, (
+        "真实组合根必须安装 QQ 适配器（依赖就绪路径）"
     )
     config_manager = cache["komari_roulette"]
     holder["config_manager"] = config_manager
@@ -951,8 +951,8 @@ async def _teardown_roulette(holder: dict[str, Any]) -> None:
     """Unwind the roulette side, then surface every teardown failure.
 
     Each recovery step still runs after an earlier one raises, so a broken
-    teardown can never be mistaken for a green test.  Only the QQ runtime this
-    run installed is cleared; a pre-existing runtime is left untouched.
+    teardown can never be mistaken for a green test.  Only the QQ adapter this
+    run installed is cleared; a pre-existing adapter is left untouched.
     """
 
     errors: list[BaseException] = []
@@ -989,7 +989,7 @@ async def _teardown_roulette(holder: dict[str, Any]) -> None:
     saved_qq = snapshot.modules.get(QQ_MODULE) if snapshot is not None else None
     current_qq = sys.modules.get(QQ_MODULE)
     if current_qq is not None and current_qq is not saved_qq:
-        _run_sync(current_qq.clear_roulette_qq_runtime)
+        _run_sync(current_qq.clear_roulette_qq_adapter)
 
     if snapshot is not None:
         _run_sync(lambda: _restore_roulette_modules(snapshot))

@@ -39,7 +39,7 @@ plugin_name，不 TRUNCATE 任何表）。
   仍在运行。
 
 轮盘侧不替换任何业务对象：``RouletteCommandService`` / ``PostgresRouletteStorage``
-/ ``RouletteQQHandler`` 仍为真实生产对象，只是在观察窗口内被 spy/deny seam
+/ ``RouletteQQAdapter`` 仍为真实生产对象，只是在观察窗口内被 spy/deny seam
 包裹，以证明"根本没有被调用"，并在窗口外用真实只读 ``load_current`` 证明该
 seam 确实拦得住真实调用。
 """
@@ -75,7 +75,7 @@ from komari_bot.plugins.komari_roulette import (
     PostgresRouletteStorage,
     RouletteCommandService,
 )
-from komari_bot.plugins.komari_roulette.qq.handler import RouletteQQHandler
+from komari_bot.plugins.komari_roulette.qq.adapter import RouletteQQAdapter
 from tests.db.hybrid_retrieval_support import RecordingEmbeddingService
 from tests.db.tsk197_gate_support import (
     parse_dsn,
@@ -194,7 +194,7 @@ _ROULETTE_BOUNDARIES: tuple[tuple[type, str], ...] = (
     (RouletteCommandService, "advance_expired"),
     (RouletteCommandService, "claim_fulfillment"),
     (RouletteCommandService, "mark_delivered"),
-    (RouletteQQHandler, "handle"),
+    (RouletteQQAdapter, "handle"),
     (PostgresRouletteStorage, "load_current"),
     (PostgresRouletteStorage, "create_waiting"),
     (PostgresRouletteStorage, "save_transition"),

@@ -18,7 +18,7 @@ really decides, and they run against the **real** handler/delivery.
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, suppress
+from contextlib import suppress
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
@@ -31,17 +31,12 @@ from komari_bot.plugins.komari_roulette.maintenance import RecoveryTickResult
 from .command_support import (
     PG_REQUIRED,
     CountingRandom,
-    command_factory,
     create_waiting,
     current_game_row,
-    join_player,
-    observation,
-    request,
     seed_binding,
-    seed_players,
     service_for,
-    start_game,
 )
+from .tsk278_support import business_token, script_admission
 from .tsk279_support import (
     RUNTIME_MODULE,
     ScriptedConfig,
@@ -94,55 +89,6 @@ def _runtime(
         session_factory=session_factory,
     )
 
-
-def _allow_business(_bot: Any, _event: Any, _token: Any) -> bool:
-    return True
-
-
-class _PerRequestService:
-    """A service that returns one distinct receipt per request.
-
-    The existing ``FakeCommandService`` returns a single configured receipt, so
-    it cannot prove two concurrent requests keep their own identity.  This port
-    derives the receipt from the request itself (app/group/message id) so a
-    cross-group leak would be visible in the delivered payload.
-    """
-
-    def __init__(self) -> None:
-        self.requests: list[Any] = []
-
-    async def observe_current(self, group: Any) -> Any:
-        del group
-        return None
-
-    async def execute_group_command(
-        self,
-        request: Any,
-        *,
-        observation: Any = None,
-        effect_check: Any = None,
-    ) -> Any:
-        del observation
-        from .tsk278_support import projection, receipt
-
-        self.requests.append(request)
-        if effect_check is not None:
-            outcome = effect_check()
-            if hasattr(outcome, "__await__"):
-                outcome = await outcome
-            if not outcome:
-                from komari_bot.plugins.komari_roulette.command_service import (
-                    EffectCheckRejectedError,
-                )
-
-                raise EffectCheckRejectedError
-        return receipt(
-            receipt_id=f"r-{request.inbound_msg_id}",
-            app_id=request.app_id,
-            group_openid=request.group_openid,
-            inbound_msg_id=request.inbound_msg_id,
-            reply=projection("> 测试正文。"),
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -669,201 +615,147 @@ async def _ready_dependencies() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Explicit per-call interface for the existing callbacks
+# Per-effect QQ business recheck (ADR-0012) — owned by the runtime, not the adapter
 # ---------------------------------------------------------------------------
 
 
-async def test_handler_send_gate_receives_the_per_call_request() -> None:
-    """The handler's send gate must be resolved per delivered command."""
+async def _ready_runtime(
+    *,
+    roulette_enabled: bool = True,
+) -> tuple[Any, ScriptedConfig]:
+    config = ScriptedConfig(roulette_enabled=roulette_enabled)
+    runtime = _runtime(config, ScriptedMaintenance())
+    await runtime.start()
+    return runtime, config
 
-    from komari_bot.plugins.komari_roulette.qq.handler import RouletteQQHandler
 
-    from .tsk278_support import (
-        FakeCommandService,
-        FakeDelivery,
-        FakeQQBot,
-        admission_state,
-        business_token,
-        make_group_at_event,
-        projection,
-        receipt,
-    )
-
-    seen: list[Any] = []
-
-    def send_gate(command_request: Any) -> bool:
-        seen.append(command_request)
-        return True
-
-    service = FakeCommandService()
-    service.receipt = receipt(reply=projection("> 测试正文。"))
-    handler = RouletteQQHandler(
-        service=service,
-        delivery=FakeDelivery(),
-        business_gate=_allow_business,
-        send_gate=send_gate,
-    )
-    event = make_group_at_event("/轮盘 开枪")
+async def test_check_qq_business_effect_accepts_a_real_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, _config = await _ready_runtime()
+    tokens = script_admission(monkeypatch)
     token = business_token()
-    await handler.handle(FakeQQBot(), event, state=admission_state(token=token))
-    assert [entry.inbound_msg_id for entry in seen] == ["msg-1"]
-    assert [entry.group_openid for entry in seen] == [event.group_openid]
+
+    assert await runtime.check_qq_business_effect(token) is True
+    assert tokens == [token]
+    await runtime.close()
 
 
-async def test_concurrent_send_gates_resolve_their_own_request() -> None:
-    """Two interleaved handler dispatches must not share a send gate decision."""
+async def test_check_qq_business_effect_never_asks_when_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A runtime that never became ready must not open a remote read at all."""
 
-    from komari_bot.plugins.komari_roulette.qq.handler import RouletteQQHandler
+    runtime = _runtime(ScriptedConfig(), ScriptedMaintenance())
+    tokens = script_admission(monkeypatch)
 
-    from .tsk278_support import (
-        FakeDelivery,
-        FakeQQBot,
-        admission_state,
-        business_token,
-        make_group_at_event,
+    assert await runtime.check_qq_business_effect(business_token()) is False
+    assert tokens == []
+    await runtime.close()
+
+
+async def test_check_qq_business_effect_denies_a_denied_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, _config = await _ready_runtime()
+    script_admission(monkeypatch, allowed_at=lambda _index, _token: False)
+
+    assert await runtime.check_qq_business_effect(business_token()) is False
+    await runtime.close()
+
+
+async def test_check_qq_business_effect_fails_closed_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from komari_bot.plugins import group_admission
+
+    runtime, _config = await _ready_runtime()
+
+    async def boom(_token: Any, *, effect: str) -> Any:
+        del effect
+        raise RuntimeError
+
+    monkeypatch.setattr(group_admission, "recheck_qq_effect", boom)
+    assert await runtime.check_qq_business_effect(business_token()) is False
+    await runtime.close()
+
+
+async def test_check_qq_business_effect_propagates_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from komari_bot.plugins import group_admission
+
+    runtime, _config = await _ready_runtime()
+
+    async def cancelled(_token: Any, *, effect: str) -> Any:
+        del effect
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(group_admission, "recheck_qq_effect", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await runtime.check_qq_business_effect(business_token())
+    await runtime.close()
+
+
+async def _gate_the_recheck(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Make the remote recheck block until the case releases it."""
+
+    from komari_bot.plugins import group_admission
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow(_token: Any, *, effect: str) -> Any:
+        entered.set()
+        await release.wait()
+        return SimpleNamespace(allowed=True, effect=effect, reason_code="policy_admitted")
+
+    monkeypatch.setattr(group_admission, "recheck_qq_effect", slow)
+    return entered, release
+
+
+async def test_check_qq_business_effect_rereads_local_state_after_the_await(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Risk S10: a shutdown during the awaited recheck must not release it."""
+
+    runtime, _config = await _ready_runtime()
+    entered, release = await _gate_the_recheck(monkeypatch)
+
+    task = asyncio.create_task(runtime.check_qq_business_effect(business_token()))
+    await entered.wait()
+    runtime.freeze()
+    release.set()
+
+    assert await task is False, (
+        "the local authority must be re-read after the awaited recheck"
     )
+    await runtime.close()
 
-    service = _PerRequestService()
-    delivery = FakeDelivery()
-    revoked_group = "tsk279-group-revoked"
-    observed: dict[str, str] = {}
 
-    def send_gate(command_request: Any) -> bool:
-        recorded = observed.setdefault(
-            command_request.group_openid,
-            command_request.inbound_msg_id,
-        )
-        assert recorded == command_request.inbound_msg_id
-        return command_request.group_openid != revoked_group
+async def test_check_qq_business_effect_rereads_the_live_switch_after_the_await(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A persisted switch flip during the await must not release the effect."""
 
-    handler = RouletteQQHandler(
-        service=service,
-        delivery=delivery,
-        business_gate=_allow_business,
-        send_gate=send_gate,
-    )
-    barrier = asyncio.Barrier(2)
+    runtime, config = await _ready_runtime()
+    entered, release = await _gate_the_recheck(monkeypatch)
 
-    async def run(group: str, member: str, message_id: str) -> Any | None:
-        event = make_group_at_event(
-            "/轮盘 开枪",
-            message_id=message_id,
-            group_openid=group,
-            member_openid=member,
-        )
-        token = business_token(
-            group_openid=group,
-            member_openid=member,
-            qq_message_id=message_id,
-        )
-        await barrier.wait()
-        return await handler.handle(
-            FakeQQBot(), event, state=admission_state(token=token)
-        )
+    task = asyncio.create_task(runtime.check_qq_business_effect(business_token()))
+    await entered.wait()
+    config.roulette_enabled = False
+    release.set()
 
-    await asyncio.gather(
-        run("tsk279-group-allowed", "tsk279-member-1", "msg-1"),
-        run(revoked_group, "tsk279-member-2", "msg-2"),
-    )
-    assert observed == {
-        "tsk279-group-allowed": "msg-1",
-        revoked_group: "msg-2",
-    }
-    # Each request's receipt keeps its own group/message; only the allowed one is
-    # delivered.  A shared "current" gate would have delivered the wrong receipt.
-    delivered = [entry[0] for entry in delivery.deliver_calls]
-    assert [item.group_openid for item in delivered] == ["tsk279-group-allowed"]
-    assert [item.inbound_msg_id for item in delivered] == ["msg-1"]
-    assert [item.receipt_id for item in delivered] == ["r-msg-1"]
+    assert await task is False
+    await runtime.close()
 
 
 @pytest.fixture
 async def harness() -> AsyncIterator[Tsk279Harness]:
     async for current in harness_fixture_body():
         yield current
-
-
-@PG_REQUIRED
-async def test_delivery_runtime_check_receives_the_per_call_receipt(
-    harness: Tsk279Harness,
-) -> None:
-    """The delivery runtime recheck must see the receipt it is about to send."""
-
-    from komari_bot.plugins.komari_roulette.qq.delivery import (
-        DeliveryOutcome,
-        RouletteDelivery,
-    )
-
-    from .command_support import CountingRandom
-
-    class RecordingSender:
-        def __init__(self) -> None:
-            self.sent: list[dict[str, Any]] = []
-
-        async def send_to_group(
-            self,
-            group_openid: str,
-            message: Any,
-            *,
-            msg_id: str | None = None,
-            msg_seq: int | None = None,
-        ) -> Any:
-            self.sent.append(
-                {
-                    "group_openid": group_openid,
-                    "message": message,
-                    "msg_id": msg_id,
-                    "msg_seq": msg_seq,
-                }
-            )
-            return SimpleNamespace(id=f"platform-{len(self.sent)}")
-
-    service = service_for(harness, random_source=CountingRandom())
-    sender = RecordingSender()
-    async with AsyncExitStack() as stack:
-        scopes = []
-        receipts = []
-        for tag in ("allowed", "revoked"):
-            current = await stack.enter_async_context(
-                harness.scope(f"percall-{tag}")
-            )
-            scopes.append(current)
-            await seed_binding(harness.binding_manager, current, 1)
-            receipts.append(
-                await create_waiting(service, current, message_id=f"pc-{tag}")
-            )
-
-        revoked_group = scopes[1].group_openid
-
-        def runtime_check(command_receipt: Any) -> bool:
-            # Per-call decision: this receipt's own group decides, nothing global.
-            return command_receipt.group_openid != revoked_group
-
-        delivery = RouletteDelivery(
-            service,
-            runtime_check=runtime_check,
-            payload_builder=lambda command_receipt: command_receipt.reply.body,
-        )
-        barrier = asyncio.Barrier(2)
-
-        async def deliver(command_receipt: Any) -> Any:
-            await barrier.wait()
-            return await delivery.deliver(command_receipt, sender)
-
-        allowed, revoked = await asyncio.gather(
-            deliver(receipts[0]),
-            deliver(receipts[1]),
-        )
-    assert allowed is DeliveryOutcome.DELIVERED
-    assert revoked is DeliveryOutcome.NOT_DELIVERED
-    # The delivered payload must belong to the allowed group/receipt, and it must
-    # answer the original inbound message (no cross-group msg_id).
-    assert len(sender.sent) == 1
-    sent = sender.sent[0]
-    assert sent["group_openid"] == scopes[0].group_openid
-    assert sent["msg_id"] == receipts[0].inbound_msg_id
-    assert sent["msg_seq"] == 1
-    assert sent["message"] == receipts[0].reply.body
 
 
 # ---------------------------------------------------------------------------
@@ -976,131 +868,3 @@ async def test_real_config_manager_live_flip_denies_business_and_keeps_maintenan
             await runtime.close()
     finally:
         await _delete_roulette_config(harness)
-
-
-# ---------------------------------------------------------------------------
-# Delivery boundary: cancelled send keeps PENDING + wins, unsent is rejected
-# ---------------------------------------------------------------------------
-
-
-@PG_REQUIRED
-async def test_delivery_cancel_keeps_pending_and_wins_but_unsent_is_rejected(
-    harness: Tsk279Harness,
-) -> None:
-    from komari_bot.plugins.komari_roulette.qq.delivery import (
-        DeliveryOutcome,
-        RouletteDelivery,
-    )
-
-    service = service_for(harness, random_source=CountingRandom())
-
-    class CancellingSender:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def send_to_group(
-            self,
-            group_openid: str,
-            message: Any,
-            *,
-            msg_id: str | None = None,
-            msg_seq: int | None = None,
-        ) -> Any:
-            del message, msg_id, msg_seq
-            self.calls += 1
-            assert group_openid
-            raise asyncio.CancelledError
-
-    async with harness.scope("cancel-pending") as current:
-        members = await seed_players(harness.binding_manager, current, 2)
-        await create_waiting(service, current)
-        await join_player(service, current, members[1], "cp-join")
-        await start_game(service, current, members[0], "cp-start")
-        row = await current_game_row(harness.session_factory, current)
-        assert row is not None
-        terminal = await service.execute_group_command(
-            request(
-                current,
-                "cp-forfeit",
-                command_factory("forfeit"),
-                member_openid=members[0],
-            ),
-            observation=observation(
-                game_id=str(row["game_id"]),
-                state_revision=int(row["state_revision"]),
-                turn_seq=int(row["turn_seq"]),
-            ),
-        )
-        assert terminal.result_code == "forfeited"
-
-        sender = CancellingSender()
-        delivery = RouletteDelivery(
-            service,
-            payload_builder=lambda command_receipt: command_receipt.reply.body,
-        )
-        with pytest.raises(asyncio.CancelledError):
-            await delivery.deliver(terminal, sender)
-        assert sender.calls == 1
-
-        async with harness.session_factory() as session:
-            state = await session.scalar(
-                text(
-                    "SELECT state FROM komari_roulette_fulfillments "
-                    "WHERE receipt_id = :receipt_id"
-                ),
-                {"receipt_id": terminal.receipt_id},
-            )
-            wins = await session.scalar(
-                text(
-                    "SELECT wins FROM komari_roulette_leaderboard "
-                    "WHERE app_id = :app_id AND group_openid = :group_openid"
-                ),
-                {
-                    "app_id": current.app_id,
-                    "group_openid": current.group_openid,
-                },
-            )
-        # A send that already started but was cancelled must stay PENDING and the
-        # committed win must not be rolled back.
-        assert state == "PENDING_CONFIRMATION"
-        assert int(wins or 0) == 1
-
-    class RecordingSender:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def send_to_group(
-            self,
-            group_openid: str,
-            message: Any,
-            *,
-            msg_id: str | None = None,
-            msg_seq: int | None = None,
-        ) -> Any:
-            del group_openid, message, msg_id, msg_seq
-            self.calls += 1
-            return SimpleNamespace(id="never-sent")
-
-    # A receipt that never reached the network is a pre-send rejection: zero
-    # network calls and the claim converges to NOT_DELIVERED.
-    async with harness.scope("reject-unsent") as current:
-        await seed_binding(harness.binding_manager, current, 1)
-        pending = await create_waiting(service, current, message_id="unsent-1")
-        sender = RecordingSender()
-        delivery = RouletteDelivery(
-            service,
-            runtime_check=lambda _receipt: False,
-            payload_builder=lambda command_receipt: command_receipt.reply.body,
-        )
-        outcome = await delivery.deliver(pending, sender)
-        assert outcome is DeliveryOutcome.NOT_DELIVERED
-        assert sender.calls == 0
-        async with harness.session_factory() as session:
-            state = await session.scalar(
-                text(
-                    "SELECT state FROM komari_roulette_fulfillments "
-                    "WHERE receipt_id = :receipt_id"
-                ),
-                {"receipt_id": pending.receipt_id},
-            )
-        assert state == "NOT_DELIVERED"

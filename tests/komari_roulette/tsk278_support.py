@@ -1,19 +1,21 @@
 # ruff: noqa: RUF001, RUF002, RUF003  # ｜ 是玩家行列分隔符（规范字符，非代码符号）
-"""Self-contained, service-free helpers for the TSK-278 test baseline.
+"""Self-contained helpers for the roulette QQ adapter tests (TSK-278/267).
 
 Everything here runs without a NoneBot driver, without a real PostgreSQL,
 without redis and without the network.  QQ events are built with
-``model_construct``, the bot is a minimal subclass, and every collaborator
-of the handler/delivery under test is a recording fake.
+``model_construct``, the bot is a minimal real ``QQBot`` subclass, the
+collaborators of the adapter under test are the *real* command service and the
+*real* runtime owner, and the only scripted pieces are the platform transport
+(the bot itself) and the cross-plugin admission recheck.
 """
 
 from __future__ import annotations
 
 import asyncio
 import importlib
-import inspect
 import re
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 from nonebot.adapters.qq import Bot as QQBot
@@ -25,22 +27,26 @@ from nonebot.adapters.qq.event import (
     GroupAtMessageCreateEvent,
     GroupMessageCreateEvent,
 )
-from nonebot.adapters.qq.message import Message
+from nonebot.adapters.qq.message import Message, MessageSegment
 from nonebot.adapters.qq.models.qq import GroupMemberAuthor
-
-if TYPE_CHECKING:
-    from komari_bot.plugins.group_admission import QQAdmissionToken
 
 from komari_bot.plugins.komari_roulette import (
     CommandReceipt,
     FulfillmentClaim,
     FulfillmentState,
-    Observation,
     ReplyGameView,
     ReplyPlayer,
     ReplyProjection,
     ReplyProjectionContext,
+    RouletteCommandService,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    import pytest
+
+    from komari_bot.plugins.group_admission import QQAdmissionToken
 
 APP_ID = "tsk278-app"
 GROUP_OPENID = "group-1"
@@ -237,19 +243,6 @@ def make_real_group_at_event(
         "group_id": f"qq-group-{group_openid}",
     }
     return GroupAtMessageCreateEvent.model_validate(payload)
-
-
-def event_mention_count(event: Any) -> int:
-    """Number of real @ segments in a parsed QQ message.
-
-    The handler's ``target_mention_count`` fingerprint must count these, not
-    ``event.mentions`` (which the real model does not carry).
-    """
-    return sum(
-        1
-        for segment in event.get_message()
-        if segment.type in {"mention_user", "mention_everyone"}
-    )
 
 
 def make_plain_group_event(
@@ -613,120 +606,123 @@ def assert_body_has_markdown_structure(
 
 
 # ---------------------------------------------------------------------------
-# Recording fakes
+# Recording transport + scripted collaborators (the only doubles)
 # ---------------------------------------------------------------------------
 
 
-class FakeCommandService:
-    """Recording stand-in for RouletteCommandService.
+def unreachable_service() -> RouletteCommandService:
+    """A *real* command service whose store must never be reached.
 
-    Implements the calls used by the handler and the delivery:
-    observe_current / execute_group_command / claim_fulfillment /
-    check_fulfillment_window / mark_delivered / mark_not_delivered.  Behavior is
-    configured per test; everything is recorded for assertions.  PG-backed
-    tests use the real service instead.
+    Pure ingress rejection cases have to return before any domain call.  Using
+    the production class (instead of a recording stand-in) means a wrongly
+    accepted event fails loudly on the assertion below instead of passing
+    silently against a fake; nothing about the business rules is stubbed.
     """
 
-    def __init__(self) -> None:
-        self.observe_calls: list[Any] = []
-        self.execute_calls: list[tuple[Any, Observation | None]] = []
-        #: Calls whose per-call ``effect_check`` rejected *under the lock*.
-        self.effect_rejected_calls: list[tuple[Any, Observation | None]] = []
-        self.claim_calls: list[str] = []
-        self.check_calls: list[FulfillmentClaim] = []
-        self.mark_delivered_calls: list[tuple[Any, str]] = []
-        self.mark_not_delivered_calls: list[Any] = []
-        self.observation: Observation | None = None
-        self.receipt: CommandReceipt | None = None
-        self.claim_result: FulfillmentClaim | None = None
-        self.claim_error: BaseException | None = None
-        self.check_result: bool = True
-        self.check_error: BaseException | None = None
-        self.mark_delivered_error: BaseException | None = None
+    def factory() -> Any:
+        message = "the QQ adapter reached the store on a rejected path"
+        raise AssertionError(message)
 
-    async def observe_current(self, group: Any) -> Observation | None:
-        self.observe_calls.append(group)
-        return self.observation
-
-    async def execute_group_command(
-        self,
-        request: Any,
-        *,
-        observation: Observation | None = None,
-        effect_check: Any = None,
-    ) -> CommandReceipt:
-        """Record the call, then honour the mandatory per-call authority recheck.
-
-        Production evaluates ``effect_check`` under the group lock *before* any
-        write; this stub mirrors that by recording the invocation first, then
-        raising the real control-flow rejection with zero receipt.  The keyword
-        is explicit (never probed): the handler always passes it.
-        """
-
-        self.execute_calls.append((request, observation))
-        if effect_check is not None and not await _maybe_await(effect_check()):
-            from komari_bot.plugins.komari_roulette.command_service import (
-                EffectCheckRejectedError,
-            )
-
-            self.effect_rejected_calls.append((request, observation))
-            raise EffectCheckRejectedError
-        if self.receipt is None:
-            raise AssertionError("receipt not configured")  # noqa: TRY003
-        return self.receipt
-
-    async def claim_fulfillment(self, receipt_id: str) -> FulfillmentClaim | None:
-        self.claim_calls.append(receipt_id)
-        if self.claim_error is not None:
-            raise self.claim_error
-        return self.claim_result
-
-    async def check_fulfillment_window(self, claim: FulfillmentClaim) -> bool:
-        """Explicit pre-send credential-window recheck (PG clock in production).
-
-        Defined directly (never discovered via ``getattr``) so the delivery's
-        mandatory seam call is a real, recorded contract rather than optional
-        magic.  ``check_result``/``check_error`` configure the outcome.
-        """
-
-        self.check_calls.append(claim)
-        if self.check_error is not None:
-            raise self.check_error
-        return self.check_result
-
-    async def mark_delivered(
-        self,
-        claim: FulfillmentClaim,
-        *,
-        platform_message_id: str,
-    ) -> None:
-        self.mark_delivered_calls.append((claim, platform_message_id))
-        if self.mark_delivered_error is not None:
-            raise self.mark_delivered_error
-
-    async def mark_not_delivered(self, claim: FulfillmentClaim) -> None:
-        self.mark_not_delivered_calls.append(claim)
+    return RouletteCommandService(
+        session_factory=factory,
+        reply_projector=lambda _context: ReplyProjection(body="", metadata={}),
+    )
 
 
-class FakeSender:
-    """Replaceable QQ sender.
+async def started_runtime(*, roulette_enabled: bool = True) -> tuple[Any, Any]:
+    """Build and start the real runtime owner, returning ``(runtime, config)``.
+
+    The runtime is the production ``RouletteRuntime``; only its config resource
+    and its maintenance worker are scripted, so ``accepting`` and
+    ``check_qq_business_effect`` are the real implementations.  The returned
+    config drives a live switch flip (``config.roulette_enabled = False``);
+    ``runtime.freeze()`` drives the irreversible stop.
+    """
+
+    from .tsk279_support import ScriptedConfig, ScriptedMaintenance, build_runtime
+
+    config = ScriptedConfig(roulette_enabled=roulette_enabled)
+    runtime = build_runtime(
+        config_manager=config,
+        maintenance=ScriptedMaintenance(),
+    )
+    await runtime.start()
+    return runtime, config
+
+
+def unstarted_runtime(*, roulette_enabled: bool = True) -> Any:
+    """Build the real runtime owner *without* starting it (not accepting yet).
+
+    A runtime that never completed a recovery tick is ``accepting == False``, so
+    this is the honest "business is off" case for every guard that has to reject
+    before anything is read or claimed.
+    """
+
+    from .tsk279_support import ScriptedConfig, ScriptedMaintenance, build_runtime
+
+    return build_runtime(
+        config_manager=ScriptedConfig(roulette_enabled=roulette_enabled),
+        maintenance=ScriptedMaintenance(),
+    )
+
+
+def script_admission(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    allowed_at: Callable[[int, Any], bool] | None = None,
+    on_check: Callable[[int, Any], Awaitable[None]] | None = None,
+) -> list[Any]:
+    """Script the cross-plugin business recheck and return the checked tokens.
+
+    ``group_admission`` owns its own acceptance suite
+    (``tests/group_admission/test_qq_roulette_gate.py``); here the seam is
+    scripted so the adapter's ordering and its own gates stay the subject.
+    ``allowed_at`` decides per zero-based check index and token (front door = 0,
+    in-lock = 1, post-claim = 2) and ``on_check`` runs inside the awaited seam so
+    a case can flip runtime state *while* the remote recheck is in flight.
+    """
+
+    from komari_bot.plugins import group_admission
+
+    tokens: list[Any] = []
+
+    async def recheck(token: Any, *, effect: str) -> Any:
+        index = len(tokens)
+        tokens.append(token)
+        if on_check is not None:
+            await on_check(index, token)
+        allowed = True if allowed_at is None else bool(allowed_at(index, token))
+        return SimpleNamespace(
+            allowed=allowed,
+            effect=effect,
+            reason_code="policy_admitted" if allowed else "policy_restricted",
+            effective_policy_revision=1,
+        )
+
+    monkeypatch.setattr(group_admission, "recheck_qq_effect", recheck)
+    return tokens
+
+
+class ScriptedQQBot(FakeQQBot):
+    """Real QQ ``Bot`` whose one platform call is scripted, never networked.
 
     Modes:
-    - ``success``: records one network call and returns the platform id.
-    - ``fail_before_send``: raises ``exc`` *before* any network call
-      (the typed ``SendNotAcceptedError`` path).
-    - ``fail_after_send``: records one network call then raises ``exc``
-      (timeout / connection crash / generic failure path).
-    - ``cancel``: records one network call then raises CancelledError.
+    - ``success``: records one network call and returns ``result``.
+    - ``fail_before_send``: raises ``exc`` *before* any network call (the typed
+      ``SendNotAcceptedError`` path).
+    - ``fail_after_send``: records one network call then raises ``exc``.
+    - ``cancel``: records one network call then raises ``CancelledError``.
     """
 
     def __init__(
         self,
+        self_id: str = APP_ID,
         *,
         mode: str = "success",
         exc: BaseException | None = None,
         result: object = "qq-platform-msg-1",
     ) -> None:
+        super().__init__(self_id)
         self.mode = mode
         self.exc = exc
         self.result = result
@@ -736,18 +732,19 @@ class FakeSender:
     async def send_to_group(
         self,
         group_openid: str,
-        message: Any,
-        *,
+        message: str | Message | MessageSegment,
         msg_id: str | None = None,
         msg_seq: int | None = None,
-        **kwargs: Any,
+        event_id: str | None = None,
+        msg_ref_id: str | None = None,
     ) -> Any:
         payload = {
             "group_openid": group_openid,
             "message": message,
             "msg_id": msg_id,
             "msg_seq": msg_seq,
-            **kwargs,
+            "event_id": event_id,
+            "msg_ref_id": msg_ref_id,
         }
         self.calls.append(payload)
         if self.mode == "fail_before_send":
@@ -760,42 +757,6 @@ class FakeSender:
         if self.mode == "cancel":
             raise asyncio.CancelledError
         return self.result
-
-
-async def _maybe_await(value: Any) -> Any:
-    """Await a per-call gate only when it is actually awaitable."""
-
-    if inspect.isawaitable(value):
-        return await value
-    return value
-
-
-class FakeDelivery:
-    """Recording stand-in for RouletteDelivery (injected seam).
-
-    Outcomes are not asserted in handler tests — only that deliver was or was
-    not called — so this stub returns a plain marker and records calls.  It
-    still honours an explicit ``effect_check`` (including the ``False`` path),
-    exactly like the real delivery: a rejected final recheck must never count
-    as a send.
-    """
-
-    def __init__(self) -> None:
-        self.deliver_calls: list[tuple[Any, Any]] = []
-        self.effect_rejections: int = 0
-
-    async def deliver(
-        self,
-        receipt: Any,
-        sender: Any,
-        *,
-        effect_check: Any = None,
-    ) -> Any:
-        if effect_check is not None and not await _maybe_await(effect_check()):
-            self.effect_rejections += 1
-            return None
-        self.deliver_calls.append((receipt, sender))
-        return None
 
 
 # ---------------------------------------------------------------------------

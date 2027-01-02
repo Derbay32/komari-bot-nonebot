@@ -10,7 +10,7 @@ This module is deliberately thin.  It owns exactly four framework concerns:
 * APScheduler registration/removal of the two *owned* jobs (a 60-second
   recovery scan and a daily 04:00 retention cron, in the scheduler's own
   deployment timezone) - foreign jobs are never touched;
-* installation/clearing of the QQ dispatch runtime.
+* installation/clearing of the deep QQ adapter.
 
 Everything else - the closed reason/status sets, the observation snapshot, the
 dependency-ordered assembly, the single-flight recovery tick, the scan/cleanup
@@ -40,8 +40,6 @@ from apscheduler.jobstores.base import JobLookupError
 from nonebot import get_driver, logger
 from nonebot_plugin_apscheduler import scheduler
 
-from komari_bot.plugins import group_admission
-
 from .maintenance import (
     CLEANUP_HOUR,
     CLEANUP_JOB_ID,
@@ -49,7 +47,7 @@ from .maintenance import (
     RECOVERY_INTERVAL_SECONDS,
     RECOVERY_JOB_ID,
 )
-from .qq import clear_roulette_qq_runtime, install_roulette_qq_runtime
+from .qq import clear_roulette_qq_adapter, install_roulette_qq_adapter
 from .runtime import (
     RUNTIME_FAILED_REASON,
     RouletteApplication,
@@ -61,15 +59,7 @@ from .runtime import (
 )
 
 if TYPE_CHECKING:
-    from nonebot.adapters.qq import Bot as QQBot
-    from nonebot.adapters.qq.event import GroupAtMessageCreateEvent
     from nonebot.internal.driver import Driver
-
-    from komari_bot.plugins.group_admission import QQAdmissionToken
-
-    from .command_service import CommandReceipt, CommandRequest
-    from .qq.delivery import RuntimeCheck
-    from .qq.handler import BusinessGate, SendGate
 
 #: Bounded wait for a shutdown to settle the startup hook's own task(s).
 STARTUP_CANCEL_TIMEOUT_SECONDS = 1.0
@@ -151,71 +141,19 @@ def get_roulette_observation() -> RouletteObservation | None:
 
 
 # ---------------------------------------------------------------------------
-# Installed QQ authority gates (all read real authority, none is a stub)
+# Installed QQ adapter
 # ---------------------------------------------------------------------------
 
 
-def _business_gate(app: RouletteApplication) -> BusinessGate:
-    """Front-door gate: live switch + real group-admission recheck."""
+def _install_qq(app: RouletteApplication) -> None:
+    """Install the deep QQ adapter around the real service and runtime owner.
 
-    async def gate(
-        bot: QQBot,
-        event: GroupAtMessageCreateEvent,
-        token: QQAdmissionToken,
-    ) -> bool:
-        del bot, event
-        if not app.runtime.accepting:
-            return False
-        decision = await group_admission.recheck_qq_effect(token, effect="business")
-        if not decision.allowed:
-            return False
-        # The remote recheck is a long wait: re-read the local owner/runtime
-        # state afterwards so a switch/stop that happened during the await can
-        # no longer release the effect (or the send).
-        return app.runtime.accepting
-
-    return gate
-
-
-def _runtime_check(app: RouletteApplication) -> RuntimeCheck:
-    """Pure-local runtime-state recheck (pre-claim and post-window).
-
-    It reads only the live runtime's local authority, so it is safe to run both
-    before the send gate and again after the final DB-clock credential window; it
-    never opens a network or database round trip.
+    Both authority checks (the pure-local switch/stop predicate and the
+    per-effect business recheck) live on the runtime owner, so the composition
+    root wires exactly two collaborators and owns no gate closure of its own.
     """
 
-    async def check(receipt: CommandReceipt) -> bool:
-        del receipt
-        return app.runtime.accepting
-
-    return check
-
-
-def _send_gate(app: RouletteApplication) -> SendGate:
-    """Pre-claim send gate for *this call's* command request."""
-
-    async def gate(request: CommandRequest) -> bool:
-        del request
-        return app.runtime.accepting
-
-    return gate
-
-
-def _install_qq(app: RouletteApplication) -> None:
-    """Install the real QQ adapter runtime with the real authority gates."""
-
-    runtime_check = _runtime_check(app)
-    install_roulette_qq_runtime(
-        service=app.service,
-        business_gate=_business_gate(app),
-        runtime_check=runtime_check,
-        # The DB-clock window is the last remote/DB authority, so it is
-        # re-verified with a *pure-local* runtime-state recheck afterwards
-        # instead of a second remote/DB read past the window.
-        post_window_check=runtime_check,
-        send_gate=_send_gate(app),
-    )
+    install_roulette_qq_adapter(service=app.service, runtime=app.runtime)
 
 
 # ---------------------------------------------------------------------------
@@ -367,7 +305,7 @@ async def stop_roulette_application() -> None:
         app = _state.app
         _state.qq_installed = False
         _remove_owned_jobs()
-        clear_roulette_qq_runtime()
+        clear_roulette_qq_adapter()
         _state.app = None
         # Drain the startup registry *before* any wait: a blocked startup must be
         # settled by this shutdown, and clearing it here keeps a repeated stop

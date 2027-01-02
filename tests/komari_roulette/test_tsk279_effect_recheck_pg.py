@@ -1,28 +1,25 @@
-"""TSK-279 Stage-C1 RED: post-lock domain effect recheck + post-claim final authority.
+"""TSK-279 Stage-C1 / TSK-267: post-lock domain effect recheck + per-call authority.
 
-AC4: ``execute_group_command`` gains a per-call ``effect_check`` (mirroring the
+AC4: ``execute_group_command`` takes a per-call ``effect_check`` (mirroring the
 existing ``advance_expired`` seam).  A ``False`` answer settles as a dedicated
-safe-rejection control flow that the handler silently absorbs - **no receipt,
+safe-rejection control flow that the QQ adapter silently absorbs - **no receipt,
 no state mutation, no fulfillment** - and the gate is evaluated *after* the
-group advisory lock is held.  Other business / storage errors must still
-propagate.
+group advisory lock is held.  Other business / storage errors still propagate.
 
-AC5: the QQ handler builds one per-call closure capturing the *original*
-``bot`` / ``event`` / ``token`` and passes it to both the service post-lock
-check and the delivery's extra post-claim check.  A ``False`` answer blocks the
-network call (``NOT_DELIVERED``); authority is never re-minted from the receipt
-and never shared across concurrent groups.
+AC5: the deep QQ adapter re-checks the *original* ``token`` at every authority
+point (front door, under the group lock, and after the claim); authority is
+never re-minted from the receipt and never shared across concurrent groups.
 
-Production does not accept the new keyword yet, so the cases fail with
-``TypeError`` / failed business assertions (the expected RED buckets), never a
-collection error.
+The case-level gateway here is the real ``RouletteRuntime`` + real
+``RouletteCommandService``; the post-claim delivery exits themselves (R9/R10/
+R11/R12, the pinned order and the ADR-0013 payload) are pinned in
+``test_tsk278_adapter_pg.py``.
 """
 
 from __future__ import annotations
 
 import asyncio
-import inspect
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
@@ -46,12 +43,12 @@ from .command_support import (
     service_for,
 )
 from .tsk278_support import (
-    FakeQQBot,
+    ScriptedQQBot,
     admission_state,
     business_token,
     make_group_at_event,
-    projection,
-    receipt,
+    script_admission,
+    started_runtime,
 )
 from .tsk279_support import (
     Tsk279Harness,
@@ -65,12 +62,6 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.asyncio]
 
 EFFECT_REJECTION_NAME = "EffectCheckRejectedError"
-
-
-async def _maybe_await(value: object) -> Any:
-    if inspect.isawaitable(value):
-        return await value  # type: ignore[misc]
-    return value
 
 
 @pytest.fixture
@@ -297,281 +288,156 @@ async def test_effect_check_true_still_propagates_storage_errors(
 
 
 # ---------------------------------------------------------------------------
-# AC5: handler per-call closure across service + delivery
+# AC5: the deep QQ adapter re-checks the *original* token at every authority point
 # ---------------------------------------------------------------------------
 
 
-class _RecordingService:
-    """Records the per-call effect_check the handler passes to the service."""
-
-    def __init__(self, *, barrier: asyncio.Barrier | None = None) -> None:
-        self.execute_effect_checks: list[Any] = []
-        self.execute_requests: list[Any] = []
-        self.observation_calls = 0
-        self._barrier = barrier
-
-    async def observe_current(self, group: Any) -> Any:
-        del group
-        self.observation_calls += 1
-        return None
-
-    async def execute_group_command(
-        self,
-        request: Any,
-        *,
-        observation: Any = None,
-        effect_check: Any = None,
-    ) -> Any:
-        del observation
-        self.execute_requests.append(request)
-        self.execute_effect_checks.append(effect_check)
-        if self._barrier is not None:
-            await self._barrier.wait()
-        if effect_check is not None and not await _maybe_await(effect_check()):
-            from komari_bot.plugins.komari_roulette.command_service import (
-                EffectCheckRejectedError,
-            )
-
-            raise EffectCheckRejectedError
-        return receipt(
-            receipt_id=f"r-{request.inbound_msg_id}",
-            app_id=request.app_id,
-            group_openid=request.group_openid,
-            inbound_msg_id=request.inbound_msg_id,
-            reply=projection("> 测试正文。"),
-        )
-
-
-class _RecordingDelivery:
-    """Records the per-call effect_check the handler passes to the delivery."""
-
-    def __init__(self) -> None:
-        self.deliver_effect_checks: list[Any] = []
-        self.deliver_calls: list[Any] = []
-
-    async def deliver(
-        self,
-        receipt: Any,
-        sender: Any,
-        *,
-        effect_check: Any = None,
-    ) -> Any:
-        self.deliver_calls.append((receipt, sender))
-        self.deliver_effect_checks.append(effect_check)
-        return None
-
-
-async def test_handler_passes_original_token_closure_to_service_and_delivery() -> None:
-    from komari_bot.plugins.komari_roulette.qq.handler import RouletteQQHandler
-
-    gate_calls: list[tuple[Any, Any, Any]] = []
-
-    def business_gate(bot: Any, event: Any, token: Any) -> bool:
-        gate_calls.append((bot, event, token))
-        return True
-
-    service = _RecordingService()
-    delivery = _RecordingDelivery()
-    handler = RouletteQQHandler(
-        service=service,
-        delivery=delivery,
-        business_gate=business_gate,
-    )
-    bot = FakeQQBot()
-    event = make_group_at_event("/轮盘 开枪")
-    token = business_token()
-    await handler.handle(bot, event, state=admission_state(token=token))
-
-    assert gate_calls, "the business gate must run (front door at least)"
-    for recorded_bot, recorded_event, recorded_token in gate_calls:
-        assert recorded_bot is bot
-        assert recorded_event is event
-        assert recorded_token is token, (
-            "every gate invocation must re-check the ORIGINAL token, never a "
-            "receipt-derived re-mint"
-        )
-    assert len(service.execute_effect_checks) == 1
-    service_check = service.execute_effect_checks[0]
-    assert service_check is not None, (
-        "the handler must pass the per-call effect_check to the service"
-    )
-    await _maybe_await(service_check())
-    assert gate_calls[-1][0] is bot
-    assert gate_calls[-1][1] is event
-    assert gate_calls[-1][2] is token
-
-    assert len(delivery.deliver_effect_checks) == 1
-    delivery_check = delivery.deliver_effect_checks[0]
-    assert delivery_check is not None, (
-        "the handler must pass the per-call effect_check to the delivery"
-    )
-    await _maybe_await(delivery_check())
-    assert gate_calls[-1][2] is token
-    assert gate_calls[-1][0] is bot
-    assert gate_calls[-1][1] is event
-
-
-async def test_handler_silently_absorbs_effect_rejection() -> None:
-    """A rejected effect_check is a silent control flow, not an error reply."""
-
-    from komari_bot.plugins.komari_roulette.qq.handler import RouletteQQHandler
-
-    class _RejectingService(_RecordingService):
-        async def execute_group_command(
-            self,
-            request: Any,
-            *,
-            observation: Any = None,
-            effect_check: Any = None,
-        ) -> Any:
-            del request, observation, effect_check
-            from komari_bot.plugins.komari_roulette.command_service import (
-                EffectCheckRejectedError,
-            )
-
-            raise EffectCheckRejectedError
-
-    service = _RejectingService()
-    delivery = _RecordingDelivery()
-    handler = RouletteQQHandler(
-        service=service,
-        delivery=delivery,
-        business_gate=lambda _bot, _event, _token: True,
-    )
-    # No exception escapes and nothing is delivered.
-    await handler.handle(
-        FakeQQBot(),
-        make_group_at_event("/轮盘 开枪"),
-        state=admission_state(),
-    )
-    assert delivery.deliver_calls == []
-
-
-async def test_concurrent_handlers_keep_their_own_token_in_the_closure() -> None:
-    """Two interleaved handler calls must never borrow each other's token."""
-
-    from komari_bot.plugins.komari_roulette.qq.handler import RouletteQQHandler
-
-    seen: list[Any] = []
-
-    def business_gate(bot: Any, event: Any, token: Any) -> bool:
-        del bot, event
-        seen.append(token)
-        return True
-
-    service = _RecordingService(barrier=asyncio.Barrier(2))
-    delivery = _RecordingDelivery()
-    handler = RouletteQQHandler(
-        service=service,
-        delivery=delivery,
-        business_gate=business_gate,
+def _event(current: Any, message_id: str) -> Any:
+    return make_group_at_event(
+        "/轮盘 开局",
+        message_id=message_id,
+        group_openid=current.group_openid,
+        member_openid=current.member_openid,
     )
 
-    async def run(group: str, member: str, message_id: str) -> None:
-        event = make_group_at_event(
-            "/轮盘 开枪",
-            message_id=message_id,
-            group_openid=group,
-            member_openid=member,
-        )
-        token = business_token(
-            group_openid=group,
-            member_openid=member,
-            qq_message_id=message_id,
-        )
-        with suppress(Exception):
-            await handler.handle(FakeQQBot(), event, state=admission_state(token=token))
 
-    await asyncio.gather(
-        run("tsk279-effect-allowed", "tsk279-effect-a", "effect-msg-1"),
-        run("tsk279-effect-blocked", "tsk279-effect-b", "effect-msg-2"),
+def _token(current: Any, message_id: str) -> Any:
+    """The real business handoff token bound to exactly this event."""
+
+    return business_token(
+        app_id=current.app_id,
+        group_openid=current.group_openid,
+        member_openid=current.member_openid,
+        qq_message_id=message_id,
     )
-    assert len(service.execute_effect_checks) == 2
-    assert len(service.execute_requests) == 2
-    for command_request, check in zip(
-        service.execute_requests,
-        service.execute_effect_checks,
-        strict=True,
-    ):
-        assert check is not None, (
-            "each handler call must pass its own post-lock closure"
-        )
-        await _maybe_await(check())
-        token = seen[-1]
-        # The closure really re-checks THIS call's original identity.
-        assert token.group_openid == command_request.group_openid
-        assert token.member_openid == command_request.member_openid
-        assert token.qq_message_id == command_request.inbound_msg_id
 
 
-# ---------------------------------------------------------------------------
-# AC5 (real service + real PG): the delivery post-claim check blocks the send
-# ---------------------------------------------------------------------------
+async def _adapter_for(harness: Tsk279Harness) -> Any:
+    """Real service + real started runtime owner + the deep QQ adapter."""
 
+    from komari_bot.plugins.komari_roulette.qq.adapter import (
+        DeliveryOutcome,
+        RouletteQQAdapter,
+    )
 
-class _NetworkRecordingSender:
-    def __init__(self) -> None:
-        self.calls: list[dict[str, Any]] = []
-
-    async def send_to_group(
-        self,
-        group_openid: str,
-        message: Any,
-        *,
-        msg_id: str | None = None,
-        msg_seq: int | None = None,
-    ) -> Any:
-        self.calls.append(
-            {
-                "group_openid": group_openid,
-                "message": message,
-                "msg_id": msg_id,
-                "msg_seq": msg_seq,
-            }
-        )
-        return None
+    runtime, _config = await started_runtime()
+    return RouletteQQAdapter(
+        service=service_for(
+            harness,
+            projector=CountingProjector(metadata={"keyboard": '{"rows": []}'}),
+            random_source=CountingRandom(),
+        ),
+        runtime=runtime,
+    ), DeliveryOutcome
 
 
 @PG_REQUIRED
-async def test_delivery_post_claim_check_blocks_network_as_not_delivered(
+async def test_adapter_rechecks_the_original_token_at_every_authority_point(
     harness: Tsk279Harness,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from komari_bot.plugins.komari_roulette.qq.delivery import (
-        DeliveryOutcome,
-        RouletteDelivery,
-    )
+    """Every authority point re-checks the ORIGINAL token, never a re-mint."""
 
-    service = service_for(harness, random_source=CountingRandom())
-    async with harness.scope("delivery-effect") as current:
+    tokens = script_admission(monkeypatch)
+    adapter, outcome_type = await _adapter_for(harness)
+
+    async with harness.scope("effect-token") as current:
         await seed_binding(harness.binding_manager, current, 1)
-        pending = await create_waiting(
-            service, current, message_id="delivery-effect-1"
+        token = _token(current, "effect-token-1")
+        outcome = await adapter.handle(
+            ScriptedQQBot(current.app_id),
+            _event(current, "effect-token-1"),
+            state=admission_state(token=token),
         )
-        sender = _NetworkRecordingSender()
-        delivery = RouletteDelivery(
-            service,
-            runtime_check=lambda _receipt: True,
-            payload_builder=lambda command_receipt: command_receipt.reply.body,
+
+    assert outcome is outcome_type.DELIVERED
+    assert len(tokens) == 3, "front door + in-lock + post-claim"
+    for checked in tokens:
+        assert checked is token, (
+            "every authority point must re-check the ORIGINAL event token, never "
+            "a receipt-derived re-mint"
         )
-        gate_calls: list[int] = []
 
-        def gate() -> bool:
-            gate_calls.append(1)
-            return False
 
-        outcome = await delivery.deliver(pending, sender, effect_check=gate)
-        assert outcome is DeliveryOutcome.NOT_DELIVERED
-        assert gate_calls == [1]
-        assert sender.calls == [], "a rejected post-claim check must not send"
-        async with harness.session_factory() as session:
-            state = await session.scalar(
-                text(
-                    "SELECT state FROM komari_roulette_fulfillments "
-                    "WHERE receipt_id = :receipt_id"
-                ),
-                {"receipt_id": pending.receipt_id},
+@PG_REQUIRED
+async def test_adapter_keeps_each_group_decision_separate(
+    harness: Tsk279Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two interleaved groups: one decision each, nothing borrowed, no send."""
+
+    barrier = asyncio.Barrier(2)
+    entered: set[str] = set()
+    holder: dict[str, str] = {}
+
+    async def meet(_index: int, token: Any) -> None:
+        # Both groups block inside their first remote recheck, so the two calls
+        # really interleave instead of running one after the other.
+        if token.group_openid in entered:
+            return
+        entered.add(token.group_openid)
+        await barrier.wait()
+
+    tokens = script_admission(
+        monkeypatch,
+        allowed_at=lambda _index, token: token.group_openid != holder["revoked"],
+        on_check=meet,
+    )
+    adapter, outcome_type = await _adapter_for(harness)
+
+    async with AsyncExitStack() as stack:
+        allowed_scope = await stack.enter_async_context(
+            harness.scope("effect-concurrent-allowed")
+        )
+        revoked_scope = await stack.enter_async_context(
+            harness.scope("effect-concurrent-revoked")
+        )
+        holder["revoked"] = revoked_scope.group_openid
+        for current in (allowed_scope, revoked_scope):
+            await seed_binding(harness.binding_manager, current, 1)
+
+        senders = {
+            allowed_scope.group_openid: ScriptedQQBot(allowed_scope.app_id),
+            revoked_scope.group_openid: ScriptedQQBot(revoked_scope.app_id),
+        }
+        message_ids = {
+            allowed_scope.group_openid: "effect-concurrent-a",
+            revoked_scope.group_openid: "effect-concurrent-b",
+        }
+
+        async def run(current: Any) -> Any:
+            message_id = message_ids[current.group_openid]
+            return await adapter.handle(
+                senders[current.group_openid],
+                _event(current, message_id),
+                state=admission_state(token=_token(current, message_id)),
             )
-        assert state == "NOT_DELIVERED"
+
+        async with asyncio.timeout(30):
+            allowed_outcome, revoked_outcome = await asyncio.gather(
+                run(allowed_scope),
+                run(revoked_scope),
+            )
+
+    assert allowed_outcome is outcome_type.DELIVERED
+    assert revoked_outcome is None
+    allowed_sender = senders[allowed_scope.group_openid]
+    revoked_sender = senders[revoked_scope.group_openid]
+    assert len(allowed_sender.calls) == 1
+    assert (
+        allowed_sender.calls[0]["group_openid"] == allowed_scope.group_openid
+    )
+    assert allowed_sender.calls[0]["msg_id"] == "effect-concurrent-a"
+    assert revoked_sender.calls == []
+    assert {token.group_openid for token in tokens} == {
+        allowed_scope.group_openid,
+        revoked_scope.group_openid,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Real command path: an effect that turned false while the command was locked
+# ---------------------------------------------------------------------------
 
 
 @PG_REQUIRED
@@ -824,118 +690,13 @@ async def test_old_api_authority_chain_allows_then_rejects_the_same_token(
 
 
 # ---------------------------------------------------------------------------
-# Second green probe: the shipped PG credential window still blocks a send even
-# when the runtime authority says yes, and (RED) an accepted post-claim
-# ``effect_check`` must not bypass that window.
-# ---------------------------------------------------------------------------
-
-
-@PG_REQUIRED
-async def test_real_delivery_true_runtime_check_with_expired_pg_window_never_sends(
-    harness: Tsk279Harness,
-) -> None:
-    """``runtime_check`` accepts, the PG window expired → NOT_DELIVERED, no network."""
-
-    from komari_bot.plugins.komari_roulette.qq.delivery import (
-        DeliveryOutcome,
-        RouletteDelivery,
-    )
-
-    service = service_for(harness, random_source=CountingRandom())
-    async with harness.scope("window-green") as current:
-        await seed_binding(harness.binding_manager, current, 1)
-        pending = await create_waiting(
-            service, current, message_id="window-green-1"
-        )
-        sender = _NetworkRecordingSender()
-
-        async def runtime_accepts(receipt: Any) -> bool:
-            assert receipt is pending
-            async with harness.session_factory() as session:
-                await session.execute(
-                    text(
-                        "UPDATE komari_roulette_command_receipts "
-                        "SET created_at = clock_timestamp() "
-                        "- make_interval(secs => 301) "
-                        "WHERE receipt_id = :receipt_id"
-                    ),
-                    {"receipt_id": pending.receipt_id},
-                )
-                await session.commit()
-            return True
-
-        outcome = await RouletteDelivery(
-            service,
-            runtime_check=runtime_accepts,
-            payload_builder=lambda command_receipt: command_receipt.reply.body,
-        ).deliver(pending, sender)
-
-        assert outcome is DeliveryOutcome.NOT_DELIVERED
-        assert sender.calls == []
-        async with harness.session_factory() as session:
-            state = await session.scalar(
-                text(
-                    "SELECT state FROM komari_roulette_fulfillments "
-                    "WHERE receipt_id = :receipt_id"
-                ),
-                {"receipt_id": pending.receipt_id},
-            )
-        assert state == "NOT_DELIVERED"
-
-
-@PG_REQUIRED
-async def test_real_delivery_accepted_effect_check_still_honours_expired_window(
-    harness: Tsk279Harness,
-) -> None:
-    """An accepted post-claim ``effect_check`` must not bypass the PG window."""
-
-    from komari_bot.plugins.komari_roulette.qq.delivery import (
-        DeliveryOutcome,
-        RouletteDelivery,
-    )
-
-    service = service_for(harness, random_source=CountingRandom())
-    async with harness.scope("window-effect-green") as current:
-        await seed_binding(harness.binding_manager, current, 1)
-        pending = await create_waiting(
-            service, current, message_id="window-effect-1"
-        )
-        sender = _NetworkRecordingSender()
-
-        async def runtime_accepts(receipt: Any) -> bool:
-            assert receipt is pending
-            async with harness.session_factory() as session:
-                await session.execute(
-                    text(
-                        "UPDATE komari_roulette_command_receipts "
-                        "SET created_at = clock_timestamp() "
-                        "- make_interval(secs => 301) "
-                        "WHERE receipt_id = :receipt_id"
-                    ),
-                    {"receipt_id": pending.receipt_id},
-                )
-                await session.commit()
-            return True
-
-        outcome = await RouletteDelivery(
-            service,
-            runtime_check=runtime_accepts,
-            payload_builder=lambda command_receipt: command_receipt.reply.body,
-        ).deliver(pending, sender, effect_check=lambda: True)
-
-        assert outcome is DeliveryOutcome.NOT_DELIVERED
-        assert sender.calls == []
-
-
-# ---------------------------------------------------------------------------
-# Installed real handler / service / delivery GREEN proofs
+# Installed real adapter / service / runtime GREEN proofs
 #
-# The C1 review found that "QQ runtime != None" plus always-true fakes let the
-# RED matrix pass without ever reading real authority.  These GREEN cases wire
-# the *real* installed matcher (via ``install_roulette_qq_runtime`` /
-# ``handle_roulette_qq``), a real ``RouletteCommandService`` on PostgreSQL and
+# These GREEN cases wire the *real* installed matcher (via
+# ``install_roulette_qq_adapter`` / ``handle_roulette_qq``), a real
+# ``RouletteCommandService`` on PostgreSQL, the real ``RouletteRuntime`` owner and
 # the real QQ adapter transport (recorded, never sent), and require the installed
-# business gate to answer from the real ``recheck_qq_effect`` authority chain.
+# business recheck to answer from the real ``recheck_qq_effect`` authority chain.
 # ---------------------------------------------------------------------------
 
 
@@ -970,9 +731,9 @@ async def test_installed_matcher_commits_valid_token_and_captures_real_sdk_paylo
 
     from komari_bot.plugins import group_admission
     from komari_bot.plugins.komari_roulette.qq import (
-        clear_roulette_qq_runtime,
+        clear_roulette_qq_adapter,
         handle_roulette_qq,
-        install_roulette_qq_runtime,
+        install_roulette_qq_adapter,
     )
     from komari_bot.plugins.user_ban.service import UserBanService
     from tests.group_admission.management_support import prepare_control_plane
@@ -1028,18 +789,8 @@ async def test_installed_matcher_commits_valid_token_and_captures_real_sdk_paylo
                 current, "installed-green-1"
             )
 
-            async def business_gate(_bot: Any, _event: Any, checked: Any) -> bool:
-                decision = await group_admission.recheck_qq_effect(
-                    checked, effect="business"
-                )
-                return decision.allowed
-
-            install_roulette_qq_runtime(
-                service=service,
-                business_gate=business_gate,
-                runtime_check=lambda _receipt: True,
-                send_gate=lambda _request: True,
-            )
+            runtime, _config = await started_runtime()
+            install_roulette_qq_adapter(service=service, runtime=runtime)
             try:
                 bot = RecordingQQBot(current.app_id)
                 await handle_roulette_qq(
@@ -1058,7 +809,7 @@ async def test_installed_matcher_commits_valid_token_and_captures_real_sdk_paylo
                 assert payload["msg_seq"] == 1
                 assert payload["markdown"].content == "冻结安全回复"
             finally:
-                clear_roulette_qq_runtime()
+                clear_roulette_qq_adapter()
         finally:
             group_admission.clear_qq_authority()
             with suppress(Exception):
@@ -1078,9 +829,9 @@ async def test_installed_matcher_business_gate_reads_live_authority_for_same_tok
 
     from komari_bot.plugins import group_admission
     from komari_bot.plugins.komari_roulette.qq import (
-        clear_roulette_qq_runtime,
+        clear_roulette_qq_adapter,
         handle_roulette_qq,
-        install_roulette_qq_runtime,
+        install_roulette_qq_adapter,
     )
     from komari_bot.plugins.user_ban.service import UserBanService
     from tests.group_admission.management_support import prepare_control_plane
@@ -1120,23 +871,13 @@ async def test_installed_matcher_business_gate_reads_live_authority_for_same_tok
                 str(member_qq_value), cast("Any", scope)
             )
 
-        async def business_gate(_bot: Any, _event: Any, checked: Any) -> bool:
-            decision = await group_admission.recheck_qq_effect(
-                checked, effect="business"
-            )
-            return decision.allowed
-
         install_qq_authority_adapter(
             resolve_group=resolve_group,
             member_resolver=resolve_member,
             ban_checker=ban_checker,
         )
-        install_roulette_qq_runtime(
-            service=service,
-            business_gate=business_gate,
-            runtime_check=lambda _receipt: True,
-            send_gate=lambda _request: True,
-        )
+        runtime, _config = await started_runtime()
+        install_roulette_qq_adapter(service=service, runtime=runtime)
         bot = RecordingQQBot(current.app_id)
         try:
             # 1. An applicable user ban rejects the already-minted token.
@@ -1217,7 +958,7 @@ async def test_installed_matcher_business_gate_reads_live_authority_for_same_tok
                 f"fulfillment rows, got {denied_counts}"
             )
         finally:
-            clear_roulette_qq_runtime()
+            clear_roulette_qq_adapter()
             group_admission.clear_qq_authority()
             with suppress(Exception):
                 await ban_service.unban_user(
@@ -1248,9 +989,9 @@ async def test_installed_handler_rechecks_authority_inside_the_group_lock(
 
     from komari_bot.plugins import group_admission
     from komari_bot.plugins.komari_roulette.qq import (
-        clear_roulette_qq_runtime,
+        clear_roulette_qq_adapter,
         handle_roulette_qq,
-        install_roulette_qq_runtime,
+        install_roulette_qq_adapter,
     )
     from komari_bot.plugins.user_ban.service import UserBanService
     from tests.group_admission.management_support import prepare_control_plane
@@ -1294,23 +1035,13 @@ async def test_installed_handler_rechecks_authority_inside_the_group_lock(
                 str(member_qq_value), cast("Any", scope)
             )
 
-        async def business_gate(_bot: Any, _event: Any, checked: Any) -> bool:
-            decision = await group_admission.recheck_qq_effect(
-                checked, effect="business"
-            )
-            return decision.allowed
-
         install_qq_authority_adapter(
             resolve_group=resolve_group,
             member_resolver=resolve_member,
             ban_checker=ban_checker,
         )
-        install_roulette_qq_runtime(
-            service=service,
-            business_gate=business_gate,
-            runtime_check=lambda _receipt: True,
-            send_gate=lambda _request: True,
-        )
+        runtime, _config = await started_runtime()
+        install_roulette_qq_adapter(service=service, runtime=runtime)
         bot = RecordingQQBot(current.app_id)
         try:
             token, _mint_bot, event = await _mint_business_token(
@@ -1351,7 +1082,7 @@ async def test_installed_handler_rechecks_authority_inside_the_group_lock(
                 "an authority revoked while the command queued must never send"
             )
         finally:
-            clear_roulette_qq_runtime()
+            clear_roulette_qq_adapter()
             group_admission.clear_qq_authority()
             with suppress(Exception):
                 await ban_service.unban_user(
@@ -1370,9 +1101,9 @@ async def test_installed_matcher_never_borrows_a_token_across_groups(
 
     from komari_bot.plugins import group_admission
     from komari_bot.plugins.komari_roulette.qq import (
-        clear_roulette_qq_runtime,
+        clear_roulette_qq_adapter,
         handle_roulette_qq,
-        install_roulette_qq_runtime,
+        install_roulette_qq_adapter,
     )
     from komari_bot.plugins.user_ban.service import UserBanService
     from tests.group_admission.management_support import prepare_control_plane
@@ -1402,12 +1133,6 @@ async def test_installed_matcher_never_borrows_a_token_across_groups(
             str(member_qq_value), cast("Any", scope)
         )
 
-    async def business_gate(_bot: Any, _event: Any, checked: Any) -> bool:
-        decision = await group_admission.recheck_qq_effect(
-            checked, effect="business"
-        )
-        return decision.allowed
-
     async with harness.scope("iso-a") as group_a, harness.scope("iso-b") as group_b:
         resolve_group, resolve_member = await _real_binding_resolvers(harness)
         install_qq_authority_adapter(
@@ -1415,12 +1140,8 @@ async def test_installed_matcher_never_borrows_a_token_across_groups(
             member_resolver=resolve_member,
             ban_checker=ban_checker,
         )
-        install_roulette_qq_runtime(
-            service=service,
-            business_gate=business_gate,
-            runtime_check=lambda _receipt: True,
-            send_gate=lambda _request: True,
-        )
+        runtime, _config = await started_runtime()
+        install_roulette_qq_adapter(service=service, runtime=runtime)
         try:
             for offset, scope_value in enumerate((group_a, group_b)):
                 await harness.binding_manager.bind_group_member(
@@ -1463,7 +1184,7 @@ async def test_installed_matcher_never_borrows_a_token_across_groups(
             assert [api for api, _data in bot_b.calls] == ["post_group_messages"]
             assert bot_b.calls[0][1]["msg_id"] == "iso-b-1"
         finally:
-            clear_roulette_qq_runtime()
+            clear_roulette_qq_adapter()
             group_admission.clear_qq_authority()
             with suppress(Exception):
                 await ban_service.close()

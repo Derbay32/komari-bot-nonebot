@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     )
 
     from komari_bot.plugins.config_manager import ConfigManager
+    from komari_bot.plugins.group_admission import QQAdmissionToken
 
     from .command_service import SessionFactory
     from .copy_pool import CopyPoolSnapshot
@@ -930,6 +931,35 @@ class RouletteRuntime:
         if self._status is RouletteRuntimeStatus.FAILED:
             return False
         return self._roulette_enabled
+
+    async def check_qq_business_effect(self, token: QQAdmissionToken) -> bool:
+        """Re-adjudicate business authority for one QQ effect (ADR-0012).
+
+        The local switch/stop predicate is read *before* the cross-plugin
+        recheck (a stopped runtime never opens a remote read) and again *after*
+        it: the recheck is a long wait, so a switch flip or a shutdown that
+        happened while it was awaited must not release the effect.  Any
+        non-cancellation failure collapses to ``False`` with a constant-label
+        warning; ``asyncio.CancelledError`` is a cancellation and propagates.
+        """
+
+        if not self.accepting:
+            return False
+        try:
+            decision = await group_admission.recheck_qq_effect(
+                token, effect="business"
+            )
+            if not bool(decision.allowed):
+                return False
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # 准入查询失败即故障关闭：绝不写入、绝不发送
+            logger.warning(
+                "[Roulette] 业务重授权门失败，本次不执行: error_type={}",
+                type(error).__name__,
+            )
+            return False
+        return self.accepting
 
     def get_state(self) -> RouletteRuntimeState:
         """Refresh the safe state, then return an immutable snapshot.

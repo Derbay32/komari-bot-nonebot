@@ -473,15 +473,12 @@ async def test_runtime_close_waits_for_the_in_flight_cleanup_round(
 
 # ---------------------------------------------------------------------------
 # Lifecycle → QQ business wiring: the *real* composition root, not a manual
-# ``install_roulette_qq_runtime``.
+# ``install_roulette_qq_adapter``.
 #
-# C1 review gap: every persisted GREEN "installed" probe builds its own runtime
-# with ``install_roulette_qq_runtime`` and test-owned gates, so it cannot show
-# that the *real* lifecycle installs gates that read the real authority. These
-# cases never install a runtime and never replace its three gates: they drive the
-# real driver startup hook and then the globally installed ``handle_roulette_qq``
-# over real ``AdmissionRuntime`` / ``BindingTransaction`` / ``UserBanService``.
-# They are RED until ``komari_roulette.lifecycle`` exists.
+# These cases never install an adapter themselves and never replace the
+# runtime's authority checks: they drive the real driver startup hook and then
+# the globally installed ``handle_roulette_qq`` over the real ``RouletteRuntime``
+# owner, real ``AdmissionRuntime`` / ``BindingTransaction`` / ``UserBanService``.
 # ---------------------------------------------------------------------------
 
 
@@ -494,7 +491,7 @@ class _InstalledQQAuthority:
     current: Any
     storage: Any
     ban_service: Any
-    business_gate: Any
+    runtime: Any
     numeric_group: int
     member_qq: int
 
@@ -588,16 +585,17 @@ async def _installed_lifecycle_qq_authority(
                     # install, so the gate under test is exactly the one the
                     # composition root installs.
                     lifecycle_module = importlib.import_module(LIFECYCLE_MODULE)
-                    real_install = lifecycle_module.install_roulette_qq_runtime
-                    captured_gate: dict[str, Any] = {}
+                    real_install = lifecycle_module.install_roulette_qq_adapter
+                    captured: dict[str, Any] = {}
 
                     def _recording_install(**kwargs: Any) -> Any:
-                        captured_gate["business_gate"] = kwargs["business_gate"]
+                        captured["service"] = kwargs["service"]
+                        captured["runtime"] = kwargs["runtime"]
                         return real_install(**kwargs)
 
                     monkeypatch.setattr(
                         lifecycle_module,
-                        "install_roulette_qq_runtime",
+                        "install_roulette_qq_adapter",
                         _recording_install,
                     )
                     # 4. Real driver startup: the composition root reads the real
@@ -613,10 +611,11 @@ async def _installed_lifecycle_qq_authority(
                         "the lifecycle config manager must carry the requested "
                         "live switch"
                     )
-                    assert "business_gate" in captured_gate, (
-                        "the composition root must install the QQ runtime through "
-                        "the package install helper"
+                    assert "runtime" in captured, (
+                        "the composition root must install the QQ adapter from "
+                        "the application's own service and runtime owner"
                     )
+                    assert captured["runtime"] is app.runtime
                     yield _InstalledQQAuthority(
                         app=app,
                         manager=manager,
@@ -625,7 +624,7 @@ async def _installed_lifecycle_qq_authority(
                         ban_service=ban_service,
                         numeric_group=numeric_group,
                         member_qq=member_qq,
-                        business_gate=captured_gate["business_gate"],
+                        runtime=captured["runtime"],
                     )
             finally:
                 group_admission.clear_qq_authority()
@@ -691,7 +690,7 @@ async def test_lifecycle_installed_qq_handler_commits_valid_token_and_captures_r
         numeric_group=279501,
     ) as authority:
         qq = __import__(QQ_MODULE, fromlist=["handle_roulette_qq"])
-        assert qq.get_roulette_qq_runtime() is not None, (
+        assert qq.get_roulette_qq_adapter() is not None, (
             "the real startup hook must install the QQ runtime globally"
         )
         token, _mint_bot, event = await _mint_business_token(
@@ -1011,7 +1010,7 @@ async def test_lifecycle_stop_rejects_the_old_installed_gate_before_maintenance_
     released stop must not resurrect any state.
     """
 
-    from .tsk279_lifecycle_support import QQ_MODULE, RecordingQQBot
+    from .tsk279_lifecycle_support import QQ_MODULE
 
     async with _installed_lifecycle_qq_authority(
         harness,
@@ -1019,10 +1018,9 @@ async def test_lifecycle_stop_rejects_the_old_installed_gate_before_maintenance_
         roulette_enabled=True,
         numeric_group=279550,
     ) as authority:
-        token, _mint_bot, event = await _mint_business_token(
+        token, _mint_bot, _event = await _mint_business_token(
             authority.current, "lifecycle-stop-gate-1"
         )
-        bot = RecordingQQBot(authority.current.app_id)
 
         # One simulated in-flight maintenance round is the work the owner's
         # bounded drain waits for, so the stop really stays in progress while the
@@ -1045,7 +1043,7 @@ async def test_lifecycle_stop_rejects_the_old_installed_gate_before_maintenance_
             assert not stop_task.done(), (
                 "stop must still be draining the in-flight maintenance round"
             )
-            rejected = await authority.business_gate(bot, event, token)
+            rejected = await authority.runtime.check_qq_business_effect(token)
             assert rejected is False, (
                 "the old installed gate must reject as soon as stop begins, not "
                 "only after the maintenance drain"
@@ -1060,8 +1058,8 @@ async def test_lifecycle_stop_rejects_the_old_installed_gate_before_maintenance_
         assert application_api()["get_roulette_application"]() is None, (
             "a released stop must not resurrect the application"
         )
-        qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_runtime"])
-        assert qq.get_roulette_qq_runtime() is None, (
+        qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
+        assert qq.get_roulette_qq_adapter() is None, (
             "a released stop must not resurrect QQ dispatch"
         )
 

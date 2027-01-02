@@ -296,7 +296,7 @@ RELOADABLE_MODULES: tuple[str, ...] = (
 
 
 def _pop_reloadable_roulette_modules() -> None:
-    """Pop the modules that assemble / register hooks / install the QQ runtime.
+    """Pop the modules that assemble / register hooks / install the QQ adapter.
 
     Pops ``runtime``, ``lifecycle`` and ``qq`` (plus ``qq`` submodules) so
     reloading the package re-executes the assembly with the freshly imported
@@ -479,7 +479,7 @@ async def lifecycle_context(
                 api = application_api()
                 await api["stop_roulette_application"]()
             with suppress(Exception):
-                importlib.import_module(QQ_MODULE).clear_roulette_qq_runtime()
+                importlib.import_module(QQ_MODULE).clear_roulette_qq_adapter()
             if apscheduler_mod is not None:
                 apscheduler_mod.scheduler = previous_scheduler
 
