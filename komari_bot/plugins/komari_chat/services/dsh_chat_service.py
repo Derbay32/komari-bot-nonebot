@@ -17,8 +17,8 @@ from nonebot import logger
 
 from komari_bot.agent import (
     AgentHost,
+    AgentHostError,
     AgentTaskBudget,
-    AgentTaskError,
     AgentTaskRequest,
     TaskKind,
 )
@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from komari_bot.context.redis_store import MessageSchema
     from komari_bot.plugins.komari_memory import HindsightRecallSession
 
+    from .native_image import ImageDownloader
     from .reply_context import ReplyContext
 
 class ChatConfigLike(Protocol):
@@ -189,6 +190,9 @@ class DshChatService:
         fetch_available_getter: AvailabilityGetter | None = None,
         search_web: SearchWebCall | None = None,
         fetch_page: FetchPageCall | None = None,
+        image_downloader_factory: (
+            Callable[[ImageDownloadPolicy], ImageDownloader] | None
+        ) = None,
     ) -> None:
         self._host_getter = host_getter or _default_host_getter
         self._knowledge_search = knowledge_search or _default_knowledge_search
@@ -203,6 +207,7 @@ class DshChatService:
         )
         self._search_web = search_web or _default_search_web
         self._fetch_page = fetch_page or _default_fetch_page
+        self._image_downloader_factory = image_downloader_factory
 
     async def generate(
         self,
@@ -222,7 +227,7 @@ class DshChatService:
         if not _task_id_is_valid(request_trace_id):
             raise DshChatError("invalid_trace_id") from None
         if not effect_business_admitted(group_id=message.group_id):
-            return ReplyResult(content="")
+            return ReplyResult(content="", admission_denied=True)
 
         frozen = _freeze_chat_task_config(
             config,
@@ -238,7 +243,7 @@ class DshChatService:
 
         # Re-evaluate admission immediately before the automatic recall effect.
         if not effect_business_admitted(group_id=message.group_id):
-            return ReplyResult(content="")
+            return ReplyResult(content="", admission_denied=True)
 
         # Automatic recall is never skipped for an image-only trigger. Native
         # image preparation replaces the old TSK-203 fail-closed seam here.
@@ -253,17 +258,37 @@ class DshChatService:
             admission_guard=lambda: effect_business_admitted(
                 group_id=message.group_id
             ),
-            group_id=message.group_id,
             request_trace_id=request_trace_id,
+            downloader=(
+                self._image_downloader_factory(frozen.image_policy)
+                if self._image_downloader_factory is not None
+                else None
+            ),
         )
         failure_summary: ImageFailureSummary | None = None
         transport_error_code: str | None = None
         task_data: ChatTaskData | None = None
+        # ADR-0012：任务开始后任何一次逐效果裁决拒绝都把终态定为准入拒绝；
+        # DSH 侧只能以固定的任务/回调错误码结束，因此必须在本地记住“曾经
+        # 被拒”，才能把撤销与真实技术失败分开（同 ``GroupSummaryExecutor``）。
+        denied = False
+
+        def _admitted() -> bool:
+            nonlocal denied
+            try:
+                allow = effect_business_admitted(group_id=message.group_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                allow = False
+            if not allow:
+                denied = True
+            return allow
         try:
             try:
                 descriptors = await image_input.prepare()
             except ImageChunkAdmissionError:
-                return ReplyResult(content="")
+                return ReplyResult(content="", admission_denied=True)
             except NativeImageContractError:
                 await image_input.aclose()
                 raise ImageTransportTaskError(INVALID_IMAGE_INPUT_CODE) from None
@@ -330,25 +355,19 @@ class DshChatService:
                     knowledge_limit=frozen.knowledge_limit,
                     capabilities=frozen.capabilities,
                     recall_session=recall_session,
-                    admission=lambda: effect_business_admitted(group_id=message.group_id),
+                    admission=_admitted,
                     knowledge_search=self._knowledge_search,
                     search_web=query_search_web,
                     fetch_page=query_fetch_page,
                 )
 
                 async def admission(_request: AgentCallbackRequest) -> JsonValue:
-                    try:
-                        allow = effect_business_admitted(group_id=message.group_id)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        allow = False
-                    return {"allow": bool(allow)}
+                    return {"allow": _admitted()}
 
                 async def submit_final_response(
                     request: AgentCallbackRequest,
                 ) -> JsonValue:
-                    if not effect_business_admitted(group_id=message.group_id):
+                    if not _admitted():
                         raise ChatSubmissionAdmissionError
                     return _receipt_payload(
                         candidate.submit_final_response(request.data)
@@ -357,7 +376,7 @@ class DshChatService:
                 async def submit_favorability(
                     request: AgentCallbackRequest,
                 ) -> JsonValue:
-                    if not effect_business_admitted(group_id=message.group_id):
+                    if not _admitted():
                         raise ChatSubmissionAdmissionError
                     return _receipt_payload(
                         candidate.submit_favorability(request.data)
@@ -391,7 +410,11 @@ class DshChatService:
                 callbacks.update(query_tools.callbacks())
                 try:
                     result = await host.execute(task, callbacks)
-                except AgentTaskError as exc:
+                except AgentHostError as exc:
+                    # 准入拒绝是最高优先级的正常终止：DSH 只能回报固定任务/
+                    # 回调错误码，因此本地“曾被拒绝”标志优先于错误码分类。
+                    if denied or exc.code == "admission_denied":
+                        return ReplyResult(content="", admission_denied=True)
                     logger.debug(
                         "[KomariChat] DSH 任务失败: trace_id={} code={}",
                         request_trace_id,
@@ -407,8 +430,6 @@ class DshChatService:
                         )
                     elif exc.code == INVALID_IMAGE_INPUT_CODE:
                         transport_error_code = INVALID_IMAGE_INPUT_CODE
-                    elif exc.code == "admission_denied":
-                        return ReplyResult(content="")
                     else:
                         raise
                 else:

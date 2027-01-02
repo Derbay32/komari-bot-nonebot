@@ -377,13 +377,14 @@ async def test_real_dsh_debug_uses_same_preset_without_side_effects(
     assert session.target_fingerprint
 
 
-async def _run_service_until_terminal(
+async def _run_service_until_admission_denied(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     responses: tuple[ToolCallResponse, ...],
     allow_admission_checks: int,
-) -> tuple[AgentTaskError, FakeHindsightMemory, int]:
+) -> tuple[Any, FakeHindsightMemory, int]:
+    """驱动真实 DSH，直到任务进行中的准入撤销终止本次生成。"""
     decisions = {"calls": 0}
 
     def _admission(**_kwargs: object) -> bool:
@@ -411,26 +412,26 @@ async def _run_service_until_terminal(
             favorability_getter=_favorability,
             group_bindings_getter=_group_bindings,
         )
-        with pytest.raises(AgentTaskError) as exc_info:
-            await service.generate(
-                message=_message(0, content="准入提交测试"),
-                recent_messages=[],
-                reply_context=None,
-                recall_session=session,
-                request_trace_id="chat-admission-submit",
-                config=_config(),
-                bot_nickname="小鞠",
-            )
+        result = await service.generate(
+            message=_message(0, content="准入提交测试"),
+            recent_messages=[],
+            reply_context=None,
+            recall_session=session,
+            request_trace_id="chat-admission-submit",
+            config=_config(),
+            bot_nickname="小鞠",
+        )
         request_count = len(server.requests)
     assert memory.retain_calls == []
-    return exc_info.value, memory, request_count
+    return result, memory, request_count
 
 
 async def test_real_submission_admission_revoked_before_first_tool_is_terminal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    error, memory, request_count = await _run_service_until_terminal(
+    """首个工具前撤销：转为准入拒绝终态，不再以上抛任务错误收口。"""
+    result, memory, request_count = await _run_service_until_admission_denied(
         tmp_path,
         monkeypatch,
         responses=(
@@ -439,7 +440,8 @@ async def test_real_submission_admission_revoked_before_first_tool_is_terminal(
         allow_admission_checks=3,
     )
 
-    assert error.code == "callback_failed"
+    assert result.admission_denied is True
+    assert result.content == ""
     assert len(memory.recall_calls) == 1
     assert request_count == 1
 
@@ -448,7 +450,8 @@ async def test_real_submission_admission_revoked_between_tools_is_terminal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    error, memory, request_count = await _run_service_until_terminal(
+    """两次工具之间撤销：同样转为准入拒绝终态且不再提交。"""
+    result, memory, request_count = await _run_service_until_admission_denied(
         tmp_path,
         monkeypatch,
         responses=(
@@ -461,7 +464,8 @@ async def test_real_submission_admission_revoked_between_tools_is_terminal(
         allow_admission_checks=5,
     )
 
-    assert error.code == "callback_failed"
+    assert result.admission_denied is True
+    assert result.content == ""
     assert len(memory.recall_calls) == 1
     assert request_count == 2
 
@@ -909,7 +913,7 @@ async def test_real_dsh_query_effect_rechecks_group_admission(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Revoked admission at the query callback terminates with no backend effect."""
+    """Revoked admission at the query callback is a silent admission-denied terminal."""
     decisions = {"calls": 0}
 
     def admission(**_kwargs: object) -> bool:
@@ -956,21 +960,21 @@ async def test_real_dsh_query_effect_rechecks_group_admission(
             fetch_available_getter=lambda: False,
             search_web=search_web,
         )
-        with pytest.raises(AgentTaskError) as exc_info:
-            await service.generate(
-                message=_message(0, content="查询准入"),
-                recent_messages=[],
-                reply_context=None,
-                recall_session=session,
-                request_trace_id="chat-query-admission-1",
-                config=_config(),
-                bot_nickname="小鞠",
-                caller_is_superuser=False,
-                image_urls=None,
-            )
+        result = await service.generate(
+            message=_message(0, content="查询准入"),
+            recent_messages=[],
+            reply_context=None,
+            recall_session=session,
+            request_trace_id="chat-query-admission-1",
+            config=_config(),
+            bot_nickname="小鞠",
+            caller_is_superuser=False,
+            image_urls=None,
+        )
         request_count = len(server.requests)
 
-    assert exc_info.value.code == "callback_failed"
+    assert result.admission_denied is True
+    assert result.content == ""
     assert request_count == 1
     assert web_calls == []
     assert len(memory.recall_calls) == 1

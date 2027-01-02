@@ -24,15 +24,14 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from komari_bot.management.management_api import (
     ManagementPrincipal,
     create_bearer_auth_dependency,
-    ensure_management_cors,
 )
 from komari_bot.management.management_audit import (
     hash_management_target,
     management_audit_span,
-    record_management_audit_event,
     require_management_change_reason,
     require_management_request_id,
 )
+from komari_bot.management.management_mounting import mount_management_router
 
 from .domain import GroupRef
 from .storage import (
@@ -41,7 +40,7 @@ from .storage import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from komari_bot.management.management_api import ManagementTokenSource
     from komari_bot.management.management_audit import ManagementAuditRecorder
@@ -174,37 +173,16 @@ def _inspection_payload(inspection: object) -> dict[str, Any]:
     return payload
 
 
-def register_roulette_management_api(
-    app: FastAPI,
+def _create_roulette_management_router(
     *,
-    api_token: ManagementTokenSource,
-    allowed_origins: Sequence[str],
-    observation_getter: Callable[[], object | None] | None = None,
-    session_factory: Callable[[], Any] | None = None,
-    storage_factory: Callable[[Any], Any] | None = None,
-    audit_recorder: ManagementAuditRecorder | None = None,
-) -> None:
-    """Mount the frozen three-route roulette control plane (idempotent)."""
-
-    if getattr(app.state, "komari_roulette_management_api_registered", False):
-        return
-
-    ensure_management_cors(app, allowed_origins)
-    read_auth_dependency = create_bearer_auth_dependency(
-        api_token,
-        detail="未授权访问轮盘接口",
-        required_permission="roulette:read",
-    )
-    manage_auth_dependency = create_bearer_auth_dependency(
-        api_token,
-        detail="没有管理轮盘排行榜的权限",
-        required_permission="roulette:manage",
-    )
-    recorder = audit_recorder or record_management_audit_event
-    resolve_observation = _resolve_observation_getter(observation_getter)
-    resolve_session = _resolve_session_factory(session_factory)
-    resolve_storage = _resolve_storage_factory(storage_factory)
-
+    read_auth_dependency: Callable[..., Awaitable[ManagementPrincipal]],
+    manage_auth_dependency: Callable[..., Awaitable[ManagementPrincipal]],
+    recorder: ManagementAuditRecorder,
+    resolve_observation: Callable[[], object | None],
+    resolve_session: Callable[[], Any],
+    resolve_storage: Callable[[Any], Any],
+) -> APIRouter:
+    """Build the frozen three-route control plane; the mount seam injects audit."""
     router = APIRouter(prefix=API_PREFIX, tags=["komari-roulette"])
 
     @router.get(
@@ -303,10 +281,53 @@ def register_roulette_management_api(
         except Exception as error:
             raise _storage_error(error) from None
 
-    for route in router.routes:
-        app.router.routes.append(route)
-    app.openapi_schema = None
-    app.state.komari_roulette_management_api_registered = True
+    return router
+
+
+def register_roulette_management_api(
+    app: FastAPI,
+    *,
+    api_token: ManagementTokenSource,
+    allowed_origins: Sequence[str],
+    observation_getter: Callable[[], object | None] | None = None,
+    session_factory: Callable[[], Any] | None = None,
+    storage_factory: Callable[[Any], Any] | None = None,
+    audit_recorder: ManagementAuditRecorder | None = None,
+) -> None:
+    """Mount the frozen three-route roulette control plane (idempotent).
+
+    Auth dependencies and the router are built on the first mount only, so a
+    repeated registration does no assembly work at all.
+    """
+    resolve_observation = _resolve_observation_getter(observation_getter)
+    resolve_session = _resolve_session_factory(session_factory)
+    resolve_storage = _resolve_storage_factory(storage_factory)
+
+    def _factory(recorder: ManagementAuditRecorder) -> APIRouter:
+        return _create_roulette_management_router(
+            read_auth_dependency=create_bearer_auth_dependency(
+                api_token,
+                detail="未授权访问轮盘接口",
+                required_permission="roulette:read",
+            ),
+            manage_auth_dependency=create_bearer_auth_dependency(
+                api_token,
+                detail="没有管理轮盘排行榜的权限",
+                required_permission="roulette:manage",
+            ),
+            recorder=recorder,
+            resolve_observation=resolve_observation,
+            resolve_session=resolve_session,
+            resolve_storage=resolve_storage,
+        )
+
+    mount_management_router(
+        app,
+        registration_id="komari-roulette",
+        allowed_origins=allowed_origins,
+        audit_recorder=audit_recorder,
+        router_factory=_factory,
+    )
 
 
 __all__ = [

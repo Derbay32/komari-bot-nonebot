@@ -217,9 +217,10 @@ async def test_real_listener_delivers_accepted_evidence_to_coordinator(
                 clock=FrozenClock(BASE_TIME),
             )
             binding_public = cast("Any", binding)
-            coordinator = binding_public.QQBindingCoordinator(
+            coordinator = binding_public.QQBindingWorkflow(
                 collectors=(collector,),
                 group_resolver=resolve_group,
+                ban_checker=_never_banned,
                 clock=FrozenClock(BASE_TIME),
             )
             await coordinator.start()
@@ -278,6 +279,11 @@ async def test_real_listener_delivers_accepted_evidence_to_coordinator(
 
 async def forbidden_fetcher() -> Mapping[str, object]:
     raise AssertionError("collector used an unbound fallback fetcher")  # noqa: TRY003
+
+
+async def _never_banned(_member_qq: int, _scope: str) -> bool:
+    """装配协调器时的显式封禁权限：谁都没被封禁。"""
+    return False
 
 
 @pytest.mark.asyncio
@@ -381,13 +387,7 @@ async def test_real_character_binding_startup_installs_and_closes_qq_admission(
                     "komari_bot.plugins.character_binding.reply_evidence"
                 )
                 reply_evidence.set_runtime_collectors(())
-                for register_name in (
-                    "register_qq_group_resolver",
-                    "register_qq_initial_bind_claimer",
-                    "register_qq_binding_session_resolver",
-                    "register_qq_ban_checker",
-                ):
-                    getattr(admission, register_name)(None)
+                admission.clear_qq_authority()
 
                 unknown_group = "group-openid-tsk274-lifecycle-unknown"
                 valid_event = make_group_at(

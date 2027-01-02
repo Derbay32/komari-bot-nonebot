@@ -26,6 +26,17 @@ from komari_bot.plugins.group_history_summary.history_tools import (
 BOT_ID = "999"
 
 
+def _resolve_name(
+    *,
+    group_id: str,
+    user_id: str,
+    fallback_nickname: str | None = None,
+) -> str:
+    """确定性群内角色名解析替身（平台拉取被替换时不会被调用）。"""
+    del group_id, user_id
+    return fallback_nickname or "unknown"
+
+
 def _message(
     seq: int,
     *,
@@ -104,6 +115,7 @@ async def test_recent_tool_clamps_count_and_filters_commands_and_bot_replies(
         max_summary_count=200,
         history_min_coverage_ratio=0.8,
         arguments={"count": 2, "include_bot_replies": False},
+        name_resolver=_resolve_name,
     )
 
     assert calls[0]["count"] == 10
@@ -132,6 +144,7 @@ async def test_recent_tool_include_bot_replies_keeps_non_command_bot_messages(
         max_summary_count=200,
         history_min_coverage_ratio=0.8,
         arguments={"count": 10, "include_bot_replies": True},
+        name_resolver=_resolve_name,
     )
 
     assert [message.content for message in result.messages] == ["好的", "机器人闲聊", "普通消息"]
@@ -159,6 +172,7 @@ async def test_user_tool_matches_user_id_and_display_name_with_scan_clamp(
         summary_tool_scan_limit=300,
         history_min_coverage_ratio=0.8,
         arguments={"count": 20, "display_name": "阿明", "scan_limit": 5},
+        name_resolver=_resolve_name,
     )
     by_id = await execute_user_tool(
         bot=cast("Any", SimpleNamespace()),
@@ -170,6 +184,7 @@ async def test_user_tool_matches_user_id_and_display_name_with_scan_clamp(
         summary_tool_scan_limit=300,
         history_min_coverage_ratio=0.8,
         arguments={"count": 20, "user_id": "1002"},
+        name_resolver=_resolve_name,
     )
 
     assert calls[0]["count"] == 20
@@ -189,6 +204,7 @@ async def test_user_tool_matches_user_id_and_display_name_with_scan_clamp(
         summary_tool_scan_limit=300,
         history_min_coverage_ratio=0.8,
         arguments={"count": 20, "display_name": long_name},
+        name_resolver=_resolve_name,
     )
     assert normalized.filters["display_name"] == "x" * 32
 
@@ -216,6 +232,7 @@ async def test_topic_tool_deduplicates_caps_and_normalizes_keywords(
         summary_tool_scan_limit=300,
         history_min_coverage_ratio=0.8,
         arguments={"count": 20, "keywords": keywords, "scan_limit": 300},
+        name_resolver=_resolve_name,
     )
 
     assert calls[0]["count"] == 300
@@ -234,6 +251,7 @@ async def test_topic_tool_deduplicates_caps_and_normalizes_keywords(
         summary_tool_scan_limit=300,
         history_min_coverage_ratio=0.8,
         arguments={"count": 20, "keywords": [long_keyword]},
+        name_resolver=_resolve_name,
     )
     assert long_result.filters["keywords"] == ["y" * 32]
 
@@ -266,7 +284,8 @@ async def test_partial_history_below_threshold_is_rejected(
             max_summary_count=200,
             history_min_coverage_ratio=0.8,
             arguments={"count": 10},
-        )
+        name_resolver=_resolve_name,
+    )
 
 
 @pytest.mark.asyncio
@@ -296,6 +315,7 @@ async def test_allowed_partial_history_keeps_metadata(
         max_summary_count=200,
         history_min_coverage_ratio=0.5,
         arguments={"count": 10},
+        name_resolver=_resolve_name,
     )
 
     assert result.history_fetch is not None
@@ -330,20 +350,14 @@ async def test_fetch_history_window_uses_group_scoped_names_and_admission(
         "komari_bot.plugins.group_history_summary.history_tools.ensure_effect_admitted",
         _admit,
     )
-    monkeypatch.setattr(
-        "komari_bot.plugins.group_history_summary.history_tools.character_binding.get_character_name",
-        _resolve,
-    )
-    monkeypatch.setattr(
-        "komari_bot.plugins.group_history_summary.history_tools.fetch_group_history_messages",
-        _fetch,
-    )
 
     result = await fetch_history_window(
         bot=cast("Any", SimpleNamespace()),
         group_id="123",
         count=10,
         batch_size=50,
+        name_resolver=_resolve,
+        history_fetcher=_fetch,
     )
 
     assert admission_calls == ["123"]

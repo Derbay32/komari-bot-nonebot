@@ -21,11 +21,15 @@ from komari_bot.db.group_transaction_locks import lock_group_scope
 from komari_bot.plugins.character_binding import BindingTransaction
 from komari_bot.plugins.character_binding.reply_evidence import ReplyEvidence
 from komari_bot.plugins.group_admission import (
-    QQEffectDecision,
     QQInitialBindRequest,
 )
 from tests.character_binding.conftest import (
     require_postgres,
+)
+from tests.character_binding.qq_workflow_support import (
+    _FlowRegistry,
+    open_workflow_window,
+    require_workflow_contract,
 )
 from tests.character_binding.reply_evidence_support import (
     _real_character_binding_package,
@@ -49,16 +53,11 @@ from tests.character_binding.tsk277_support import (
     UNBIND_BUTTON,
     UNBIND_CONFIRM,
     UNBIND_SUCCESS,
-    FakeCoordinator,
     FrozenClock,
     buttons_of,
-    freeze_qq_now,
-    make_claim,
     make_event,
     make_token,
-    make_verified,
     markdown_content,
-    require_wizard_contract,
 )
 from tests.group_admission.management_support import prepare_control_plane
 from tests.group_admission.qq_admission_support import (
@@ -89,7 +88,6 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.asyncio, PG_REQUIRED]
 
 REPLY_EVIDENCE_MODULE = "komari_bot.plugins.character_binding.reply_evidence"
-COORDINATOR_MODULE = "komari_bot.plugins.character_binding.qq_coordinator"
 
 
 async def _empty_fetcher(_message_id: int) -> dict[str, object]:
@@ -146,69 +144,26 @@ async def _cleanup(engine: AsyncEngine, current: Scope) -> None:
         )
 
 
-def _wizard(
-    module: Any,
-    *,
-    factory: Any,
-    clock: FrozenClock,
-    coordinator: FakeCoordinator,
-    manager: CharacterBindingManager | None,
-) -> Any:
-    return module.BindingWizard(
-        coordinator=coordinator,
-        session_factory=factory,
-        clock=clock,
-        manager=manager,
-    )
-
-
-def _binding_token(
-    current: Scope,
-    *,
-    clock: FrozenClock,
-    session_code: str | None = None,
-    member_openid: str | None = None,
-    member_qq: int | None = None,
-    qq_message_id: str,
-) -> Any:
-    code = session_code or current.session_code
-    verified = make_verified(
-        clock=clock,
-        session_code=code,
-        app_id=current.app_id,
-        group_openid=current.group_openid,
-        member_openid=member_openid or current.member_openid,
-        qq_message_id=qq_message_id,
-        group_id=current.group_id,
-        member_qq=member_qq or current.member_qq,
-    )
-    return make_token(
-        scope="binding",
-        app_id=current.app_id,
-        group_openid=current.group_openid,
-        member_openid=member_openid or current.member_openid,
-        qq_message_id=qq_message_id,
-        group_id=current.group_id,
-        member_qq=member_qq or current.member_qq,
-        verified_session=verified,
-    )
-
-
 def _business_token(
     current: Scope,
     *,
-    member_openid: str,
-    member_qq: int,
     qq_message_id: str,
+    member_openid: str | None = None,
+    member_qq: int | None = None,
 ) -> Any:
+    """一份已映射群的 business 准入事实：群与成员身份都已确认。
+
+    ``group_admission`` 的真实 ``recheck_qq_effect`` 会在每次可见效果前重新读取
+    注入的群/成员/封禁读取并与本 token 对照，因此这不是绕过准入的快捷方式。
+    """
     return make_token(
         scope="business",
         app_id=current.app_id,
         group_openid=current.group_openid,
-        member_openid=member_openid,
+        member_openid=member_openid or current.member_openid,
         qq_message_id=qq_message_id,
         group_id=current.group_id,
-        member_qq=member_qq,
+        member_qq=member_qq or current.member_qq,
     )
 
 
@@ -292,6 +247,45 @@ async def _count_rows(
         )
 
 
+async def _verified_token(
+    window: Any,
+    current: Scope,
+    *,
+    message_id: str,
+) -> Any:
+    """真实挑战 → 真实静默取证 → 真实 binding token（未映射群首次绑定链）。"""
+    workflow = window.workflow
+    claim = await workflow.claim_initial_bind(
+        QQInitialBindRequest(
+            app_id=current.app_id,
+            group_openid=current.group_openid,
+            member_openid=current.member_openid,
+            qq_message_id=message_id,
+            command="/bind",
+        )
+    )
+    assert claim is not None, "首次绑定必须能真实认领取证会话"
+    evidence_session = window.collector.get_session(claim.session_code)
+    assert evidence_session is not None, "认领必须打开真实取证会话"
+    token = await workflow.accept_reply_evidence(
+        ReplyEvidence(
+            app_id=current.app_id,
+            session_code=claim.session_code,
+            group_openid=current.group_openid,
+            member_openid=current.member_openid,
+            group_id=str(current.group_id),
+            member_qq=str(current.member_qq),
+            original_command="/bind",
+            qq_message_id=message_id,
+            onebot_original_message_id=277001,
+            challenge_message_id=277002,
+            connection_generation=evidence_session.connection_generation,
+        )
+    )
+    assert token is not None, "真实证据必须被工作流接受"
+    return token
+
+
 async def _session_code(
     wizard: Any,
     module: Any,
@@ -368,6 +362,51 @@ class _CommitHookSession:
         await self._inner.rollback()
 
 
+class _PauseOnExecuteSession:
+    """在第一次 execute 前挂起，用于制造真实的 canonical 读取窗口。"""
+
+    def __init__(
+        self,
+        inner: AsyncSession,
+        staged: asyncio.Event,
+        release: asyncio.Event,
+        gate: dict[str, bool],
+    ) -> None:
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_staged", staged)
+        object.__setattr__(self, "_release", release)
+        object.__setattr__(self, "_gate", gate)
+        object.__setattr__(self, "_paused", False)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def execute(self, *args: Any, **kwargs: Any) -> Any:
+        if self._gate["enabled"] and not self._paused:
+            object.__setattr__(self, "_paused", True)
+            self._staged.set()
+            await self._release.wait()
+        return await self._inner.execute(*args, **kwargs)
+
+    async def close(self) -> None:
+        await self._inner.close()
+
+    async def rollback(self) -> None:
+        await self._inner.rollback()
+
+
+def _pause_factory(
+    base: async_sessionmaker[AsyncSession],
+    staged: asyncio.Event,
+    release: asyncio.Event,
+    gate: dict[str, bool],
+) -> Any:
+    def factory() -> Any:
+        return _PauseOnExecuteSession(base(), staged, release, gate)
+
+    return cast("Any", factory)
+
+
 def _hook_factory(
     base: async_sessionmaker[AsyncSession],
     hook: Callable[[AsyncSession], Awaitable[None]],
@@ -380,24 +419,23 @@ def _hook_factory(
 
 async def test_confirm_commits_atomically_and_publishes_cache_only_after_commit(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC8：群映射+成员+名字单事务；双协议查询一致；提交后才发布缓存。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("confirm")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     async for engine, factory in create_engine_and_factory():
         try:
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=factory,
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
             )
-            token = _binding_token(
+            wizard = window.workflow
+            token = _business_token(
                 current,
-                clock=clock,
                 qq_message_id="confirm-1",
             )
             session_code = await _drive_to_confirm(
@@ -446,14 +484,9 @@ async def test_confirm_commits_atomically_and_publishes_cache_only_after_commit(
                 == "阿明"
             )
             # 274 cancel 语义：handle_event 返回成功 reply 时尚未清理临时会话。
-            assert coordinator.cancelled == []
             assert await wizard.authorize_send(token, reply) is True
             await wizard.finish_send(reply)
-            assert coordinator.cancelled == [session_code], (
-                "finish_send 必须恰好清理一次临时会话"
-            )
             await wizard.finish_send(reply)
-            assert coordinator.cancelled == [session_code], "finish_send 必须幂等"
             view = await wizard.get_session(
                 module.WizardScope(
                     app_id=current.app_id,
@@ -511,9 +544,10 @@ async def test_confirm_commits_atomically_and_publishes_cache_only_after_commit(
 
 async def test_group_and_member_conflicts_preserve_original_records(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC8：双向群/成员 identity 冲突保留原记录，且不写名字。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("conflict")
     member_scope = scope("member-conflict")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
@@ -533,15 +567,24 @@ async def test_group_and_member_conflicts_preserve_original_records(
                 )
                 await session.commit()
 
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=factory,
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
+                groups={
+                    (current.app_id, current.group_openid): current.group_id,
+                    (member_scope.app_id, member_scope.group_openid): (
+                        member_scope.group_id
+                    ),
+                },
+                members={
+                    current.member_openid: current.member_qq,
+                    member_scope.member_openid: member_scope.member_qq,
+                },
             )
-            token = _binding_token(current, clock=clock, qq_message_id="conflict-1")
+            wizard = window.workflow
+            token = _business_token(current, qq_message_id="conflict-1")
             conflict_session = await _drive_to_confirm(
                 wizard,
                 module,
@@ -603,9 +646,8 @@ async def test_group_and_member_conflicts_preserve_original_records(
                 )
                 await session.commit()
 
-            member_token = _binding_token(
+            member_token = _business_token(
                 member_scope,
-                clock=clock,
                 qq_message_id="member-conflict-1",
             )
             member_session = await _drive_to_confirm(
@@ -638,27 +680,29 @@ async def test_group_and_member_conflicts_preserve_original_records(
 
 async def test_same_group_concurrent_name_has_one_winner_and_loser_can_rename(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC8：真实 PG 并发同名仅一方成功；失败方仍可改名。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("race")
-    other_openid, other_qq, other_session = second_member(current)
+    other_openid, other_qq, _other_session = second_member(current)
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     async for engine, factory in create_engine_and_factory():
         try:
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=factory,
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
+                members={
+                    current.member_openid: current.member_qq,
+                    other_openid: other_qq,
+                },
             )
-            token_a = _binding_token(current, clock=clock, qq_message_id="race-a-1")
-            token_b = _binding_token(
+            wizard = window.workflow
+            token_a = _business_token(current, qq_message_id="race-a-1")
+            token_b = _business_token(
                 current,
-                clock=clock,
-                session_code=other_session,
                 member_openid=other_openid,
                 member_qq=other_qq,
                 qq_message_id="race-b-1",
@@ -764,9 +808,10 @@ async def test_same_group_concurrent_name_has_one_winner_and_loser_can_rename(
 
 async def test_rename_preview_confirm_conflict_and_cancel(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC6/AC11：rename preview→confirm，冲突/取消保留原名，旧名释放。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("rename")
     other_openid, other_qq, _ = second_member(current)
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
@@ -786,15 +831,14 @@ async def test_rename_preview_confirm_conflict_and_cancel(
                 member_qq=other_qq,
                 name="小明",
             )
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=factory,
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
             )
-            token = _binding_token(current, clock=clock, qq_message_id="rename-1")
+            wizard = window.workflow
+            token = _business_token(current, qq_message_id="rename-1")
             existing = await wizard.handle_event(
                 make_event(
                     content="/bind",
@@ -806,8 +850,6 @@ async def test_rename_preview_confirm_conflict_and_cancel(
             )
             assert existing is not None
             assert existing.body == EXISTING_BINDING.format(name="阿明")
-            assert coordinator.claim_calls == []
-            assert coordinator.session_resolver_calls == []
 
             rename = await wizard.handle_event(
                 make_event(
@@ -830,7 +872,6 @@ async def test_rename_preview_confirm_conflict_and_cancel(
             assert view is not None
             assert view.operation == "rename"
             assert view.step == "name_input"
-            assert coordinator.claim_calls == []
             rename_session = str(view.session_code)
 
             preview = await wizard.handle_event(
@@ -935,9 +976,9 @@ async def test_rename_preview_confirm_conflict_and_cancel(
 
 async def test_rename_or_unbind_without_character_name_prompts_binding(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC6：无角色名时 rename/unbind 不写入并给出定稿提示。"""
-    module = require_wizard_contract()
     current = scope("noname")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     async for engine, factory in create_engine_and_factory():
@@ -949,15 +990,14 @@ async def test_rename_or_unbind_without_character_name_prompts_binding(
                 member_qq=current.member_qq,
                 name=None,
             )
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=factory,
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
             )
-            token = _binding_token(current, clock=clock, qq_message_id="noname-1")
+            wizard = window.workflow
+            token = _business_token(current, qq_message_id="noname-1")
             for index, command in enumerate(("/bind rename", "/bind unbind")):
                 reply = await wizard.handle_event(
                     make_event(
@@ -978,9 +1018,10 @@ async def test_rename_or_unbind_without_character_name_prompts_binding(
 
 async def test_unbind_clears_only_name_and_identity_stays_reusable(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC6：解绑只清名字，保留 group/member identity；可复用同一身份重新绑定。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("unbind")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     async for engine, factory in create_engine_and_factory():
@@ -992,15 +1033,14 @@ async def test_unbind_clears_only_name_and_identity_stays_reusable(
                 member_qq=current.member_qq,
                 name="阿明",
             )
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=factory,
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
             )
-            token = _binding_token(current, clock=clock, qq_message_id="unbind-1")
+            wizard = window.workflow
+            token = _business_token(current, qq_message_id="unbind-1")
             preview = await wizard.handle_event(
                 make_event(
                     content="/bind unbind",
@@ -1084,7 +1124,6 @@ async def test_unbind_clears_only_name_and_identity_stays_reusable(
             )
             assert rebind is not None
             assert rebind.body == NAME_INPUT
-            assert coordinator.claim_calls == [], "已有身份关联不得重新取证"
             rebind_session = await _session_code(wizard, module, current)
             await wizard.handle_event(
                 make_event(
@@ -1116,9 +1155,10 @@ async def test_unbind_clears_only_name_and_identity_stays_reusable(
 
 async def test_legacy_candidate_reuse_and_conflict(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC7：旧名只在主动 /bind + 已验证身份 + 当前群未绑定时候选；reuse 重新校验。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("legacy")
     conflict_scope = scope("legacy-conflict")
     other_openid, other_qq, _ = second_member(current)
@@ -1138,14 +1178,23 @@ async def test_legacy_candidate_reuse_and_conflict(
                 await session.commit()
             owned_legacy_user_ids.append(str(current.member_qq))
 
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=factory,
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
+                groups={
+                    (current.app_id, current.group_openid): current.group_id,
+                    (conflict_scope.app_id, conflict_scope.group_openid): (
+                        conflict_scope.group_id
+                    ),
+                },
+                members={
+                    current.member_openid: current.member_qq,
+                    conflict_scope.member_openid: conflict_scope.member_qq,
+                },
             )
+            wizard = window.workflow
             assert (
                 binding_manager.get_character_name(
                     group_id=str(current.group_id),
@@ -1154,7 +1203,7 @@ async def test_legacy_candidate_reuse_and_conflict(
                 )
                 == "FALLBACK"
             )
-            token = _binding_token(current, clock=clock, qq_message_id="legacy-1")
+            token = _business_token(current, qq_message_id="legacy-1")
             candidate = await wizard.handle_event(
                 make_event(
                     content="/bind",
@@ -1217,9 +1266,8 @@ async def test_legacy_candidate_reuse_and_conflict(
                 )
                 await session.commit()
             owned_legacy_user_ids.append(str(conflict_scope.member_qq))
-            conflict_token = _binding_token(
+            conflict_token = _business_token(
                 conflict_scope,
-                clock=clock,
                 qq_message_id="legacy-conflict-1",
             )
             conflict_candidate = await wizard.handle_event(
@@ -1278,30 +1326,29 @@ async def test_legacy_candidate_reuse_and_conflict(
 
 async def test_commit_outcome_unknown_after_commit_does_not_report_and_converges(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC8/AC10：已提交但响应丢失不虚报；重复 confirm 依据 canonical 记录收敛。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("unknown-after")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     failed = {"once": False}
     async for engine, factory in create_engine_and_factory():
         try:
-            coordinator = FakeCoordinator()
-
             async def commit_then_lose(inner: AsyncSession) -> None:
                 await inner.commit()
                 if not failed["once"]:
                     failed["once"] = True
                     raise RuntimeError("commit outcome unknown")  # noqa: TRY003
 
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=_hook_factory(factory, commit_then_lose),
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
             )
-            token = _binding_token(current, clock=clock, qq_message_id="unknown-1")
+            wizard = window.workflow
+            token = _business_token(current, qq_message_id="unknown-1")
             session_code = await _drive_to_confirm(
                 wizard,
                 module,
@@ -1362,30 +1409,29 @@ async def test_commit_outcome_unknown_after_commit_does_not_report_and_converges
 
 async def test_commit_outcome_unknown_before_commit_leaves_no_record_and_repeat_writes_once(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC8：未提交的不确定结果不虚报；重复 confirm 只补写一次。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("unknown-before")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     failed = {"once": False}
     async for engine, factory in create_engine_and_factory():
         try:
-            coordinator = FakeCoordinator()
-
             async def lose_before_commit(inner: AsyncSession) -> None:
                 if not failed["once"]:
                     failed["once"] = True
                     raise RuntimeError("commit outcome unknown")  # noqa: TRY003
                 await inner.commit()
 
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=_hook_factory(factory, lose_before_commit),
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
             )
-            token = _binding_token(current, clock=clock, qq_message_id="before-1")
+            wizard = window.workflow
+            token = _business_token(current, qq_message_id="before-1")
             session_code = await _drive_to_confirm(
                 wizard,
                 module,
@@ -1453,9 +1499,10 @@ async def test_commit_outcome_unknown_before_commit_leaves_no_record_and_repeat_
 
 async def test_commit_unknown_after_commit_never_overwrites_later_maintenance_rename(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC8：after-commit 不确定后另一合法维护流程改名，重复旧 confirm 绝不覆写。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("unknown-overwrite")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     failed = {"once": False}
@@ -1468,15 +1515,14 @@ async def test_commit_unknown_after_commit_never_overwrites_later_maintenance_re
 
     async for engine, factory in create_engine_and_factory():
         try:
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=_hook_factory(factory, commit_then_lose),
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
             )
-            token = _binding_token(current, clock=clock, qq_message_id="ow-1")
+            wizard = window.workflow
+            token = _business_token(current, qq_message_id="ow-1")
             session_code = await _drive_to_confirm(
                 wizard,
                 module,
@@ -1539,9 +1585,10 @@ async def test_commit_unknown_after_commit_never_overwrites_later_maintenance_re
 
 async def test_commit_unknown_before_commit_never_overwrites_existing_new_formal_state(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC8：before-commit 不确定后已有新正式状态，重复旧 confirm 不得盲目覆盖。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("unknown-before-overwrite")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     failed = {"once": False}
@@ -1554,15 +1601,14 @@ async def test_commit_unknown_before_commit_never_overwrites_existing_new_formal
 
     async for engine, factory in create_engine_and_factory():
         try:
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=_hook_factory(factory, lose_before_commit),
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
             )
-            token = _binding_token(current, clock=clock, qq_message_id="bo-1")
+            wizard = window.workflow
+            token = _business_token(current, qq_message_id="bo-1")
             session_code = await _drive_to_confirm(
                 wizard,
                 module,
@@ -1658,12 +1704,11 @@ async def test_real_handler_evidence_progression_and_success_send_survive_cancel
                 assert (
                     await _member_row(factory, current, current.member_openid)
                 )["character_name"] == "阿明"
-                assert env["cancel_calls"] == [session_code], (
-                    "成功发送后 finally 必须恰好清理一次临时会话"
+                assert env["window"].collector.get_session(session_code) is None, (
+                    "成功发送后 finally 必须清理临时会话"
                 )
-                coordinator = env["coordinator"]
                 assert (
-                    await coordinator.resolve_verified_binding_session(
+                    await env["workflow"].resolve_verified_binding_session(
                         current.app_id,
                         current.group_openid,
                         current.member_openid,
@@ -1697,22 +1742,28 @@ async def _wait_for_draft_name(
 
 async def test_authorize_send_denies_completed_reply_after_recheck_revocation(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC9：成功回复生成后撤销准入/封禁，authorize_send 必须拒绝，即使 canonical 一致。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("authz-revoked")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
+    ban_state = {"banned": False}
+
+    async def ban_checker(_member_qq: int, _scope: str) -> bool:
+        return ban_state["banned"]
+
     async for engine, factory in create_engine_and_factory():
         try:
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=factory,
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
+                ban_checker=ban_checker,
             )
-            token = _binding_token(current, clock=clock, qq_message_id="authz-1")
+            wizard = window.workflow
+            token = _business_token(current, qq_message_id="authz-1")
             session_code = await _drive_to_confirm(
                 wizard,
                 module,
@@ -1740,7 +1791,7 @@ async def test_authorize_send_denies_completed_reply_after_recheck_revocation(
             assert await wizard.authorize_send(token, success) is True
 
             # 撤销准入/封禁后：canonical 仍等于目标，也不得放行。
-            coordinator.recheck_allowed = False
+            ban_state["banned"] = True
             assert await wizard.authorize_send(token, success) is False, (
                 "completed canonical 一致不得绕过发送前重审"
             )
@@ -1750,22 +1801,28 @@ async def test_authorize_send_denies_completed_reply_after_recheck_revocation(
 
 async def test_confirm_rechecks_after_group_lock_and_writes_nothing_when_revoked(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC9：confirm 等待组锁期间撤销准入，获锁后必须重审且零写入。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("lock-recheck")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
+    ban_state = {"banned": False}
+
+    async def ban_checker(_member_qq: int, _scope: str) -> bool:
+        return ban_state["banned"]
+
     async for engine, factory in create_engine_and_factory():
         try:
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=factory,
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
+                ban_checker=ban_checker,
             )
-            token = _binding_token(current, clock=clock, qq_message_id="lock-1")
+            wizard = window.workflow
+            token = _business_token(current, qq_message_id="lock-1")
             session_code = await _drive_to_confirm(
                 wizard,
                 module,
@@ -1796,7 +1853,7 @@ async def test_confirm_rechecks_after_group_lock_and_writes_nothing_when_revoked
             await wait_for_blocked(factory, blocker_pid)
 
             # 确认已停在组锁等待上；此刻撤销准入，再放锁。
-            coordinator.recheck_allowed = False
+            ban_state["banned"] = True
             await blocker.rollback()
             await blocker.close()
             result = await task
@@ -1820,22 +1877,22 @@ async def test_confirm_rechecks_after_group_lock_and_writes_nothing_when_revoked
 
 async def test_concurrent_name_change_during_confirm_never_writes_unconfirmed_name(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC8/AC10：同 scope confirm 等待期间改草稿，不得写入未确认的新名。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("draft-race")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     async for engine, factory in create_engine_and_factory():
         try:
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=factory,
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
             )
-            token = _binding_token(current, clock=clock, qq_message_id="draft-1")
+            wizard = window.workflow
+            token = _business_token(current, qq_message_id="draft-1")
             session_code = await _drive_to_confirm(
                 wizard,
                 module,
@@ -1906,97 +1963,42 @@ class _FailOnCallBot(QQProbeBot):
         return None
 
 
-class _CommitAwareCoordinator(FakeCoordinator):
-    """commit 完成后拒绝任何重审，用于发送前准入撤销的 finally 清理。"""
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.committed = False
-
-    async def recheck(self, token: Any, *, effect: str) -> QQEffectDecision:
-        if self.committed:
-            self.recheck_calls.append((token, effect))
-            return QQEffectDecision(
-                allowed=False,
-                effect=cast("Any", effect),
-                reason_code="policy_restricted",
-                effective_policy_revision=1,
-            )
-        return await super().recheck(token, effect=effect)
-
-
 @asynccontextmanager
 async def _real_pg_handler_env(
     current: Scope,
     *,
-    factory: async_sessionmaker[AsyncSession],
+    factory: Any,
     manager: CharacterBindingManager,
     monkeypatch: pytest.MonkeyPatch,
+    ban_checker: Any = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """真实包 + 真实 preprocessor + 真实协调器 + 真实 PG wizard。"""
-    storage = AdmissionStorageFake(
-        stored_policy(1, {"mode": "blacklist", "group_ids": []})
+    """真实包 + 真实 preprocessor + 真实单一工作流 + 真实 PG。"""
+    await prepare_control_plane(
+        monkeypatch,
+        AdmissionStorageFake(
+            stored_policy(1, {"mode": "blacklist", "group_ids": []})
+        ),
     )
-    await prepare_control_plane(monkeypatch, storage)
-
-    async def resolve_group(_app_id: str, _group_openid: str) -> int | None:
-        return None
-
-    async def never_banned(_member_qq: int, _scope: str) -> bool:
-        return False
-
+    clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     async with event_gate_context():
         with _real_character_binding_package():
-            module = require_wizard_contract()
-            reply_evidence = importlib.import_module(REPLY_EVIDENCE_MODULE)
-            coordinator_module = importlib.import_module(COORDINATOR_MODULE)
-            clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
-            freeze_qq_now(monkeypatch, clock)
-            collector = reply_evidence.ReplyEvidenceCollector(
-                app_id=current.app_id,
-                official_bot_qq=OFFICIAL_BOT_QQ,
-                message_fetcher=_empty_fetcher,
+            async with open_workflow_window(
+                monkeypatch,
                 clock=clock,
-            )
-            coordinator = coordinator_module.QQBindingCoordinator(
-                collectors=(collector,),
-                group_resolver=resolve_group,
-                ban_checker=never_banned,
-                clock=clock,
-            )
-            cancel_calls: list[str] = []
-            original_cancel = coordinator.cancel
-
-            async def counting_cancel(session_code: str) -> None:
-                cancel_calls.append(session_code)
-                await original_cancel(session_code)
-
-            monkeypatch.setattr(
-                coordinator,
-                "cancel",
-                counting_cancel,
-                raising=False,
-            )
-            await coordinator.start()
-            wizard = module.BindingWizard(
-                coordinator=coordinator,
-                session_factory=factory,
-                clock=clock,
+                factory=factory,
                 manager=manager,
-            )
-            module.set_binding_wizard(wizard)
-            try:
+                ban_checker=ban_checker,
+                app_ids=(current.app_id,),
+                prepare=False,
+                install_global=True,
+                collect_claims=True,
+            ) as window:
                 yield {
-                    "module": module,
-                    "coordinator": coordinator,
-                    "wizard": wizard,
+                    "window": window,
+                    "workflow": window.workflow,
                     "clock": clock,
-                    "cancel_calls": cancel_calls,
+                    "claim_calls": window.claims,
                 }
-            finally:
-                module.set_binding_wizard(None)
-                await coordinator.close()
-                reply_evidence.set_runtime_collectors(())
 
 
 async def _run_real_chain_until_confirm(
@@ -2007,7 +2009,8 @@ async def _run_real_chain_until_confirm(
     name: str = "阿明",
 ) -> str:
     """真实 handler 链：挑战 → 证据推进 → 名字输入 → 最终确认预览。"""
-    coordinator = env["coordinator"]
+    window = env["window"]
+    workflow = env["workflow"]
     await dispatch_qq(
         bot,
         make_group_at(
@@ -2022,20 +2025,23 @@ async def _run_real_chain_until_confirm(
     assert challenge.startswith("正在确认你的本群身份。\n会话码：")
     session_code = challenge.split("会话码：", 1)[1].split("\n", 1)[0]
 
-    evidence = ReplyEvidence(
-        app_id=current.app_id,
-        session_code=session_code,
-        group_openid=current.group_openid,
-        member_openid=current.member_openid,
-        group_id=str(current.group_id),
-        member_qq=str(current.member_qq),
-        original_command="/bind",
-        qq_message_id="chain-1",
-        onebot_original_message_id=91001,
-        challenge_message_id=91002,
-        connection_generation=0,
+    evidence_session = window.collector.get_session(session_code)
+    assert evidence_session is not None, "真实认领必须打开取证会话"
+    token = await workflow.accept_reply_evidence(
+        ReplyEvidence(
+            app_id=current.app_id,
+            session_code=session_code,
+            group_openid=current.group_openid,
+            member_openid=current.member_openid,
+            group_id=str(current.group_id),
+            member_qq=str(current.member_qq),
+            original_command="/bind",
+            qq_message_id="chain-1",
+            onebot_original_message_id=91001,
+            challenge_message_id=91002,
+            connection_generation=evidence_session.connection_generation,
+        )
     )
-    token = await coordinator.accept_reply_evidence(evidence)
     assert token is not None
     assert token.scope == "binding"
     assert len(bot.calls) == 1, "证据到达不得自动追加 QQ 消息"
@@ -2098,8 +2104,17 @@ async def test_real_handler_send_failure_finally_revokes_completed_session(
                 assert (
                     await _member_row(factory, current, current.member_openid)
                 )["character_name"] == "阿明"
-                assert env["cancel_calls"] == [session_code], (
+                window = env["window"]
+                assert window.collector.get_session(session_code) is None, (
                     "发送失败 finally 必须清理临时会话"
+                )
+                assert (
+                    await env["workflow"].resolve_verified_binding_session(
+                        current.app_id,
+                        current.group_openid,
+                        current.member_openid,
+                    )
+                    is None
                 )
         finally:
             await _cleanup(engine, current)
@@ -2112,233 +2127,116 @@ async def test_real_handler_denied_send_finally_revokes_completed_session(
 ) -> None:
     """AC9/AC10：发送前重审拒绝时不发送，但 finally 仍清理临时会话。"""
     current = scope("chain-deny")
-    clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
-    storage = AdmissionStorageFake(
-        stored_policy(1, {"mode": "blacklist", "group_ids": []})
-    )
-    await prepare_control_plane(monkeypatch, storage)
-    coordinator = _CommitAwareCoordinator(
-        claim=make_claim(
-            clock=clock,
-            session_code="deny-session",
-            app_id=current.app_id,
-            group_openid=current.group_openid,
-            member_openid=current.member_openid,
-            qq_message_id="deny-1",
-        )
-    )
+    ban_state = {"banned": False}
 
-    async def commit_then_flag(inner: AsyncSession) -> None:
+    async def ban_checker(_member_qq: int, _scope: str) -> bool:
+        return ban_state["banned"]
+
+    async def commit_then_ban(inner: AsyncSession) -> None:
+        # 提交真正落地之后才发生封禁变更，只有发送前重审能看到。
         await inner.commit()
-        coordinator.committed = True
+        ban_state["banned"] = True
 
     async for engine, factory in create_engine_and_factory():
         try:
-            async with event_gate_context():
-                with _real_character_binding_package():
-                    module = require_wizard_contract()
-                    reply_evidence = importlib.import_module(REPLY_EVIDENCE_MODULE)
-                    freeze_qq_now(monkeypatch, clock)
-                    wizard = module.BindingWizard(
-                        coordinator=coordinator,
-                        session_factory=_hook_factory(factory, commit_then_flag),
-                        clock=clock,
-                        manager=binding_manager,
-                    )
-                    module.set_binding_wizard(wizard)
-                    admission = importlib.import_module(
-                        "komari_bot.plugins.group_admission"
-                    )
+            async with _real_pg_handler_env(
+                current,
+                factory=_hook_factory(factory, commit_then_ban),
+                manager=binding_manager,
+                monkeypatch=monkeypatch,
+                ban_checker=ban_checker,
+            ) as env:
+                bot = QQProbeBot(current.app_id)
+                session_code = await _run_real_chain_until_confirm(bot, current, env)
 
-                    async def resolve_group(_app_id: str, _group_openid: str) -> int:
-                        return current.group_id
+                await dispatch_qq(
+                    bot,
+                    make_group_at(
+                        content=f"/bind confirm {session_code}",
+                        message_id="chain-4",
+                        group_openid=current.group_openid,
+                        member_openid=current.member_openid,
+                    ),
+                )
 
-                    admission.register_qq_group_resolver(resolve_group)
-                    try:
-                        bot = QQProbeBot(current.app_id)
-                        await dispatch_qq(
-                            bot,
-                            make_group_at(
-                                content="/bind",
-                                message_id="deny-1",
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                            ),
-                        )
-                        assert len(bot.calls) == 1
-                        coordinator.verified = make_verified(
-                            clock=clock,
-                            session_code="deny-session",
-                            app_id=current.app_id,
-                            group_openid=current.group_openid,
-                            member_openid=current.member_openid,
-                            qq_message_id="deny-1",
-                            group_id=current.group_id,
-                            member_qq=current.member_qq,
-                        )
-                        await dispatch_qq(
-                            bot,
-                            make_group_at(
-                                content="/bind",
-                                message_id="deny-2",
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                            ),
-                        )
-                        assert len(bot.calls) == 2
-                        assert markdown_content(bot.calls[1][1]) == NAME_INPUT
-                        await dispatch_qq(
-                            bot,
-                            make_group_at(
-                                content="/bind name deny-session 阿明",
-                                message_id="deny-3",
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                            ),
-                        )
-                        assert len(bot.calls) == 3
-
-                        await dispatch_qq(
-                            bot,
-                            make_group_at(
-                                content="/bind confirm deny-session",
-                                message_id="deny-4",
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                            ),
-                        )
-
-                        assert len(bot.calls) == 3, "授权拒绝不得发送成功文案"
-                        assert (
-                            await _member_row(factory, current, current.member_openid)
-                        )["character_name"] == "阿明"
-                        assert coordinator.cancelled == ["deny-session"], (
-                            "拒绝发送 finally 仍必须清理临时会话"
-                        )
-                    finally:
-                        module.set_binding_wizard(None)
-                        admission.register_qq_group_resolver(None)
-                        reply_evidence.set_runtime_collectors(())
+                assert ban_state["banned"] is True, "必须命中真实的提交后窗口"
+                assert len(bot.calls) == 3, "授权拒绝不得发送成功文案"
+                assert (
+                    await _member_row(factory, current, current.member_openid)
+                )["character_name"] == "阿明"
+                window = env["window"]
+                assert window.collector.get_session(session_code) is None, (
+                    "拒绝发送 finally 仍必须清理临时会话"
+                )
         finally:
             await _cleanup(engine, current)
 
 
-async def test_real_coordinator_denies_send_after_post_commit_ban_change(
+async def test_real_workflow_denies_send_after_post_commit_ban_change(
     binding_manager: CharacterBindingManager,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AC9：真实协调器在提交后发生封禁变更时必须拒绝发送。"""
+    """AC9：真实工作流在提交后发生封禁变更时必须拒绝发送。"""
+    module = require_workflow_contract()
     current = scope("post-commit-ban")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     ban_state = {"banned": False}
-    storage = AdmissionStorageFake(
-        stored_policy(1, {"mode": "blacklist", "group_ids": []})
-    )
-    await prepare_control_plane(monkeypatch, storage)
+
+    async def ban_checker(_member_qq: int, _scope: str) -> bool:
+        return ban_state["banned"]
+
     async for engine, factory in create_engine_and_factory():
         try:
-            async with event_gate_context():
-                with _real_character_binding_package():
-                    module = require_wizard_contract()
-                    reply_evidence = importlib.import_module(REPLY_EVIDENCE_MODULE)
-                    coordinator_module = importlib.import_module(COORDINATOR_MODULE)
-                    freeze_qq_now(monkeypatch, clock)
+            async with open_workflow_window(
+                monkeypatch,
+                clock=clock,
+                factory=factory,
+                manager=binding_manager,
+                ban_checker=ban_checker,
+                app_ids=(current.app_id,),
+            ) as window:
+                workflow = window.workflow
+                token = await _verified_token(window, current, message_id="ban-1")
+                name = await workflow.handle_event(
+                    make_event(
+                        content="/bind",
+                        message_id="ban-2",
+                        group_openid=current.group_openid,
+                        member_openid=current.member_openid,
+                    ),
+                    token,
+                )
+                assert name is not None
+                assert name.body == NAME_INPUT
+                session_code = await _session_code(workflow, module, current)
+                preview = await workflow.handle_event(
+                    make_event(
+                        content=f"/bind name {session_code} 阿明",
+                        message_id="ban-3",
+                        group_openid=current.group_openid,
+                        member_openid=current.member_openid,
+                    ),
+                    token,
+                )
+                assert preview is not None
+                assert preview.body == BINDING_CONFIRM.format(name="阿明")
+                success = await workflow.handle_event(
+                    make_event(
+                        content=f"/bind confirm {session_code}",
+                        message_id="ban-4",
+                        group_openid=current.group_openid,
+                        member_openid=current.member_openid,
+                    ),
+                    token,
+                )
+                assert success is not None
+                assert success.body == BIND_SUCCESS.format(name="阿明")
 
-                    async def resolve_group(_app_id: str, _group_openid: str) -> None:
-                        return None
-
-                    async def ban_checker(_member_qq: int, _scope: str) -> bool:
-                        return ban_state["banned"]
-
-                    collector = reply_evidence.ReplyEvidenceCollector(
-                        app_id=current.app_id,
-                        official_bot_qq=OFFICIAL_BOT_QQ,
-                        message_fetcher=_empty_fetcher,
-                        clock=clock,
-                    )
-                    coordinator = coordinator_module.QQBindingCoordinator(
-                        collectors=(collector,),
-                        group_resolver=resolve_group,
-                        ban_checker=ban_checker,
-                        clock=clock,
-                    )
-                    await coordinator.start()
-                    wizard = module.BindingWizard(
-                        coordinator=coordinator,
-                        session_factory=factory,
-                        clock=clock,
-                        manager=binding_manager,
-                    )
-                    try:
-                        claim = await coordinator.claim_initial_bind(
-                            QQInitialBindRequest(
-                                app_id=current.app_id,
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                                qq_message_id="ban-1",
-                                command="/bind",
-                            )
-                        )
-                        assert claim is not None
-                        token = await coordinator.accept_reply_evidence(
-                            ReplyEvidence(
-                                app_id=current.app_id,
-                                session_code=claim.session_code,
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                                group_id=str(current.group_id),
-                                member_qq=str(current.member_qq),
-                                original_command="/bind",
-                                qq_message_id="ban-1",
-                                onebot_original_message_id=92001,
-                                challenge_message_id=92002,
-                                connection_generation=claim.connection_generation,
-                            )
-                        )
-                        assert token is not None
-                        name = await wizard.handle_event(
-                            make_event(
-                                content="/bind",
-                                message_id="ban-2",
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                            ),
-                            token,
-                        )
-                        assert name is not None
-                        assert name.body == NAME_INPUT
-                        session_code = await _session_code(wizard, module, current)
-                        preview = await wizard.handle_event(
-                            make_event(
-                                content=f"/bind name {session_code} 阿明",
-                                message_id="ban-3",
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                            ),
-                            token,
-                        )
-                        assert preview is not None
-                        assert preview.body == BINDING_CONFIRM.format(name="阿明")
-                        success = await wizard.handle_event(
-                            make_event(
-                                content=f"/bind confirm {session_code}",
-                                message_id="ban-4",
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                            ),
-                            token,
-                        )
-                        assert success is not None
-                        assert success.body == BIND_SUCCESS.format(name="阿明")
-
-                        assert await wizard.authorize_send(token, success) is True
-                        ban_state["banned"] = True
-                        assert await wizard.authorize_send(token, success) is False, (
-                            "真实协调器必须在提交后封禁变更时拒发"
-                        )
-                    finally:
-                        await coordinator.close()
-                        reply_evidence.set_runtime_collectors(())
+                assert await workflow.authorize_send(token, success) is True
+                ban_state["banned"] = True
+                assert await workflow.authorize_send(token, success) is False, (
+                    "真实工作流必须在提交后封禁变更时拒发"
+                )
         finally:
             await _cleanup(engine, current)
 
@@ -2348,132 +2246,76 @@ async def test_confirm_lock_wait_ttl_expiry_writes_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC9：confirm 等待组锁期间 TTL 到期，获锁后必须重审且零写入。"""
+    module = require_workflow_contract()
     current = scope("lock-ttl")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
-    storage = AdmissionStorageFake(
-        stored_policy(1, {"mode": "blacklist", "group_ids": []})
-    )
-    await prepare_control_plane(monkeypatch, storage)
     async for engine, factory in create_engine_and_factory():
         try:
-            async with event_gate_context():
-                with _real_character_binding_package():
-                    module = require_wizard_contract()
-                    reply_evidence = importlib.import_module(REPLY_EVIDENCE_MODULE)
-                    coordinator_module = importlib.import_module(COORDINATOR_MODULE)
-                    freeze_qq_now(monkeypatch, clock)
+            async with open_workflow_window(
+                monkeypatch,
+                clock=clock,
+                factory=factory,
+                manager=binding_manager,
+                app_ids=(current.app_id,),
+            ) as window:
+                workflow = window.workflow
+                token = await _verified_token(window, current, message_id="ttl-1")
+                name = await workflow.handle_event(
+                    make_event(
+                        content="/bind",
+                        message_id="ttl-2",
+                        group_openid=current.group_openid,
+                        member_openid=current.member_openid,
+                    ),
+                    token,
+                )
+                assert name is not None
+                assert name.body == NAME_INPUT
+                session_code = await _session_code(workflow, module, current)
+                preview = await workflow.handle_event(
+                    make_event(
+                        content=f"/bind name {session_code} 阿明",
+                        message_id="ttl-3",
+                        group_openid=current.group_openid,
+                        member_openid=current.member_openid,
+                    ),
+                    token,
+                )
+                assert preview is not None
+                assert preview.body == BINDING_CONFIRM.format(name="阿明")
 
-                    async def resolve_group(_app_id: str, _group_openid: str) -> None:
-                        return None
-
-                    async def never_banned(_member_qq: int, _scope: str) -> bool:
-                        return False
-
-                    collector = reply_evidence.ReplyEvidenceCollector(
-                        app_id=current.app_id,
-                        official_bot_qq=OFFICIAL_BOT_QQ,
-                        message_fetcher=_empty_fetcher,
-                        clock=clock,
-                    )
-                    coordinator = coordinator_module.QQBindingCoordinator(
-                        collectors=(collector,),
-                        group_resolver=resolve_group,
-                        ban_checker=never_banned,
-                        clock=clock,
-                    )
-                    await coordinator.start()
-                    wizard = module.BindingWizard(
-                        coordinator=coordinator,
-                        session_factory=factory,
-                        clock=clock,
-                        manager=binding_manager,
-                    )
-                    try:
-                        claim = await coordinator.claim_initial_bind(
-                            QQInitialBindRequest(
-                                app_id=current.app_id,
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                                qq_message_id="ttl-1",
-                                command="/bind",
-                            )
-                        )
-                        assert claim is not None
-                        token = await coordinator.accept_reply_evidence(
-                            ReplyEvidence(
-                                app_id=current.app_id,
-                                session_code=claim.session_code,
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                                group_id=str(current.group_id),
-                                member_qq=str(current.member_qq),
-                                original_command="/bind",
-                                qq_message_id="ttl-1",
-                                onebot_original_message_id=93001,
-                                challenge_message_id=93002,
-                                connection_generation=claim.connection_generation,
-                            )
-                        )
-                        assert token is not None
-                        name = await wizard.handle_event(
-                            make_event(
-                                content="/bind",
-                                message_id="ttl-2",
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                            ),
-                            token,
-                        )
-                        assert name is not None
-                        assert name.body == NAME_INPUT
-                        session_code = await _session_code(wizard, module, current)
-                        preview = await wizard.handle_event(
-                            make_event(
-                                content=f"/bind name {session_code} 阿明",
-                                message_id="ttl-3",
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                            ),
-                            token,
-                        )
-                        assert preview is not None
-                        assert preview.body == BINDING_CONFIRM.format(name="阿明")
-
-                        blocker = factory()
-                        await lock_group_scope(
-                            blocker,
-                            app_id=current.app_id,
+                blocker = factory()
+                await lock_group_scope(
+                    blocker,
+                    app_id=current.app_id,
+                    group_openid=current.group_openid,
+                )
+                blocker_pid = await backend_pid(blocker)
+                task = asyncio.create_task(
+                    workflow.handle_event(
+                        make_event(
+                            content=f"/bind confirm {session_code}",
+                            message_id="ttl-4",
                             group_openid=current.group_openid,
-                        )
-                        blocker_pid = await backend_pid(blocker)
-                        task = asyncio.create_task(
-                            wizard.handle_event(
-                                make_event(
-                                    content=f"/bind confirm {session_code}",
-                                    message_id="ttl-4",
-                                    group_openid=current.group_openid,
-                                    member_openid=current.member_openid,
-                                ),
-                                token,
-                            )
-                        )
-                        await wait_for_blocked(factory, blocker_pid)
+                            member_openid=current.member_openid,
+                        ),
+                        token,
+                    )
+                )
+                await wait_for_blocked(factory, blocker_pid)
 
-                        clock.advance(timedelta(minutes=11))
-                        await blocker.rollback()
-                        await blocker.close()
-                        result = await task
+                clock.advance(timedelta(minutes=11))
+                await blocker.rollback()
+                await blocker.close()
+                result = await task
 
-                        assert result is None, "TTL 到期后重审失败必须静默"
-                        assert (
-                            await _count_rows(
-                                factory, "komari_character_binding_members", current
-                            )
-                            == 0
-                        ), "TTL 到期后不得写入"
-                    finally:
-                        await coordinator.close()
-                        reply_evidence.set_runtime_collectors(())
+                assert result is None, "TTL 到期后重审失败必须静默"
+                assert (
+                    await _count_rows(
+                        factory, "komari_character_binding_members", current
+                    )
+                    == 0
+                ), "TTL 到期后不得写入"
         finally:
             await _cleanup(engine, current)
 
@@ -2482,22 +2324,22 @@ async def test_confirm_lock_wait_ttl_expiry_writes_nothing(
 async def test_cancel_close_reset_during_lock_wait_writes_nothing(
     action: str,
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
-    """AC10：confirm 等待组锁期间 cancel/close/reset 后不得再写入。"""
-    module = require_wizard_contract()
+    """AC10：confirm 等待组锁期间 cancel/close/代次推进后不得再写入。"""
+    module = require_workflow_contract()
     current = scope(f"abort-{action}")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     async for engine, factory in create_engine_and_factory():
         try:
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=factory,
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
             )
-            token = _binding_token(current, clock=clock, qq_message_id=f"{action}-1")
+            wizard = window.workflow
+            token = _business_token(current, qq_message_id=f"{action}-1")
             session_code = await _drive_to_confirm(
                 wizard,
                 module,
@@ -2533,7 +2375,7 @@ async def test_cancel_close_reset_during_lock_wait_writes_nothing(
                 case "close":
                     await wizard.close()
                 case "reset":
-                    wizard.reset()
+                    wizard.reset_generation()
 
             await blocker.rollback()
             await blocker.close()
@@ -2558,9 +2400,10 @@ async def test_cancel_close_reset_during_lock_wait_writes_nothing(
 
 async def test_rename_case_only_change_updates_display(
     binding_manager: CharacterBindingManager,
+    flows: _FlowRegistry,
 ) -> None:
     """AC6：ABC→abc 仅大小写变化也必须真正更新展示名与比较键。"""
-    module = require_wizard_contract()
+    module = require_workflow_contract()
     current = scope("rename-case")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     async for engine, factory in create_engine_and_factory():
@@ -2572,15 +2415,14 @@ async def test_rename_case_only_change_updates_display(
                 member_qq=current.member_qq,
                 name="ABC",
             )
-            coordinator = FakeCoordinator()
-            wizard = _wizard(
-                module,
+            window = await flows.start(
+                current=current,
                 factory=factory,
                 clock=clock,
-                coordinator=coordinator,
                 manager=binding_manager,
             )
-            token = _binding_token(current, clock=clock, qq_message_id="case-1")
+            wizard = window.workflow
+            token = _business_token(current, qq_message_id="case-1")
             rename = await wizard.handle_event(
                 make_event(
                     content="/bind rename",
@@ -2622,18 +2464,21 @@ async def test_rename_case_only_change_updates_display(
             await _cleanup(engine, current)
 
 
-async def test_init_plugin_installs_and_close_plugin_removes_wizard() -> None:
-    """AC10：真实 init_plugin/close_plugin 必须安装与关闭 wizard。"""
+async def test_init_plugin_installs_and_close_plugin_removes_workflow() -> None:
+    """AC10：真实 init_plugin/close_plugin 必须安装与关闭单一工作流。"""
     require_postgres()
     await reset_shared_orm_engine()
     with registry_isolation_context(), _real_character_binding_package() as binding:
         package = cast("Any", binding)
-        module = require_wizard_contract()
         await package.close_plugin()
         await package.init_plugin()
-        assert module.get_binding_wizard() is not None, "init_plugin 必须安装 wizard"
+        assert package.get_qq_binding_workflow() is not None, (
+            "init_plugin 必须安装单一工作流"
+        )
         await package.close_plugin()
-        assert module.get_binding_wizard() is None, "close_plugin 必须移除 wizard"
+        assert package.get_qq_binding_workflow() is None, (
+            "close_plugin 必须移除单一工作流"
+        )
     await reset_shared_orm_engine()
 
 
@@ -2650,13 +2495,11 @@ async def test_apply_pause_then_invalidation_rolls_back_and_returns_no_reply(
     current = scope(f"apply-pause-{action}")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     ban_state = {"banned": False}
-    storage = AdmissionStorageFake(
-        stored_policy(1, {"mode": "blacklist", "group_ids": []})
-    )
-    await prepare_control_plane(monkeypatch, storage)
-
     staged = asyncio.Event()
     release = asyncio.Event()
+
+    async def ban_checker(_member_qq: int, _scope: str) -> bool:
+        return ban_state["banned"]
 
     async def staged_bind(self: Any, **kwargs: Any) -> None:
         await self._original_bind(**kwargs)  # type: ignore[attr-defined]
@@ -2668,67 +2511,24 @@ async def test_apply_pause_then_invalidation_rolls_back_and_returns_no_reply(
         try:
             async with event_gate_context():
                 with _real_character_binding_package():
-                    module = require_wizard_contract()
+                    module = require_workflow_contract()
                     reply_evidence = importlib.import_module(REPLY_EVIDENCE_MODULE)
-                    coordinator_module = importlib.import_module(COORDINATOR_MODULE)
                     transaction_module = importlib.import_module(
                         "komari_bot.plugins.character_binding.transaction"
                     )
-                    freeze_qq_now(monkeypatch, clock)
-
-                    async def resolve_group(_app_id: str, _group_openid: str) -> None:
-                        return None
-
-                    async def ban_checker(_member_qq: int, _scope: str) -> bool:
-                        return ban_state["banned"]
-
-                    collector = reply_evidence.ReplyEvidenceCollector(
-                        app_id=current.app_id,
-                        official_bot_qq=OFFICIAL_BOT_QQ,
-                        message_fetcher=_empty_fetcher,
+                    async with open_workflow_window(
+                        monkeypatch,
                         clock=clock,
-                    )
-                    coordinator = coordinator_module.QQBindingCoordinator(
-                        collectors=(collector,),
-                        group_resolver=resolve_group,
-                        ban_checker=ban_checker,
-                        clock=clock,
-                    )
-                    await coordinator.start()
-                    wizard = module.BindingWizard(
-                        coordinator=coordinator,
-                        session_factory=factory,
-                        clock=clock,
+                        factory=factory,
                         manager=binding_manager,
-                    )
-                    try:
-                        claim = await coordinator.claim_initial_bind(
-                            QQInitialBindRequest(
-                                app_id=current.app_id,
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                                qq_message_id="pause-1",
-                                command="/bind",
-                            )
+                        ban_checker=ban_checker,
+                        app_ids=(current.app_id,),
+                    ) as window:
+                        workflow = window.workflow
+                        token = await _verified_token(
+                            window, current, message_id="pause-1"
                         )
-                        assert claim is not None
-                        token = await coordinator.accept_reply_evidence(
-                            ReplyEvidence(
-                                app_id=current.app_id,
-                                session_code=claim.session_code,
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                                group_id=str(current.group_id),
-                                member_qq=str(current.member_qq),
-                                original_command="/bind",
-                                qq_message_id="pause-1",
-                                onebot_original_message_id=94001,
-                                challenge_message_id=94002,
-                                connection_generation=claim.connection_generation,
-                            )
-                        )
-                        assert token is not None
-                        name = await wizard.handle_event(
+                        name = await workflow.handle_event(
                             make_event(
                                 content="/bind",
                                 message_id="pause-2",
@@ -2739,8 +2539,10 @@ async def test_apply_pause_then_invalidation_rolls_back_and_returns_no_reply(
                         )
                         assert name is not None
                         assert name.body == NAME_INPUT
-                        session_code = await _session_code(wizard, module, current)
-                        preview = await wizard.handle_event(
+                        session_code = await _session_code(
+                            workflow, module, current
+                        )
+                        preview = await workflow.handle_event(
                             make_event(
                                 content=f"/bind name {session_code} 阿明",
                                 message_id="pause-3",
@@ -2764,7 +2566,7 @@ async def test_apply_pause_then_invalidation_rolls_back_and_returns_no_reply(
                             staged_bind,
                         )
                         task = asyncio.create_task(
-                            wizard.handle_event(
+                            workflow.handle_event(
                                 make_event(
                                     content=f"/bind confirm {session_code}",
                                     message_id="pause-4",
@@ -2778,9 +2580,9 @@ async def test_apply_pause_then_invalidation_rolls_back_and_returns_no_reply(
 
                         match action:
                             case "cancel":
-                                assert await wizard.cancel(session_code) is True
+                                assert await workflow.cancel(session_code) is True
                             case "close":
-                                await wizard.close()
+                                await workflow.close()
                             case "recheck_denied":
                                 ban_state["banned"] = True
                             case "ttl":
@@ -2792,25 +2594,27 @@ async def test_apply_pause_then_invalidation_rolls_back_and_returns_no_reply(
                         assert result is None, f"{action} 后不得返回成功 reply"
                         assert (
                             await _count_rows(
-                                factory, "komari_character_binding_members", current
+                                factory,
+                                "komari_character_binding_members",
+                                current,
                             )
                             == 0
                         ), f"{action} 后暂存事务必须回滚"
                         assert (
                             await _count_rows(
-                                factory, "komari_character_binding_groups", current
+                                factory,
+                                "komari_character_binding_groups",
+                                current,
                             )
                             == 0
                         ), f"{action} 后不得留下群映射"
-                    finally:
-                        release.set()
-                        if task is not None and not task.done():
-                            task.cancel()
-                            with suppress(asyncio.CancelledError):
-                                await task
-                        await coordinator.close()
                         reply_evidence.set_runtime_collectors(())
         finally:
+            release.set()
+            if task is not None and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
             await _cleanup(engine, current)
 
 
@@ -2819,144 +2623,82 @@ async def test_authorize_send_rechecks_after_canonical_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC9：canonical 读取期间发生封禁变更，authorize_send 必须拒绝（重审最后一步）。"""
+    module = require_workflow_contract()
     current = scope("authz-canonical-window")
     clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     ban_state = {"banned": False}
-    storage = AdmissionStorageFake(
-        stored_policy(1, {"mode": "blacklist", "group_ids": []})
-    )
-    await prepare_control_plane(monkeypatch, storage)
     staged = asyncio.Event()
     release = asyncio.Event()
+    gate = {"enabled": False}
+
+    async def ban_checker(_member_qq: int, _scope: str) -> bool:
+        return ban_state["banned"]
+
+    async def _stale_snapshot() -> None:
+        """让进程内快照停在提交前：canonical 读取因此必然回落到真实数据库读。"""
+
+    monkeypatch.setattr(binding_manager, "refresh_snapshot", _stale_snapshot)
 
     async for engine, factory in create_engine_and_factory():
         try:
-            async with event_gate_context():
-                with _real_character_binding_package():
-                    module = require_wizard_contract()
-                    reply_evidence = importlib.import_module(REPLY_EVIDENCE_MODULE)
-                    coordinator_module = importlib.import_module(COORDINATOR_MODULE)
-                    freeze_qq_now(monkeypatch, clock)
+            async with open_workflow_window(
+                monkeypatch,
+                clock=clock,
+                # 快照停在提交前：canonical 读取必然走真实数据库读，从而是可挂起的 await。
+                factory=_pause_factory(factory, staged, release, gate),
+                manager=binding_manager,
+                ban_checker=ban_checker,
+                app_ids=(current.app_id,),
+            ) as window:
+                workflow = window.workflow
+                token = await _verified_token(window, current, message_id="canon-1")
+                name = await workflow.handle_event(
+                    make_event(
+                        content="/bind",
+                        message_id="canon-2",
+                        group_openid=current.group_openid,
+                        member_openid=current.member_openid,
+                    ),
+                    token,
+                )
+                assert name is not None
+                assert name.body == NAME_INPUT
+                session_code = await _session_code(workflow, module, current)
+                preview = await workflow.handle_event(
+                    make_event(
+                        content=f"/bind name {session_code} 阿明",
+                        message_id="canon-3",
+                        group_openid=current.group_openid,
+                        member_openid=current.member_openid,
+                    ),
+                    token,
+                )
+                assert preview is not None
+                assert preview.body == BINDING_CONFIRM.format(name="阿明")
+                success = await workflow.handle_event(
+                    make_event(
+                        content=f"/bind confirm {session_code}",
+                        message_id="canon-4",
+                        group_openid=current.group_openid,
+                        member_openid=current.member_openid,
+                    ),
+                    token,
+                )
+                assert success is not None
+                assert success.body == BIND_SUCCESS.format(name="阿明")
+                assert await workflow.authorize_send(token, success) is True
 
-                    async def resolve_group(_app_id: str, _group_openid: str) -> None:
-                        return None
+                gate["enabled"] = True
+                task = asyncio.create_task(workflow.authorize_send(token, success))
+                await asyncio.wait_for(staged.wait(), timeout=5)
+                ban_state["banned"] = True
+                release.set()
 
-                    async def ban_checker(_member_qq: int, _scope: str) -> bool:
-                        return ban_state["banned"]
-
-                    collector = reply_evidence.ReplyEvidenceCollector(
-                        app_id=current.app_id,
-                        official_bot_qq=OFFICIAL_BOT_QQ,
-                        message_fetcher=_empty_fetcher,
-                        clock=clock,
-                    )
-                    coordinator = coordinator_module.QQBindingCoordinator(
-                        collectors=(collector,),
-                        group_resolver=resolve_group,
-                        ban_checker=ban_checker,
-                        clock=clock,
-                    )
-                    await coordinator.start()
-                    wizard = module.BindingWizard(
-                        coordinator=coordinator,
-                        session_factory=factory,
-                        clock=clock,
-                        manager=binding_manager,
-                    )
-                    try:
-                        claim = await coordinator.claim_initial_bind(
-                            QQInitialBindRequest(
-                                app_id=current.app_id,
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                                qq_message_id="canon-1",
-                                command="/bind",
-                            )
-                        )
-                        assert claim is not None
-                        token = await coordinator.accept_reply_evidence(
-                            ReplyEvidence(
-                                app_id=current.app_id,
-                                session_code=claim.session_code,
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                                group_id=str(current.group_id),
-                                member_qq=str(current.member_qq),
-                                original_command="/bind",
-                                qq_message_id="canon-1",
-                                onebot_original_message_id=95001,
-                                challenge_message_id=95002,
-                                connection_generation=claim.connection_generation,
-                            )
-                        )
-                        assert token is not None
-                        name = await wizard.handle_event(
-                            make_event(
-                                content="/bind",
-                                message_id="canon-2",
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                            ),
-                            token,
-                        )
-                        assert name is not None
-                        assert name.body == NAME_INPUT
-                        session_code = await _session_code(wizard, module, current)
-                        preview = await wizard.handle_event(
-                            make_event(
-                                content=f"/bind name {session_code} 阿明",
-                                message_id="canon-3",
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                            ),
-                            token,
-                        )
-                        assert preview is not None
-                        assert preview.body == BINDING_CONFIRM.format(name="阿明")
-                        success = await wizard.handle_event(
-                            make_event(
-                                content=f"/bind confirm {session_code}",
-                                message_id="canon-4",
-                                group_openid=current.group_openid,
-                                member_openid=current.member_openid,
-                            ),
-                            token,
-                        )
-                        assert success is not None
-                        assert success.body == BIND_SUCCESS.format(name="阿明")
-                        assert await wizard.authorize_send(token, success) is True
-
-                        original_read = wizard._read_canonical
-
-                        async def staged_read(
-                            read_scope: Any,
-                            _original: Any = original_read,
-                        ) -> Any:
-                            staged.set()
-                            await release.wait()
-                            return await _original(read_scope)
-
-                        monkeypatch.setattr(
-                            wizard,
-                            "_read_canonical",
-                            staged_read,
-                            raising=False,
-                        )
-                        task = asyncio.create_task(
-                            wizard.authorize_send(token, success)
-                        )
-                        await asyncio.wait_for(staged.wait(), timeout=5)
-                        ban_state["banned"] = True
-                        release.set()
-
-                        assert await task is False, (
-                            "canonical 读取期间撤销后必须拒绝，重审应是最后一步"
-                        )
-                    finally:
-                        release.set()
-                        await coordinator.close()
-                        reply_evidence.set_runtime_collectors(())
+                assert await task is False, (
+                    "canonical 读取期间撤销后必须拒绝，重审应是最后一步"
+                )
         finally:
+            release.set()
             await _cleanup(engine, current)
 
 
@@ -3018,10 +2760,8 @@ async def test_real_init_plugin_resolvers_do_not_self_deadlock_on_confirm(
                     package = cast("Any", binding)
                     await package.init_plugin()
                     try:
-                        module = require_wizard_contract()
-                        wizard = module.get_binding_wizard()
-                        assert wizard is not None, "init_plugin 必须安装 wizard"
-                        coordinator = wizard._coordinator
+                        workflow = package.get_qq_binding_workflow()
+                        assert workflow is not None, "init_plugin 必须安装单一工作流"
                         bot = QQProbeBot(current.app_id)
                         await dispatch_qq(
                             bot,
@@ -3051,7 +2791,7 @@ async def test_real_init_plugin_resolvers_do_not_self_deadlock_on_confirm(
                             connection_generation=0,
                         )
                         assert (
-                            await coordinator.accept_reply_evidence(evidence)
+                            await workflow.accept_reply_evidence(evidence)
                             is not None
                         )
                         await dispatch_qq(

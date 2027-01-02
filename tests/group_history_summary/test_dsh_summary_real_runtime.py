@@ -1,10 +1,9 @@
-"""TSK-206 Python 总结服务 over the real installed DSH summary preset."""
+"""TSK-206/TSK-257 群聊总结执行器 over the real installed DSH summary preset."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -14,21 +13,27 @@ from komari_bot.plugins.group_history_summary.config_schema import (
     DynamicConfigSchema,
     LayoutParamsSchema,
 )
-from komari_bot.plugins.group_history_summary.dsh_summary_service import (
-    DshSummaryService,
-)
 from komari_bot.plugins.group_history_summary.execution_service import (
-    EMPTY_HISTORY_TEXT,
+    GroupSummaryExecutor,
     SummaryServiceUnavailableError,
-    execute_group_summary,
 )
 from komari_bot.plugins.group_history_summary.group_lock import GroupSummaryLease
 from komari_bot.plugins.group_history_summary.history_service import (
     HistoryFetchMetadata,
+    HistoryFetchResult,
     HistoryIncompleteError,
-    HistoryMessage,
 )
-from komari_bot.plugins.group_history_summary.history_tools import SummaryToolResult
+from tests.group_admission.chat_admission_support import (
+    ScriptedAdjudicate,
+    install_scripted_adjudicate,
+)
+from tests.group_history_summary.summary_executor_support import (
+    FakeSummaryLockManager,
+    StubImageRenderer,
+    history_message,
+    history_result,
+    resolve_group_name,
+)
 from tests.komari_agent.dsh_test_support import (
     MAIN_HOST_SCRIPT,
     HangResponse,
@@ -42,36 +47,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.asyncio
 
 BOT_ID = "999"
-
-
-class _FakeLease:
-    def __init__(self, manager: _FakeLockManager, group_id: str) -> None:
-        self._manager = manager
-        self._group_id = group_id
-
-    async def run(self, operation: Any) -> Any:
-        return await operation
-
-    async def close(self) -> None:
-        self._manager.running.discard(self._group_id)
-
-
-class _FakeLockManager:
-    def __init__(self) -> None:
-        self.running: set[str] = set()
-
-    async def try_acquire(
-        self,
-        *,
-        group_id: str,
-        redis_db: int,
-        ttl_seconds: int,
-    ) -> _FakeLease | None:
-        del redis_db, ttl_seconds
-        if group_id in self.running:
-            return None
-        self.running.add(group_id)
-        return _FakeLease(self, group_id)
 
 
 class _HistoryBot:
@@ -132,55 +107,42 @@ def _config() -> DynamicConfigSchema:
     )
 
 
-def _install_summary_runtime(
-    monkeypatch: pytest.MonkeyPatch,
+def _make_executor(
     host: Any,
     *,
+    lock_manager: Any = None,
+    history_fetcher: Any = None,
+    history_page_gate: Any = None,
     render_calls: list[dict[str, Any]] | None = None,
-    service: DshSummaryService | None = None,
-) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-    from komari_bot.plugins.group_history_summary import history_tools
+) -> GroupSummaryExecutor:
+    """真实 DSH 运行时的执行器装配：只替换外部接缝，不替换内部逻辑。"""
+    renderer = StubImageRenderer()
+    if render_calls is None:
+        image_renderer: Any = renderer
+    else:
 
-    monkeypatch.setattr(
-        exec_module,
-        "_group_lock_manager",
-        _FakeLockManager(),
-    )
-    monkeypatch.setattr(
-        exec_module,
-        "_dsh_summary_service",
-        service or DshSummaryService(host_getter=lambda: host),
-    )
-    def _resolve_name(
-        *,
-        group_id: str,
-        user_id: str,
-        fallback_nickname: str,
-    ) -> str:
-        del group_id, user_id
-        return f"角色-{fallback_nickname}"
-
-    monkeypatch.setattr(
-        history_tools,
-        "character_binding",
-        SimpleNamespace(get_character_name=_resolve_name),
-    )
-
-    def _render(**kwargs: Any) -> SimpleNamespace:
-        if render_calls is not None:
+        def _render(**kwargs: Any) -> Any:
             render_calls.append(dict(kwargs))
-        return SimpleNamespace(images_base64=("image-data",), truncated=False)
+            return renderer(**kwargs)
 
-    monkeypatch.setattr(exec_module, "render_summary_image_pages_base64", _render)
+        image_renderer = _render
+    return GroupSummaryExecutor(
+        host_getter=lambda: cast("Any", host),
+        lock_manager=lock_manager or FakeSummaryLockManager(),
+        name_resolver=resolve_group_name,
+        history_fetcher=history_fetcher,
+        image_renderer=image_renderer,
+        history_page_gate=history_page_gate,
+    )
 
 
 async def _execute(
+    executor: GroupSummaryExecutor,
     bot: _HistoryBot,
     *,
     request_trace_id: str = "summary-real-1",
 ) -> Any:
-    return await execute_group_summary(
+    return await executor.execute(
         bot=cast("Any", bot),
         group_id="123",
         bot_self_id=BOT_ID,
@@ -193,7 +155,6 @@ async def _execute(
 
 async def test_real_dsh_summary_preset_returns_validated_result(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     responses = (
         ToolCallResponse("fetch_recent_group_messages", {"count": 20}),
@@ -209,8 +170,8 @@ async def test_real_dsh_summary_preset_returns_validated_result(
         summary_prompt="冻结的总结角色提示词。",
         context_window=32768,
     ) as (host, server):
-        _install_summary_runtime(monkeypatch, host, render_calls=render_calls)
-        result = await _execute(_HistoryBot(_history_items(20)))
+        executor = _make_executor(host, render_calls=render_calls)
+        result = await _execute(executor, _HistoryBot(_history_items(20)))
 
     assert result.summary_text == "真实 DSH 总结"
     assert result.filtered_message_count == 20
@@ -249,56 +210,34 @@ async def test_real_dsh_summary_preset_returns_validated_result(
     assert '"rendered_count":20' in tool_text
 
 
-class _OneRowProvider:
-    async def fetch_recent(self, arguments: Any) -> SummaryToolResult:
-        del arguments
-        return SummaryToolResult(
-            source="recent_group_messages",
-            matched_count=1,
-            messages=[
-                HistoryMessage(
-                    user_id="1001",
-                    nickname="阿明",
-                    content="真实历史",
-                    timestamp=1,
-                    message_seq=1,
-                    message_id="m1",
-                    reply_to_message_id=None,
-                )
-            ],
-            filters={"count": 10},
-            history_fetch=None,
+class _OneRowFetcher:
+    """平台历史拉取替身：始终返回一条固定历史。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(self, **kwargs: Any) -> HistoryFetchResult:
+        self.calls.append(dict(kwargs))
+        return history_result(
+            [history_message(1, content="真实历史")],
+            requested_count=cast("int", kwargs.get("count")),
         )
 
-    async def fetch_user(self, arguments: Any) -> SummaryToolResult:
-        del arguments
-        raise AssertionError
 
-    async def fetch_topic(self, arguments: Any) -> SummaryToolResult:
-        del arguments
-        raise AssertionError
+class _IncompleteFetcher:
+    """平台历史不足完整度的确定性失败替身。"""
 
-
-class _IncompleteProvider:
     def __init__(self, metadata: HistoryFetchMetadata) -> None:
         self.metadata = metadata
+        self.calls: list[dict[str, Any]] = []
 
-    async def fetch_recent(self, arguments: Any) -> SummaryToolResult:
-        del arguments
+    async def __call__(self, **kwargs: Any) -> HistoryFetchResult:
+        self.calls.append(dict(kwargs))
         raise HistoryIncompleteError(self.metadata)
-
-    async def fetch_user(self, arguments: Any) -> SummaryToolResult:
-        del arguments
-        raise AssertionError
-
-    async def fetch_topic(self, arguments: Any) -> SummaryToolResult:
-        del arguments
-        raise AssertionError
 
 
 async def test_real_dsh_incomplete_history_restores_domain_error(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     metadata = HistoryFetchMetadata(
         status="partial",
@@ -309,7 +248,7 @@ async def test_real_dsh_incomplete_history_restores_domain_error(
         failed_batch=2,
         failure_code="history_api_error",
     )
-    provider = _IncompleteProvider(metadata)
+    fetcher = _IncompleteFetcher(metadata)
     render_calls: list[dict[str, Any]] = []
 
     async with running_dsh(
@@ -321,18 +260,13 @@ async def test_real_dsh_incomplete_history_restores_domain_error(
         summary_prompt="总结角色。",
         context_window=16384,
     ) as (host, server):
-        service = DshSummaryService(
-            host_getter=lambda: host,
-            history_provider_factory=lambda *_args: provider,
-        )
-        _install_summary_runtime(
-            monkeypatch,
+        executor = _make_executor(
             host,
+            history_fetcher=fetcher,
             render_calls=render_calls,
-            service=service,
         )
         with pytest.raises(HistoryIncompleteError) as exc_info:
-            await _execute(_HistoryBot(_history_items(3)))
+            await _execute(executor, _HistoryBot(_history_items(3)))
 
     assert exc_info.value.metadata == metadata
     assert len(server.requests) == 1
@@ -343,17 +277,19 @@ async def test_real_dsh_final_admission_revocation_prevents_completion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import komari_bot.plugins.group_history_summary.dsh_summary_service as summary_service
-
-    decisions = {"count": 0}
-
-    def _admit(*, group_id: str) -> bool:
-        del group_id
-        decisions["count"] += 1
-        return decisions["count"] <= 3
-
-    monkeypatch.setattr(summary_service, "effect_business_admitted", _admit)
-    provider = _OneRowProvider()
+    """最终总结提交前的撤权是正常静默终态：不完成、不渲染。"""
+    scripted = ScriptedAdjudicate("admitted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    # 前置检查 + 两次模型请求 + 历史读取全部获准，最终提交前收紧准入。
+    scripted.set_sequence(
+        "admitted",
+        "admitted",
+        "admitted",
+        "admitted",
+        "admitted",
+        "restricted",
+    )
+    fetcher = _OneRowFetcher()
     render_calls: list[dict[str, Any]] = []
 
     async with running_dsh(
@@ -366,27 +302,22 @@ async def test_real_dsh_final_admission_revocation_prevents_completion(
         summary_prompt="总结角色。",
         context_window=16384,
     ) as (host, server):
-        service = DshSummaryService(
-            host_getter=lambda: host,
-            history_provider_factory=lambda *_args: provider,
-        )
-        _install_summary_runtime(
-            monkeypatch,
+        executor = _make_executor(
             host,
+            history_fetcher=fetcher,
             render_calls=render_calls,
-            service=service,
         )
-        result = await _execute(_HistoryBot(_history_items(3)))
+        result = await _execute(executor, _HistoryBot(_history_items(3)))
 
+    assert result.admission_denied is True
     assert result.summary_text == ""
     assert render_calls == []
     assert len(server.requests) == 2
-    assert decisions["count"] == 4
+    assert len(scripted.calls) == 6
 
 
 async def _run_large_final(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     content: str,
 ) -> tuple[Any, Any]:
     responses = (
@@ -402,8 +333,8 @@ async def _run_large_final(
         summary_prompt="总结角色。",
         context_window=2_000_000,
     ) as (host, server):
-        _install_summary_runtime(monkeypatch, host, render_calls=render_calls)
-        result = await _execute(_HistoryBot(_history_items(3)))
+        executor = _make_executor(host, render_calls=render_calls)
+        result = await _execute(executor, _HistoryBot(_history_items(3)))
 
     assert len(server.requests) == 2
     assert result.summary_text == content
@@ -412,10 +343,9 @@ async def _run_large_final(
 
 async def test_real_dsh_300k_ascii_summary_succeeds(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     content = "a" * (300 * 1024)
-    result, render_calls = await _run_large_final(tmp_path, monkeypatch, content)
+    result, render_calls = await _run_large_final(tmp_path, content)
 
     assert len(result.summary_text) == len(content)
     assert result.filtered_message_count == 3
@@ -424,7 +354,6 @@ async def test_real_dsh_300k_ascii_summary_succeeds(
 
 async def test_real_dsh_exact_serialized_business_limit_succeeds(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     overhead = len(
         json.dumps(
@@ -434,14 +363,13 @@ async def test_real_dsh_exact_serialized_business_limit_succeeds(
         ).encode("utf-8")
     )
     content = "a" * (MAX_RESULT_BYTES - overhead)
-    result, _render_calls = await _run_large_final(tmp_path, monkeypatch, content)
+    result, _render_calls = await _run_large_final(tmp_path, content)
 
     assert len(result.summary_text.encode("utf-8")) == MAX_RESULT_BYTES - overhead
 
 
 async def test_real_dsh_multibyte_summary_near_the_bound_succeeds(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     content = "汉" * 170_000
     encoded = json.dumps(
@@ -451,14 +379,13 @@ async def test_real_dsh_multibyte_summary_near_the_bound_succeeds(
     ).encode("utf-8")
     assert len(encoded) <= MAX_RESULT_BYTES
 
-    result, _render_calls = await _run_large_final(tmp_path, monkeypatch, content)
+    result, _render_calls = await _run_large_final(tmp_path, content)
 
     assert result.summary_text == content
 
 
 async def test_real_dsh_above_limit_final_is_correctable(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     too_large = "a" * MAX_RESULT_BYTES
     corrected = "修正后的总结"
@@ -476,8 +403,8 @@ async def test_real_dsh_above_limit_final_is_correctable(
         summary_prompt="总结角色。",
         context_window=2_000_000,
     ) as (host, server):
-        _install_summary_runtime(monkeypatch, host, render_calls=render_calls)
-        result = await _execute(_HistoryBot(_history_items(3)))
+        executor = _make_executor(host, render_calls=render_calls)
+        result = await _execute(executor, _HistoryBot(_history_items(3)))
 
     assert result.summary_text == corrected
     assert len(server.requests) == 3
@@ -486,7 +413,6 @@ async def test_real_dsh_above_limit_final_is_correctable(
 
 async def test_real_dsh_empty_read_requires_final_and_returns_notice(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     responses = (
         ToolCallResponse("fetch_recent_group_messages", {"count": 20}),
@@ -501,10 +427,10 @@ async def test_real_dsh_empty_read_requires_final_and_returns_notice(
         summary_prompt="总结角色。",
         context_window=8192,
     ) as (host, _server):
-        _install_summary_runtime(monkeypatch, host, render_calls=render_calls)
-        result = await _execute(_HistoryBot([]))
+        executor = _make_executor(host, render_calls=render_calls)
+        result = await _execute(executor, _HistoryBot([]))
 
-    assert result.summary_text == EMPTY_HISTORY_TEXT
+    assert "文本记录太少" in result.summary_text
     assert result.filtered_message_count == 0
     assert result.image_base64 == ""
     assert render_calls == []
@@ -512,7 +438,6 @@ async def test_real_dsh_empty_read_requires_final_and_returns_notice(
 
 async def test_real_dsh_final_before_read_is_corrected(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     responses = (
         ToolCallResponse("final_summary", {"content": "太早的总结"}),
@@ -527,8 +452,8 @@ async def test_real_dsh_final_before_read_is_corrected(
         summary_prompt="总结角色。",
         context_window=16384,
     ) as (host, server):
-        _install_summary_runtime(monkeypatch, host)
-        result = await _execute(_HistoryBot(_history_items(3)))
+        executor = _make_executor(host)
+        result = await _execute(executor, _HistoryBot(_history_items(3)))
 
     assert result.summary_text == "补齐后的总结"
     assert len(server.requests) == 3
@@ -538,13 +463,7 @@ async def test_real_dsh_admission_denial_is_silent_normal_control_flow(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import komari_bot.plugins.group_history_summary.dsh_summary_service as summary_service
-
-    monkeypatch.setattr(
-        summary_service,
-        "effect_business_admitted",
-        lambda **_kwargs: False,
-    )
+    install_scripted_adjudicate(monkeypatch, ScriptedAdjudicate("restricted"))
     render_calls: list[dict[str, Any]] = []
 
     async with running_dsh(
@@ -554,9 +473,10 @@ async def test_real_dsh_admission_denial_is_silent_normal_control_flow(
         summary_prompt="总结角色。",
         context_window=8192,
     ) as (host, server):
-        _install_summary_runtime(monkeypatch, host, render_calls=render_calls)
-        result = await _execute(_HistoryBot(_history_items(3)))
+        executor = _make_executor(host, render_calls=render_calls)
+        result = await _execute(executor, _HistoryBot(_history_items(3)))
 
+    assert result.admission_denied is True
     assert result.summary_text == ""
     assert result.image_base64 == ""
     assert render_calls == []
@@ -565,7 +485,6 @@ async def test_real_dsh_admission_denial_is_silent_normal_control_flow(
 
 async def test_real_dsh_cancellation_during_model_request_releases_task(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     hang = HangResponse()
 
@@ -576,8 +495,8 @@ async def test_real_dsh_cancellation_during_model_request_releases_task(
         summary_prompt="总结角色。",
         context_window=8192,
     ) as (host, server):
-        _install_summary_runtime(monkeypatch, host)
-        task = asyncio.create_task(_execute(_HistoryBot(_history_items(1))))
+        executor = _make_executor(host)
+        task = asyncio.create_task(_execute(executor, _HistoryBot(_history_items(1))))
         try:
             await asyncio.to_thread(server.wait_for_request_count, 1)
             task.cancel()
@@ -590,7 +509,6 @@ async def test_real_dsh_cancellation_during_model_request_releases_task(
 
 async def test_real_dsh_cancellation_during_internal_history_page(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     gate_started = asyncio.Event()
     gate_cancelled = asyncio.Event()
@@ -603,7 +521,7 @@ async def test_real_dsh_cancellation_during_internal_history_page(
             gate_cancelled.set()
             raise
 
-    provider = _OneRowProvider()
+    fetcher = _OneRowFetcher()
     render_calls: list[dict[str, Any]] = []
 
     async with running_dsh(
@@ -615,18 +533,13 @@ async def test_real_dsh_cancellation_during_internal_history_page(
         summary_prompt="总结角色。",
         context_window=16384,
     ) as (host, server):
-        service = DshSummaryService(
-            host_getter=lambda: host,
-            history_provider_factory=lambda *_args: provider,
-            history_page_gate=_gate,
-        )
-        _install_summary_runtime(
-            monkeypatch,
+        executor = _make_executor(
             host,
+            history_fetcher=fetcher,
+            history_page_gate=_gate,
             render_calls=render_calls,
-            service=service,
         )
-        task = asyncio.create_task(_execute(_HistoryBot(_history_items(3))))
+        task = asyncio.create_task(_execute(executor, _HistoryBot(_history_items(3))))
         await asyncio.wait_for(gate_started.wait(), timeout=15)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -679,10 +592,7 @@ class _LeaseLockManager:
 
 async def test_real_dsh_lease_loss_cancels_running_task_and_releases_after_drain(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import komari_bot.plugins.group_history_summary.execution_service as exec_module
-
     gate_started = asyncio.Event()
 
     async def _gate() -> None:
@@ -692,7 +602,7 @@ async def test_real_dsh_lease_loss_cancels_running_task_and_releases_after_drain
     cancel_completed = asyncio.Event()
     manager: _LeaseManager
     lease: GroupSummaryLease
-    provider = _OneRowProvider()
+    fetcher = _OneRowFetcher()
     render_calls: list[dict[str, Any]] = []
 
     async with running_dsh(
@@ -721,23 +631,14 @@ async def test_real_dsh_lease_loss_cancels_running_task_and_releases_after_drain
             owner_token="owner",
             ttl_seconds=60,
         )
-        first_service = DshSummaryService(
-            host_getter=lambda: host,
-            history_provider_factory=lambda *_args: provider,
-            history_page_gate=_gate,
-        )
-        _install_summary_runtime(
-            monkeypatch,
+        lost_executor = _make_executor(
             host,
+            lock_manager=_LeaseLockManager(lease),
+            history_fetcher=fetcher,
+            history_page_gate=_gate,
             render_calls=render_calls,
-            service=first_service,
         )
-        monkeypatch.setattr(
-            exec_module,
-            "_group_lock_manager",
-            _LeaseLockManager(lease),
-        )
-        task = asyncio.create_task(_execute(_HistoryBot(_history_items(3))))
+        task = asyncio.create_task(_execute(lost_executor, _HistoryBot(_history_items(3))))
         await asyncio.wait_for(gate_started.wait(), timeout=15)
         lease._lost_event.set()
         with pytest.raises(SummaryServiceUnavailableError):
@@ -758,16 +659,13 @@ async def test_real_dsh_lease_loss_cancels_running_task_and_releases_after_drain
             ToolCallResponse("fetch_recent_group_messages", {"count": 20}),
             ToolCallResponse("final_summary", {"content": "恢复后的总结"}),
         )
-        monkeypatch.setattr(
-            exec_module,
-            "_dsh_summary_service",
-            DshSummaryService(
-                host_getter=lambda: host,
-                history_provider_factory=lambda *_args: provider,
-            ),
+        recovered_executor = _make_executor(
+            host,
+            history_fetcher=fetcher,
+            render_calls=render_calls,
         )
-        monkeypatch.setattr(exec_module, "_group_lock_manager", _FakeLockManager())
         result = await _execute(
+            recovered_executor,
             _HistoryBot(_history_items(3)),
             request_trace_id="summary-recovered-1",
         )
@@ -780,7 +678,6 @@ async def test_real_dsh_lease_loss_cancels_running_task_and_releases_after_drain
 
 async def test_real_dsh_cancellation_during_history_read_releases_task(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     responses = (
         ToolCallResponse("fetch_recent_group_messages", {"count": 20}),
@@ -794,8 +691,8 @@ async def test_real_dsh_cancellation_during_history_read_releases_task(
         summary_prompt="总结角色。",
         context_window=8192,
     ) as (host, server):
-        _install_summary_runtime(monkeypatch, host)
-        task = asyncio.create_task(_execute(bot))
+        executor = _make_executor(host)
+        task = asyncio.create_task(_execute(executor, bot))
         await asyncio.wait_for(bot.started.wait(), timeout=15)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -808,6 +705,7 @@ async def test_real_dsh_cancellation_during_history_read_releases_task(
             ToolCallResponse("final_summary", {"content": "取消后恢复"}),
         )
         recovered = await _execute(
+            executor,
             _HistoryBot(_history_items(3)),
             request_trace_id="summary-recovered-2",
         )

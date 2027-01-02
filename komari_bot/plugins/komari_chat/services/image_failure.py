@@ -19,7 +19,7 @@ INVALID_IMAGE_INPUT_CODE = "invalid_image_input"
 IMAGE_INPUT_FAILED_CODE = "image_input_failed"
 IMAGE_MODEL_FAILED_CODE = "image_model_failed"
 
-ImageFailureMode = Literal["native", "delegated"]
+ImageFailureMode = Literal["native"]
 
 
 @dataclass(frozen=True, slots=True)

@@ -3,17 +3,21 @@
 导入真实 `komari_bot.plugins.character_binding` 包（不是 shim），经 274 真实
 event_preprocessor 把 token 写入共享 state，再用真实 NoneBot
 `message.handle_event` 分发 QQ 事件，断言 `post_group_messages` 的真实载荷。
+工作流是唯一真实的 `QQBindingWorkflow`；没有可脚本化的假协调器。
 """
 
 from __future__ import annotations
 
-import importlib
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from tests.character_binding.qq_workflow_support import (
+    WorkflowWindow,
+    open_workflow_window,
+)
 from tests.character_binding.reply_evidence_support import (
     _real_character_binding_package,
 )
@@ -26,15 +30,10 @@ from tests.character_binding.tsk277_support import (
     GROUP_ID,
     GROUP_OPENID,
     MEMBER_OPENID,
-    OFFICIAL_BOT_QQ,
-    FakeCoordinator,
     FrozenClock,
-    freeze_qq_now,
-    make_claim,
     markdown_content,
     payload_buttons,
     reference_message_id,
-    require_wizard_contract,
 )
 from tests.group_admission.management_support import prepare_control_plane
 from tests.group_admission.qq_admission_support import (
@@ -53,19 +52,12 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.group_admission_acceptance
 
 REPLY_EVIDENCE_MODULE = "komari_bot.plugins.character_binding.reply_evidence"
-COORDINATOR_MODULE = "komari_bot.plugins.character_binding.qq_coordinator"
 
-
-async def _empty_fetcher(_message_id: int) -> dict[str, object]:
-    return {}
+UNSUPPORT_TIPS = "当前客户端不支持此按钮。"
 
 
 async def _never_banned(_member_qq: int, _scope: str) -> bool:
     return False
-
-
-def _unused_factory() -> Any:
-    raise AssertionError("挑战/名字输入路径不得打开数据库会话")
 
 
 class _FailingSendBot(QQProbeBot):
@@ -76,110 +68,66 @@ class _FailingSendBot(QQProbeBot):
         raise RuntimeError("simulated send outcome unknown")  # noqa: TRY003
 
 
+class _CountingBanChecker:
+    """记录封禁读取次数，并可按次数放行；用于发送窗口重审断言。"""
+
+    def __init__(
+        self,
+        *,
+        allow_first: int | None = None,
+        on_check: Callable[[], None] | None = None,
+    ) -> None:
+        self.allow_first = allow_first
+        self.calls = 0
+        self._on_check = on_check
+
+    async def __call__(self, _member_qq: int, _scope: str) -> bool:
+        self.calls += 1
+        if self._on_check is not None:
+            self._on_check()
+        if self.allow_first is None:
+            return False
+        return self.calls > self.allow_first
+
+
 @asynccontextmanager
-async def _real_coordinator_env(
+async def _workflow_env(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    group_resolver: Callable[[str, str], Awaitable[int | None]],
-    member_resolver: Callable[[str, str, str], Awaitable[int | None]] | None = None,
+    groups: dict[tuple[str, str], int] | None = None,
+    members: dict[str, int] | None = None,
+    ban_checker: Callable[[int, str], Awaitable[bool]] | None = None,
+    legacy_loader: Callable[[str], Awaitable[str | None]] | None = None,
     policy: dict[str, object] | None = None,
+    count_claims: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
-    """真实 preprocessor + 真实 character_binding 包 + 真实 QQBindingCoordinator。"""
-    storage = AdmissionStorageFake(
-        stored_policy(1, policy or {"mode": "blacklist", "group_ids": []})
+    """真实 preprocessor + 真实 character_binding 包 + 真实单一工作流。"""
+    await prepare_control_plane(
+        monkeypatch,
+        AdmissionStorageFake(
+            stored_policy(1, policy or {"mode": "blacklist", "group_ids": []})
+        ),
     )
-    await prepare_control_plane(monkeypatch, storage)
+    clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
     async with event_gate_context():
         with _real_character_binding_package():
-            module = require_wizard_contract()
-            reply_evidence = importlib.import_module(REPLY_EVIDENCE_MODULE)
-            coordinator_module = importlib.import_module(COORDINATOR_MODULE)
-            clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
-            freeze_qq_now(monkeypatch, clock)
-            collector = reply_evidence.ReplyEvidenceCollector(
-                app_id=APP_ID,
-                official_bot_qq=OFFICIAL_BOT_QQ,
-                message_fetcher=_empty_fetcher,
+            async with open_workflow_window(
+                monkeypatch,
                 clock=clock,
-            )
-            coordinator = coordinator_module.QQBindingCoordinator(
-                collectors=(collector,),
-                group_resolver=group_resolver,
-                member_resolver=member_resolver,
-                ban_checker=_never_banned,
-                clock=clock,
-            )
-            claim_calls: list[Any] = []
-            original_claim = coordinator.claim_initial_bind
-
-            async def counting_claim(request: Any) -> Any:
-                claim_calls.append(request)
-                return await original_claim(request)
-
-            monkeypatch.setattr(
-                coordinator,
-                "claim_initial_bind",
-                counting_claim,
-                raising=False,
-            )
-            await coordinator.start()
-            wizard = module.BindingWizard(
-                coordinator=coordinator,
-                session_factory=_unused_factory,
-                clock=clock,
-            )
-            module.set_binding_wizard(wizard)
-            try:
+                groups=groups,
+                members=members,
+                ban_checker=ban_checker or _never_banned,
+                legacy_loader=legacy_loader,
+                app_ids=(APP_ID,),
+                prepare=False,
+                install_global=True,
+                collect_claims=count_claims,
+            ) as window:
                 yield {
-                    "coordinator": coordinator,
-                    "claim_calls": claim_calls,
-                    "wizard": wizard,
-                    "module": module,
-                    "collector": collector,
+                    "window": window,
+                    "clock": clock,
+                    "claim_calls": window.claims,
                 }
-            finally:
-                module.set_binding_wizard(None)
-                await coordinator.close()
-                reply_evidence.set_runtime_collectors(())
-
-
-@asynccontextmanager
-async def _fake_coordinator_env(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    group_resolver: Callable[[str, str], Awaitable[int | None]],
-    member_resolver: Callable[[str, str, str], Awaitable[int | None]] | None = None,
-    coordinator: FakeCoordinator,
-    policy: dict[str, object] | None = None,
-) -> AsyncIterator[dict[str, Any]]:
-    """真实 preprocessor + 真实 handler + 可脚本化协调器（用于发送窗口用例）。"""
-    storage = AdmissionStorageFake(
-        stored_policy(1, policy or {"mode": "blacklist", "group_ids": []})
-    )
-    await prepare_control_plane(monkeypatch, storage)
-    async with event_gate_context():
-        with _real_character_binding_package():
-            module = require_wizard_contract()
-            reply_evidence = importlib.import_module(REPLY_EVIDENCE_MODULE)
-            clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
-            freeze_qq_now(monkeypatch, clock)
-            wizard = module.BindingWizard(
-                coordinator=coordinator,
-                session_factory=_unused_factory,
-                clock=clock,
-            )
-            module.set_binding_wizard(wizard)
-            admission = importlib.import_module("komari_bot.plugins.group_admission")
-            admission.register_qq_group_resolver(
-                group_resolver,
-                member_resolver=member_resolver,
-            )
-            try:
-                yield {"module": module, "wizard": wizard}
-            finally:
-                module.set_binding_wizard(None)
-                admission.register_qq_group_resolver(None)
-                reply_evidence.set_runtime_collectors(())
 
 
 def _only_call(bot: QQProbeBot) -> dict[str, Any]:
@@ -187,9 +135,6 @@ def _only_call(bot: QQProbeBot) -> dict[str, Any]:
     api, data = bot.calls[0]
     assert api == "post_group_messages"
     return data
-
-
-UNSUPPORT_TIPS = "当前客户端不支持此按钮。"
 
 
 def _serialized_buttons(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -221,14 +166,7 @@ async def test_real_handler_sends_markdown_challenge_with_quote_and_no_second_cl
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC1/AC4/AC9/AC11：真实 handler 消费 state token、真实 Markdown 载荷、原生引用。"""
-
-    async def resolve_group(_app_id: str, _group_openid: str) -> int | None:
-        return None
-
-    async with _real_coordinator_env(
-        monkeypatch,
-        group_resolver=resolve_group,
-    ) as env:
+    async with _workflow_env(monkeypatch, count_claims=True) as env:
         bot = QQProbeBot(APP_ID)
         await dispatch_qq(
             bot,
@@ -262,14 +200,7 @@ async def test_real_handler_does_not_send_twice_for_duplicate_inbound(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC3/AC8：同一入站消息重复投递只发送一次。"""
-
-    async def resolve_group(_app_id: str, _group_openid: str) -> int | None:
-        return None
-
-    async with _real_coordinator_env(
-        monkeypatch,
-        group_resolver=resolve_group,
-    ) as env:
+    async with _workflow_env(monkeypatch, count_claims=True) as env:
         bot = QQProbeBot(APP_ID)
         event = make_group_at(
             content="/bind",
@@ -288,17 +219,9 @@ async def test_real_handler_ignores_non_bind_and_non_native_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC1/AC12：只响应 QQ 群 @ 的 /bind 英文子命令；其他事件静默。"""
-
-    async def resolve_group(_app_id: str, _group_openid: str) -> int:
-        return GROUP_ID
-
-    async def resolve_member(_app_id: str, _group_openid: str, _openid: str) -> None:
-        return None
-
-    async with _real_coordinator_env(
+    async with _workflow_env(
         monkeypatch,
-        group_resolver=resolve_group,
-        member_resolver=resolve_member,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
     ):
         bot = QQProbeBot(APP_ID)
         await dispatch_qq(
@@ -332,14 +255,7 @@ async def test_real_handler_send_failure_does_not_append_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC1：发送结果不确定时只发生一次尝试，不补发任何替代消息。"""
-
-    async def resolve_group(_app_id: str, _group_openid: str) -> int | None:
-        return None
-
-    async with _real_coordinator_env(
-        monkeypatch,
-        group_resolver=resolve_group,
-    ):
+    async with _workflow_env(monkeypatch):
         bot = _FailingSendBot(APP_ID)
         with suppress(Exception):
             await dispatch_qq(
@@ -359,18 +275,11 @@ async def test_restricted_group_stays_silent_even_for_configured_superuser(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC9：映射≠白名单、SUPERUSER 无群 bypass；受限群静默且不建草稿。"""
-
-    async def resolve_group(_app_id: str, _group_openid: str) -> int:
-        return GROUP_ID
-
-    async def resolve_member(_app_id: str, _group_openid: str, _openid: str) -> int:
-        # conftest SUPERUSERS = {"42", "669293859"}
-        return 42
-
-    async with _real_coordinator_env(
+    async with _workflow_env(
         monkeypatch,
-        group_resolver=resolve_group,
-        member_resolver=resolve_member,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        # conftest SUPERUSERS = {"42", "669293859"}
+        members={MEMBER_OPENID: 42},
         policy={"mode": "blacklist", "group_ids": [GROUP_ID]},
     ) as env:
         bot = QQProbeBot(APP_ID)
@@ -385,38 +294,35 @@ async def test_restricted_group_stays_silent_even_for_configured_superuser(
         )
 
         assert bot.calls == []
-        wizard = env["wizard"]
-        scope = env["module"].WizardScope(
+        window: WorkflowWindow = env["window"]
+        scope = window.module.WizardScope(
             app_id=APP_ID,
             group_openid=GROUP_OPENID,
             member_openid=MEMBER_OPENID,
         )
-        assert await wizard.get_session(scope) is None
+        assert await window.workflow.get_session(scope) is None
 
 
 async def test_send_time_recheck_suppresses_reply_in_wait_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC9：handler 在真正发送前再次重审；handle_event 返回后失格不得发送。"""
+    ban_state = {"banned": False}
 
-    async def resolve_group(_app_id: str, _group_openid: str) -> int:
-        return GROUP_ID
+    async def ban_checker(_member_qq: int, _scope: str) -> bool:
+        return ban_state["banned"]
 
-    async def resolve_member(_app_id: str, _group_openid: str, _openid: str) -> None:
+    async def flipping_legacy_loader(_member_qq: str) -> str | None:
+        # 草稿已经建好、回复已经生成：此刻才开始封禁，只有发送前重审能看到。
+        ban_state["banned"] = True
         return None
 
-    clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
-    claim = make_claim(
-        clock=clock,
-        session_code="qq-window-session",
-        qq_message_id="qq-handler-window",
-    )
-    coordinator = FakeCoordinator(claim=claim, allow_first_rechecks=1)
-    async with _fake_coordinator_env(
+    async with _workflow_env(
         monkeypatch,
-        group_resolver=resolve_group,
-        member_resolver=resolve_member,
-        coordinator=coordinator,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members={MEMBER_OPENID: 20277},
+        ban_checker=ban_checker,
+        legacy_loader=flipping_legacy_loader,
     ):
         bot = QQProbeBot(APP_ID)
         await dispatch_qq(
@@ -429,35 +335,20 @@ async def test_send_time_recheck_suppresses_reply_in_wait_window(
             ),
         )
 
+        assert ban_state["banned"] is True, "必须命中真实的生成中窗口"
         assert bot.calls == [], "等待窗口内失格后不得发送"
-        assert len(coordinator.recheck_calls) >= 2, (
-            "handle_event 与真实发送前都必须重审"
-        )
 
 
 async def test_positive_control_send_performs_send_time_recheck(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC9 对照：允许时仍须出现发送前重审，且恰好一次真实发送。"""
-
-    async def resolve_group(_app_id: str, _group_openid: str) -> int:
-        return GROUP_ID
-
-    async def resolve_member(_app_id: str, _group_openid: str, _openid: str) -> None:
-        return None
-
-    clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
-    claim = make_claim(
-        clock=clock,
-        session_code="qq-window-ok",
-        qq_message_id="qq-handler-window-ok",
-    )
-    coordinator = FakeCoordinator(claim=claim)
-    async with _fake_coordinator_env(
+    checker = _CountingBanChecker()
+    async with _workflow_env(
         monkeypatch,
-        group_resolver=resolve_group,
-        member_resolver=resolve_member,
-        coordinator=coordinator,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
+        members={MEMBER_OPENID: 20278},
+        ban_checker=checker,
     ):
         bot = QQProbeBot(APP_ID)
         await dispatch_qq(
@@ -471,34 +362,16 @@ async def test_positive_control_send_performs_send_time_recheck(
         )
 
         assert len(bot.calls) == 1
-        assert len(coordinator.recheck_calls) >= 2
-        assert coordinator.recheck_calls[-1][1] == "business"
+        assert checker.calls >= 3, (
+            "门禁、生成前与发送前都必须真实复查准入"
+        )
 
 
 async def test_real_handler_ignores_changed_content_for_same_inbound_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC3/AC8：重复入站按 scope+message_id 判定，content 变化也不得执行。"""
-
-    async def resolve_group(_app_id: str, _group_openid: str) -> int:
-        return GROUP_ID
-
-    async def resolve_member(_app_id: str, _group_openid: str, _openid: str) -> None:
-        return None
-
-    clock = FrozenClock(datetime(2026, 9, 8, 12, 0, tzinfo=UTC))
-    claim = make_claim(
-        clock=clock,
-        session_code="qq-dup-content",
-        qq_message_id="qq-handler-dup-content",
-    )
-    coordinator = FakeCoordinator(claim=claim)
-    async with _fake_coordinator_env(
-        monkeypatch,
-        group_resolver=resolve_group,
-        member_resolver=resolve_member,
-        coordinator=coordinator,
-    ):
+    async with _workflow_env(monkeypatch):
         bot = QQProbeBot(APP_ID)
         await dispatch_qq(
             bot,
@@ -529,14 +402,7 @@ async def test_real_handler_accepts_trimmed_initial_bind_without_losing_claim(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC1/AC4：门禁按 strip 后精确 /bind 消耗 claim，handler 必须同样发挑战。"""
-
-    async def resolve_group(_app_id: str, _group_openid: str) -> int | None:
-        return None
-
-    async with _real_coordinator_env(
-        monkeypatch,
-        group_resolver=resolve_group,
-    ) as env:
+    async with _workflow_env(monkeypatch, count_claims=True) as env:
         bot = QQProbeBot(APP_ID)
         await dispatch_qq(
             bot,
@@ -561,19 +427,9 @@ async def test_real_handler_ignores_bind_prefixed_non_command_but_reports_unknow
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """AC1/AC11：/bindfoo 不是命令必须静默；/bind bogus 仍是未知子命令。"""
-
-    async def resolve_group(_app_id: str, _group_openid: str) -> int:
-        return GROUP_ID
-
-    async def resolve_member(_app_id: str, _group_openid: str, _openid: str) -> None:
-        return None
-
-    coordinator = FakeCoordinator()
-    async with _fake_coordinator_env(
+    async with _workflow_env(
         monkeypatch,
-        group_resolver=resolve_group,
-        member_resolver=resolve_member,
-        coordinator=coordinator,
+        groups={(APP_ID, GROUP_OPENID): GROUP_ID},
     ):
         bot = QQProbeBot(APP_ID)
         await dispatch_qq(

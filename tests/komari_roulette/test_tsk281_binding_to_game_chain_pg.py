@@ -4,8 +4,8 @@
 同一次用例、同一个 App、同一个物理群里贯通两个**真实**生产装配：
 
 1. ``character_binding`` —— 真实包导入（真实 OneBot 证据 matcher + 真实
-   ``/bind`` matcher）与真实 ``init_plugin``（``QQBindingCoordinator`` /
-   ``BindingWizard`` / ``CharacterBindingManager``）；两名不同用户经真实 QQ
+   ``/bind`` matcher）与真实 ``init_plugin``（``QQBindingWorkflow`` /
+   ``QQBindingWorkflow`` / ``CharacterBindingManager``）；两名不同用户经真实 QQ
    向导完成绑定，OneBot 证据经真实 ``get_msg`` 采集与核验。
 2. ``komari_roulette`` —— 真实组合根（``lifecycle`` 重载 + 真实 driver
    startup hook）在真实 binding / admission / PG 之上装配，并安装真实 QQ

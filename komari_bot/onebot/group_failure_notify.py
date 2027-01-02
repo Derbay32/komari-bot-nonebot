@@ -87,7 +87,7 @@ class _FailureNotificationCooldown(Protocol):
     ) -> bool: ...
 
 
-_VALID_IMAGE_DIAGNOSTIC_MODES = frozenset({"native", "delegated"})
+_VALID_IMAGE_DIAGNOSTIC_MODES = frozenset({"native"})
 _VALID_IMAGE_DIAGNOSTIC_STAGES = frozenset({"invalid", "download", "vision"})
 _VALID_IMAGE_DIAGNOSTIC_ERROR_TYPES = frozenset(
     {"invalid_index", "image_unavailable", "vision_failed"}
@@ -101,7 +101,7 @@ class ImageFailureDiagnostic:
     只包含模式、失败数量、去重排序后的失败阶段与归一化错误类型，供
     SUPERUSER 诊断卡渲染；绝不携带图片 URL、base64、视觉描述或消息正文。
     纵深防御（TSK-196 复审）：构造时运行时校验并确定性去重排序——mode 仅
-    native/delegated、stage 仅 invalid/download/vision、error type 仅
+    native、stage 仅 invalid/download/vision、error type 仅
     invalid_index/image_unavailable/vision_failed、failed_count 必须是
     正整数（bool 禁止）、stage/error 至少一项；恶意 URL/base64/CQ/换行值
     一律 ``ValueError``。renderer 只消费已验证对象。

@@ -1,4 +1,18 @@
-"""Komari Management 统一管理接口插件。"""
+"""Komari Management 统一管理接口插件。
+
+本包入口只承担薄框架职责（ADR-0017 / TSK-269）：
+
+1. 读取纯 dotenv 启动配置并声明插件元数据；
+2. 在 ASGI lifespan 开始前登记管理面 CORS 中间件（Starlette 在
+   ``lifespan.startup`` 时构建中间件栈，启动钩子内调用 ``add_middleware`` 会抛
+   ``RuntimeError``）；
+3. 在 ``driver.on_startup`` 中挂载完整管理面（导入本包不产生路由挂载副作用，
+   也不加载任何下游业务插件），随后按 ``api_registered`` 创建绑定修复服务；
+4. 在 ``driver.on_shutdown`` 中对称关闭。
+
+路由与受管资源清单、运行期装配入口都位于 :mod:`.api_runtime`，测试可直接导入
+并对任意 FastAPI 应用执行完整挂载。
+"""
 
 from __future__ import annotations
 
@@ -6,55 +20,19 @@ from nonebot import get_driver, get_plugin_config, logger
 from nonebot.plugin import PluginMetadata, require
 
 from komari_bot.config.prompt_storage import close_prompt_storage_if_created
-from komari_bot.plugins.embedding_provider.config_schema import (
-    DynamicConfigSchema as EmbeddingProviderConfigSchema,
-)
-from komari_bot.plugins.group_history_summary.config_schema import (
-    DynamicConfigSchema as GroupHistorySummaryConfigSchema,
-)
-from komari_bot.plugins.komari_chat.config_schema import KomariChatConfigSchema
-from komari_bot.plugins.komari_context.config_schema import (
-    KomariContextConfigSchema,
-)
-from komari_bot.plugins.komari_custom.config_schema import (
-    DynamicConfigSchema as CustomConfigSchema,
-)
-from komari_bot.plugins.komari_decision.config_schema import KomariDecisionConfigSchema
-from komari_bot.plugins.komari_decision.prompt_schema import (
-    DISPLAY_NAME as KOMARI_DECISION_PROMPT_DISPLAY_NAME,
-)
-from komari_bot.plugins.komari_help.config_schema import (
-    DynamicConfigSchema as HelpConfigSchema,
-)
-from komari_bot.plugins.komari_knowledge.config_schema import (
-    DynamicConfigSchema as KnowledgeConfigSchema,
-)
-from komari_bot.plugins.komari_memory.config_schema import KomariMemoryConfigSchema
-from komari_bot.plugins.komari_roulette.config_schema import (
-    DynamicConfigSchema as RouletteConfigSchema,
-)
-from komari_bot.plugins.komari_search.config_schema import (
-    DynamicConfigSchema as SearchConfigSchema,
-)
-from komari_bot.plugins.komari_sentry.config_schema import KomariSentryConfigSchema
-from komari_bot.plugins.sr.config_schema import (
-    DynamicConfigSchema as SrConfigSchema,
-)
-from komari_bot.plugins.user_data.config_schema import (
-    DynamicConfigSchema as UserDataConfigSchema,
-)
 
 from .announcement_repository import close_announcement_dispatch_repository
-from .api_runtime import ManagementApiComponents, register_management_api_for_driver
+from .api_runtime import (
+    prepare_management_cors_for_driver,
+    register_management_api_for_driver,
+)
 from .binding_repair_lifecycle import (
     start_binding_repair_service,
     stop_binding_repair_service,
 )
 from .config_schema import ManagementConfig
-from .managed_resources import ManagedConfigResource, ManagedPromptResource
 
 require("config_manager")
-from komari_bot.plugins import config_manager as config_manager_plugin
 
 config = get_plugin_config(ManagementConfig)
 
@@ -73,187 +51,21 @@ class PluginState:
         self.api_registered = False
 
 
-def _load_management_components() -> ManagementApiComponents:
-    """加载统一管理 API 所需的业务插件组件。"""
-    require("komari_knowledge")
-    from komari_bot.plugins import komari_knowledge as knowledge_plugin
-
-    require("komari_help")
-    from komari_bot.plugins import komari_help as help_plugin
-
-    require("komari_search")
-    from komari_bot.plugins import komari_search as search_plugin
-
-    require("user_ban")
-    from komari_bot.plugins import user_ban as user_ban_plugin
-
-    # komari_chat 仍作为受管配置资源 ``KomariChatConfigSchema`` 的来源声明；
-    # 管理面不再消费它的任何运行时符号。
-    require("komari_chat")
-
-    require("group_admission")
-    from komari_bot.plugins import group_admission as group_admission_plugin
-
-    require("character_binding")
-    from komari_bot.plugins import character_binding as character_binding_plugin
-
-    require("komari_roulette")
-    from komari_bot.plugins import komari_roulette as roulette_plugin
-
-    require("komari_decision")
-    from komari_bot.plugins import komari_decision as decision_plugin
-
-    require("komari_agent")
-    from komari_bot.plugins import komari_agent as agent_plugin
-
-    return ManagementApiComponents(
-        register_knowledge_api=knowledge_plugin.register_knowledge_api,
-        knowledge_engine_getter=knowledge_plugin.get_engine,
-        register_help_api=help_plugin.register_help_api,
-        help_engine_getter=help_plugin.get_engine,
-        register_search_api=search_plugin.register_search_api,
-        register_user_ban_api=user_ban_plugin.register_user_ban_api,
-        user_ban_service_getter=user_ban_plugin.get_service,
-        register_group_admission_api=group_admission_plugin.register_group_admission_api,
-        register_character_binding_repair_api=character_binding_plugin.register_character_binding_repair_api,
-        character_binding_repair_service_getter=character_binding_plugin.get_binding_repair_service,
-        register_roulette_management_api=roulette_plugin.register_roulette_management_api,
-        roulette_observation_getter=roulette_plugin.get_roulette_observation,
-        register_decision_api=decision_plugin.register_decision_api,
-        dsh_management_client_getter=agent_plugin.get_management_client,
-        config_resources=(
-            ManagedConfigResource(
-                resource_id="komari_context",
-                display_name="Komari Context",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "komari_context",
-                    KomariContextConfigSchema,
-                ),
-            ),
-            ManagedConfigResource(
-                resource_id="komari_memory",
-                display_name="Komari Memory",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "komari_memory",
-                    KomariMemoryConfigSchema,
-                ),
-            ),
-            ManagedConfigResource(
-                resource_id="komari_chat",
-                display_name="Komari Chat",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "komari_chat",
-                    KomariChatConfigSchema,
-                ),
-            ),
-            ManagedConfigResource(
-                resource_id="komari_knowledge",
-                display_name="Komari Knowledge",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "komari_knowledge",
-                    KnowledgeConfigSchema,
-                ),
-            ),
-            ManagedConfigResource(
-                resource_id="komari_help",
-                display_name="Komari Help",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "komari_help",
-                    HelpConfigSchema,
-                ),
-            ),
-            ManagedConfigResource(
-                resource_id="embedding_provider",
-                display_name="Embedding Provider",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "embedding_provider",
-                    EmbeddingProviderConfigSchema,
-                ),
-            ),
-            ManagedConfigResource(
-                resource_id="group_history_summary",
-                display_name="Group History Summary",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "group_history_summary",
-                    GroupHistorySummaryConfigSchema,
-                ),
-            ),
-            ManagedConfigResource(
-                resource_id="komari_decision",
-                display_name="Komari Decision",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "komari_decision",
-                    KomariDecisionConfigSchema,
-                ),
-            ),
-            ManagedConfigResource(
-                resource_id="komari_sentry",
-                display_name="Komari Sentry",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "komari_sentry",
-                    KomariSentryConfigSchema,
-                ),
-            ),
-            ManagedConfigResource(
-                resource_id="sr",
-                display_name="SR",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "sr",
-                    SrConfigSchema,
-                ),
-            ),
-            ManagedConfigResource(
-                resource_id="komari_roulette",
-                display_name="Komari Roulette",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "komari_roulette",
-                    RouletteConfigSchema,
-                ),
-            ),
-            ManagedConfigResource(
-                resource_id="user_data",
-                display_name="User Data",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "user_data",
-                    UserDataConfigSchema,
-                ),
-            ),
-            ManagedConfigResource(
-                resource_id="komari_search",
-                display_name="Komari Search",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "komari_search",
-                    SearchConfigSchema,
-                ),
-            ),
-            ManagedConfigResource(
-                resource_id="komari_custom",
-                display_name="Komari Custom",
-                manager_getter=lambda: config_manager_plugin.get_config_manager(
-                    "komari_custom",
-                    CustomConfigSchema,
-                ),
-            ),
-        ),
-        prompt_resources=(
-            ManagedPromptResource(
-                resource_id="komari_decision",
-                display_name=KOMARI_DECISION_PROMPT_DISPLAY_NAME,
-            ),
-        ),
-    )
-
-
 driver = get_driver()
 state = PluginState()
 
+# 只登记 CORS：不挂载路由、不加载业务插件、不产生日志（TSK-269）。
+prepare_management_cors_for_driver(driver=driver, config=config)
 
-state.api_registered = register_management_api_for_driver(
-    driver=driver,
-    config=config,
-    component_loader=_load_management_components,
-    logger=logger,
-)
+
+@driver.on_startup
+async def _mount_management_api() -> None:
+    """启动期挂载统一管理 API（声明式清单驱动，幂等）。"""
+    state.api_registered = register_management_api_for_driver(
+        driver=driver,
+        config=config,
+        logger=logger,
+    )
 
 
 @driver.on_startup

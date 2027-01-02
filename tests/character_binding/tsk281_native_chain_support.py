@@ -10,7 +10,7 @@ What stays real:
 * ``character_binding`` is imported for real (the ``tests/conftest`` package
   shim is removed): importing the package registers the real evidence matcher
   and the real ``/bind`` matcher, and ``init_plugin()`` installs the real
-  ``QQBindingCoordinator`` + ``BindingWizard``;
+  ``QQBindingWorkflow`` + ``QQBindingWorkflow``;
 * the global ``group_admission`` event gate is registered inside the isolated
   window by ``event_gate_context``;
 * OneBot evidence travels through a real ``OneBotBot.call_api("get_msg")`` call

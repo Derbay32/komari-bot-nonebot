@@ -11,6 +11,9 @@ import pytest
 
 from komari_bot.context.redis_store import MessageSchema
 from komari_bot.llm.content_budget import QUERY_TEXT_BUDGET, validate_text_budget
+from komari_bot.plugins.komari_chat.services.native_image import (
+    ChatImageDescriptor,
+)
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
 
 if TYPE_CHECKING:
@@ -81,6 +84,7 @@ def _build(
     memory: list[object] | None = None,
     knowledge: list[object] | None = None,
     uid_knowledge: list[tuple[str, object]] | None = None,
+    images: tuple[ChatImageDescriptor, ...] = (),
 ) -> ChatTaskData:
     current = _message(0, content="当前消息", user_id="u-0", nickname="当前用户")
     return data_module.build_chat_task_data(
@@ -99,6 +103,7 @@ def _build(
             search=True,
             fetch=False,
         ),
+        images=images,
     )
 
 
@@ -214,6 +219,30 @@ def test_exact_closed_shape_and_provenance() -> None:
         {"user_id": "u-0", "nickname": "当前用户", "character_name": "管理员"},
     ]
     assert facts["max_favorability_delta"] == 3
+
+
+def test_prepared_image_descriptors_are_carried_verbatim() -> None:
+    """Native image preparation is the only descriptor authority in Python."""
+    descriptors = (
+        ChatImageDescriptor(
+            index=0,
+            origin="quoted",
+            media_type="image/png",
+            byte_count=3,
+            sha256="a" * 64,
+        ),
+        ChatImageDescriptor(
+            index=1,
+            origin="current",
+            media_type="image/jpeg",
+            byte_count=5,
+            sha256="b" * 64,
+        ),
+    )
+
+    payload = cast("dict[str, Any]", _build(images=descriptors).to_dict())
+
+    assert payload["images"] == [descriptor.to_dict() for descriptor in descriptors]
 
 
 def test_recent_is_same_group_trigger_free_and_fifty_message_bounded() -> None:

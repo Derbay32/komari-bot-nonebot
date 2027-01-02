@@ -8,6 +8,11 @@ ADR-0012 与 CONTEXT.md「群聊准入」。
 ``get_runtime_state``，顶层同时重导出五个契约类型身份与
 ``register_group_admission_api`` 管理控制面装配入口。
 
+QQ 业务侧的准入事实由单一冻结适配器 ``QQAuthorityAdapter`` 承载，经
+``install_qq_authority`` / ``clear_qq_authority`` 原子装配与撤销；四钩子分散
+注册入口已物理删除（TSK-263）。准入门永不反向 import 消费方插件，适配器不
+解释准入策略（ADR-0012）。
+
 TSK-223 已落地管理 HTTP Adapter（``register_group_admission_api``，经
 ``komari_management`` 装配）与基础 status / telemetry 投影。
 TSK-224 已挂载全局事件前置钩子（``event_preprocessor``，经
@@ -53,17 +58,16 @@ from .management_api import register_group_admission_api
 from .qq import (
     QQ_ADMISSION_STATE_KEY,
     QQAdmissionToken,
+    QQAuthorityAdapter,
     QQBindClaim,
     QQEffectDecision,
     QQInitialBindRequest,
     QQVerifiedBindingSession,
+    clear_qq_authority,
     get_qq_admission_token,
+    install_qq_authority,
     qualify_qq_event,
     recheck_qq_effect,
-    register_qq_ban_checker,
-    register_qq_binding_session_resolver,
-    register_qq_group_resolver,
-    register_qq_initial_bind_claimer,
 )
 
 __plugin_meta__ = PluginMetadata(
@@ -80,20 +84,19 @@ __all__ = [
     "AdmissionRuntimeState",
     "AdmissionRuntimeStatus",
     "QQAdmissionToken",
+    "QQAuthorityAdapter",
     "QQBindClaim",
     "QQEffectDecision",
     "QQInitialBindRequest",
     "QQVerifiedBindingSession",
     "adjudicate",
+    "clear_qq_authority",
     "get_qq_admission_token",
     "get_runtime_state",
+    "install_qq_authority",
     "qualify_qq_event",
     "recheck_qq_effect",
     "register_group_admission_api",
-    "register_qq_ban_checker",
-    "register_qq_binding_session_resolver",
-    "register_qq_group_resolver",
-    "register_qq_initial_bind_claimer",
 ]
 
 

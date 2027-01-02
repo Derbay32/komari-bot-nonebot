@@ -204,7 +204,6 @@ def _chat_memory_stub(**overrides: object) -> SimpleNamespace:
         "memory_agent_lock_timeout_seconds": 5,
         "face_reaction_enabled": False,
         "face_reaction_id": "76",
-        "image_understanding_mode": "delegated",
         # TSK-194：图片下载预算 8 项字段（与配置 Schema/迁移 0015 默认值一致；
         # ImageDownloadPolicy.from_config 不再对缺字段回退隐藏默认，fixture 必须显式提供）
         "vision_image_download_max_count": 4,
@@ -1604,6 +1603,146 @@ def test_process_message_gracefully_handles_favorability_read_failure(
     assert failure.reaction_sent is False
 
 
+def _debug_reply_event(
+    reply_message: object,    *,
+    message_id: int = 456,
+    group_id: str = "debug-group-backfill",
+) -> _FakeEvent:
+    """Build a raw inbound group event quoting one message."""
+    reply = Reply.model_construct(
+        time=1,
+        message_type="group",
+        message_id=message_id,
+        real_id=message_id,
+        sender=Sender.model_construct(user_id=42, nickname="引用用户", card=""),
+        message=reply_message,
+    )
+    return _FakeEvent(
+        "看看引用",
+        reply=reply,
+        self_id=669293859,
+        group_id=group_id,
+        message=[],
+    )
+
+
+def test_generate_debug_reply_reports_midflight_admission_denial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """生成阶段被准入撤销时 debug 结果显式标记准入拒绝，不是空正文。"""
+    from tests.group_admission.chat_admission_support import (
+        ScriptedAdjudicate,
+        install_scripted_adjudicate,
+    )
+
+    scripted = ScriptedAdjudicate("restricted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    redis = _FakeRedisForDebug()
+    service = _FakeDshChat(content="不应生成", delta=0, reason="无变化")
+    handler = _build_handler(redis=redis, dsh_chat=service)
+
+    result = asyncio.run(
+        handler.generate_debug_reply(
+            group_id="debug-group-admission",
+            user_id="42",
+            user_nickname="测试用户",
+            content="看看群准入",
+        )
+    )
+
+    assert scripted.calls != []
+    assert result.reply == ""
+    assert result.admission_denied is True
+    assert service.calls == []
+    assert redis.pushed_messages == []
+
+
+def test_generate_debug_reply_backfills_empty_text_quoted_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """无正文引用消息经正式判定触发 get_msg 补取，补取正文进入生成输入。"""
+    redis = _FakeRedisForDebug()
+    service = _FakeDshChat(content="补取后回复", delta=0, reason="无变化")
+    handler = _build_handler(redis=redis, dsh_chat=service)
+    _patch_both_configs(monkeypatch, lambda: _chat_memory_stub())
+
+    event = _debug_reply_event([])
+    bot = _FakeBot(
+        {
+            "time": 1,
+            "message_type": "group",
+            "message_id": 456,
+            "real_id": 456,
+            "sender": {"user_id": 42, "nickname": "引用用户"},
+            "message": [{"type": "text", "data": {"text": "补取出来的正文"}}],
+        }
+    )
+
+    result = asyncio.run(
+        handler.generate_debug_reply(
+            group_id="debug-group-backfill",
+            user_id="42",
+            user_nickname="测试用户",
+            content="看看引用",
+            _bot=cast("Any", bot),
+            event=cast("Any", event),
+        )
+    )
+
+    refetched_context = cast("ReplyContext", service.calls[0]["reply_context"])
+    assert bot.calls == [456]
+    assert refetched_context.text == "补取出来的正文"
+    assert result.reply_to_message_id == "456"
+    assert result.reply == "补取后回复"
+    assert redis.pushed_messages == []
+
+
+def test_generate_debug_reply_backfills_quoted_image_segment_without_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """列表段图片只有 file、没有内联地址时同样触发 get_msg 补取图片。"""
+    redis = _FakeRedisForDebug()
+    service = _FakeDshChat(content="已读取补取图片", delta=0, reason="无变化")
+    handler = _build_handler(redis=redis, dsh_chat=service)
+    _patch_both_configs(monkeypatch, lambda: _chat_memory_stub())
+
+    event = _debug_reply_event([{"type": "image", "data": {"file": "abc.image"}}])
+    bot = _FakeBot(
+        {
+            "time": 1,
+            "message_type": "group",
+            "message_id": 456,
+            "real_id": 456,
+            "sender": {"user_id": 42, "nickname": "引用用户"},
+            "message": [
+                {
+                    "type": "image",
+                    "data": {"url": "https://example.com/backfilled.png"},
+                }
+            ],
+        }
+    )
+
+    result = asyncio.run(
+        handler.generate_debug_reply(
+            group_id="debug-group-backfill",
+            user_id="42",
+            user_nickname="测试用户",
+            content="看看引用图片",
+            _bot=cast("Any", bot),
+            event=cast("Any", event),
+        )
+    )
+
+    refetched_context = cast("ReplyContext", service.calls[0]["reply_context"])
+    assert bot.calls == [456]
+    assert refetched_context.image_sources == ("https://example.com/backfilled.png",)
+    assert refetched_context.image_count == 1
+    assert refetched_context.has_visible_image is True
+    assert result.reply_to_message_id == "456"
+    assert redis.pushed_messages == []
+
+
 def test_generate_debug_reply_refetches_quoted_image_without_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1659,6 +1798,192 @@ def test_generate_debug_reply_refetches_quoted_image_without_url(
     assert refetched_context.image_sources == ("https://example.com/refetched.png",)
     assert result.reply_to_message_id == "456"
     assert redis.pushed_messages == []
+
+
+# ── 引用补取准入拒绝与生成期准入撤销（ADR-0012 / TSK-265）──
+
+
+class _AdmissionDeniedDshChat:
+    """生成阶段被准入撤销的 DSH 双重：只返回显式拒绝终态。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    async def generate(
+        self,
+        *,
+        message: MessageSchema,
+        recent_messages: Sequence[MessageSchema],
+        reply_context: ReplyContext | None,
+        recall_session: HindsightRecallSession,
+        request_trace_id: str,
+        config: ChatConfigLike,
+        bot_nickname: str,
+        caller_is_superuser: bool = False,
+        image_urls: Sequence[str] | None = None,
+    ) -> ReplyResult:
+        del recall_session, config
+        self.calls.append(
+            {
+                "message": message,
+                "recent_messages": recent_messages,
+                "reply_context": reply_context,
+                "request_trace_id": request_trace_id,
+                "bot_nickname": bot_nickname,
+                "caller_is_superuser": caller_is_superuser,
+                "image_urls": image_urls,
+            }
+        )
+        return ReplyResult(content="", admission_denied=True)
+
+
+def _debug_refetch_denied_context() -> ReplyContext:
+    """需要平台补取的引用上下文（图片缺可下载 URL）。"""
+    return ReplyContext(
+        source_side="user",
+        message_id="456",
+        user_id="42",
+        user_nickname="引用用户",
+        text="图呢",
+        image_sources=(),
+        image_count=1,
+        has_visible_image=False,
+    )
+
+
+def test_generate_debug_reply_refetch_denied_is_admission_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """引用补取被准入拒绝：debug 结果是显式拒绝终态，不读取缓冲也不生成。"""
+    from tests.group_admission.chat_admission_support import (
+        ScriptedAdjudicate,
+        install_scripted_adjudicate,
+    )
+
+    scripted = ScriptedAdjudicate("restricted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    redis = _FakeRedisForDebug()
+    service = _FakeDshChat(content="不应生成")
+    handler = _build_handler(redis=redis, dsh_chat=service)
+    _patch_both_configs(monkeypatch, lambda: _chat_memory_stub())
+    bot = _FakeBot()
+
+    result = asyncio.run(
+        handler.generate_debug_reply(
+            group_id="debug-group-refetch-denied",
+            user_id="42",
+            user_nickname="测试用户",
+            content="看看引用图片",
+            _bot=cast("Any", bot),
+            reply_context=_debug_refetch_denied_context(),
+            request_trace_id="debug-refetch-denied",
+        )
+    )
+
+    assert scripted.calls != [], "chat.group_read 读取前未调用 adjudicate"
+    assert result.admission_denied is True
+    assert result.reply == ""
+    assert bot.calls == [], "受限时不得发生 get_msg 平台读取"
+    assert service.calls == [], "受限时不得进入生成"
+    assert redis.buffer_calls == [], "受限时不得读取近期上下文"
+    assert redis.pushed_messages == []
+
+
+def test_generate_debug_reply_refetch_denied_through_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """事件驱动的引用补取被拒绝时同样是显式准入拒绝终态。"""
+    from tests.group_admission.chat_admission_support import (
+        ScriptedAdjudicate,
+        install_scripted_adjudicate,
+    )
+
+    scripted = ScriptedAdjudicate("restricted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    redis = _FakeRedisForDebug()
+    service = _FakeDshChat(content="不应生成")
+    handler = _build_handler(redis=redis, dsh_chat=service)
+    _patch_both_configs(monkeypatch, lambda: _chat_memory_stub())
+    bot = _FakeBot()
+    event = _debug_reply_event([{"type": "image", "data": {"file": "abc.image"}}])
+
+    result = asyncio.run(
+        handler.generate_debug_reply(
+            group_id="debug-group-refetch-denied-event",
+            user_id="42",
+            user_nickname="测试用户",
+            content="看看引用图片",
+            _bot=cast("Any", bot),
+            event=cast("Any", event),
+            request_trace_id="debug-refetch-denied-event",
+        )
+    )
+
+    assert scripted.calls != [], "chat.group_read 读取前未调用 adjudicate"
+    assert result.admission_denied is True
+    assert result.reply == ""
+    assert bot.calls == []
+    assert service.calls == []
+    assert redis.buffer_calls == []
+
+
+def test_generation_admission_denied_is_silent_normal_control_flow(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """生成期准入撤销是正常静默控制流：无 WARNING、无失败诊断、无输出。"""
+    import logging
+
+    redis = _FakeRedisForDebug()
+    service = _AdmissionDeniedDshChat()
+    handler = _build_handler(redis=redis, dsh_chat=cast("Any", service))
+    _patch_both_configs(
+        monkeypatch,
+        lambda: _chat_memory_stub(
+            bot_nickname="小鞠",
+            face_reaction_enabled=False,
+            error_notify_enabled=False,
+        ),
+    )
+    failures = _record_failures(monkeypatch, handler)
+    sent: list[object] = []
+
+    async def _send_reply(pending: PendingReply) -> ReplyDeliveryResult:
+        sent.append(pending)
+        return ReplyDeliveryResult.delivered(platform_message_id="1")
+
+    async def _dummy_reaction() -> None:
+        return None
+
+    event = _FakeEvent(
+        "准入撤销",
+        user_id="user-denied",
+        group_id="group-denied",
+        message_id="msg-denied",
+        nickname="受限用户",
+        platform_summoned=True,
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        result = asyncio.run(
+            _process_message(
+                handler,
+                event,
+                send_reply=_send_reply,
+                on_reply_triggered=_dummy_reaction,
+            )
+        )
+
+    assert len(service.calls) == 1, "用例必须真的走到生成阶段"
+    assert result is None
+    assert failures.failures == [], "准入撤销不得产生空回复失败诊断"
+    assert sent == []
+    # 当前消息的保留仍由本次判定事实（retention=normal）决定，与回复压制无关。
+    assert [m.message_id for m in redis.pushed_messages] == ["msg-denied"]
+    warnings = [
+        record for record in caplog.records if record.levelno >= logging.WARNING
+    ]
+    assert warnings == [], "准入撤销不得记录 WARNING"
 
 
 # ── 表情反应前置 + 失败分流 测试 ──

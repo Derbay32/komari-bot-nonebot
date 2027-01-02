@@ -684,7 +684,11 @@ async def test_old_api_authority_chain_allows_then_rejects_the_same_token(
     from komari_bot.plugins import group_admission
     from komari_bot.plugins.user_ban.service import UserBanService
     from tests.group_admission.management_support import prepare_control_plane
-    from tests.group_admission.qq_admission_support import QQProbeBot, make_group_at
+    from tests.group_admission.qq_admission_support import (
+        QQProbeBot,
+        install_qq_authority_adapter,
+        make_group_at,
+    )
     from tests.group_admission.registry_isolation_support import (
         registry_isolation_context,
     )
@@ -728,10 +732,11 @@ async def test_old_api_authority_chain_allows_then_rejects_the_same_token(
         )
         try:
             with registry_isolation_context():
-                group_admission.register_qq_group_resolver(
-                    resolve_group, member_resolver=resolve_member
+                install_qq_authority_adapter(
+                    resolve_group=resolve_group,
+                    member_resolver=resolve_member,
+                    ban_checker=ban_checker,
                 )
-                group_admission.register_qq_ban_checker(ban_checker)
                 try:
                     token = await group_admission.qualify_qq_event(bot, event)
                     assert token is not None, (
@@ -808,8 +813,7 @@ async def test_old_api_authority_chain_allows_then_rejects_the_same_token(
                     assert remapped.allowed is False
                     assert remapped.reason_code == "scope_mismatch"
                 finally:
-                    group_admission.register_qq_group_resolver(None)
-                    group_admission.register_qq_ban_checker(None)
+                    group_admission.clear_qq_authority()
         finally:
             with suppress(Exception):
                 await ban_service.unban_user(
@@ -940,7 +944,10 @@ async def _mint_business_token(
     message_id: str,
 ) -> tuple[Any, Any, Any]:
     from komari_bot.plugins import group_admission
-    from tests.group_admission.qq_admission_support import QQProbeBot, make_group_at
+    from tests.group_admission.qq_admission_support import (
+        QQProbeBot,
+        make_group_at,
+    )
 
     bot = QQProbeBot(self_id=current.app_id)
     event = make_group_at(
@@ -969,6 +976,9 @@ async def test_installed_matcher_commits_valid_token_and_captures_real_sdk_paylo
     )
     from komari_bot.plugins.user_ban.service import UserBanService
     from tests.group_admission.management_support import prepare_control_plane
+    from tests.group_admission.qq_admission_support import (
+        install_qq_authority_adapter,
+    )
     from tests.group_admission.runtime_support import (
         AdmissionStorageFake,
         stored_policy,
@@ -1008,10 +1018,11 @@ async def test_installed_matcher_commits_valid_token_and_captures_real_sdk_paylo
                 str(member_qq_value), cast("Any", scope)
             )
 
-        group_admission.register_qq_group_resolver(
-            resolve_group, member_resolver=resolve_member
+        install_qq_authority_adapter(
+            resolve_group=resolve_group,
+            member_resolver=resolve_member,
+            ban_checker=ban_checker,
         )
-        group_admission.register_qq_ban_checker(ban_checker)
         try:
             token, _mint_bot, event = await _mint_business_token(
                 current, "installed-green-1"
@@ -1049,8 +1060,7 @@ async def test_installed_matcher_commits_valid_token_and_captures_real_sdk_paylo
             finally:
                 clear_roulette_qq_runtime()
         finally:
-            group_admission.register_qq_group_resolver(None)
-            group_admission.register_qq_ban_checker(None)
+            group_admission.clear_qq_authority()
             with suppress(Exception):
                 await ban_service.unban_user(
                     user_id=str(member_qq), target_scope="command"
@@ -1074,6 +1084,9 @@ async def test_installed_matcher_business_gate_reads_live_authority_for_same_tok
     )
     from komari_bot.plugins.user_ban.service import UserBanService
     from tests.group_admission.management_support import prepare_control_plane
+    from tests.group_admission.qq_admission_support import (
+        install_qq_authority_adapter,
+    )
     from tests.group_admission.runtime_support import (
         AdmissionStorageFake,
         stored_policy,
@@ -1113,10 +1126,11 @@ async def test_installed_matcher_business_gate_reads_live_authority_for_same_tok
             )
             return decision.allowed
 
-        group_admission.register_qq_group_resolver(
-            resolve_group, member_resolver=resolve_member
+        install_qq_authority_adapter(
+            resolve_group=resolve_group,
+            member_resolver=resolve_member,
+            ban_checker=ban_checker,
         )
-        group_admission.register_qq_ban_checker(ban_checker)
         install_roulette_qq_runtime(
             service=service,
             business_gate=business_gate,
@@ -1204,8 +1218,7 @@ async def test_installed_matcher_business_gate_reads_live_authority_for_same_tok
             )
         finally:
             clear_roulette_qq_runtime()
-            group_admission.register_qq_group_resolver(None)
-            group_admission.register_qq_ban_checker(None)
+            group_admission.clear_qq_authority()
             with suppress(Exception):
                 await ban_service.unban_user(
                     user_id=str(member_qq), target_scope="command"
@@ -1241,6 +1254,9 @@ async def test_installed_handler_rechecks_authority_inside_the_group_lock(
     )
     from komari_bot.plugins.user_ban.service import UserBanService
     from tests.group_admission.management_support import prepare_control_plane
+    from tests.group_admission.qq_admission_support import (
+        install_qq_authority_adapter,
+    )
     from tests.group_admission.runtime_support import (
         AdmissionStorageFake,
         stored_policy,
@@ -1284,10 +1300,11 @@ async def test_installed_handler_rechecks_authority_inside_the_group_lock(
             )
             return decision.allowed
 
-        group_admission.register_qq_group_resolver(
-            resolve_group, member_resolver=resolve_member
+        install_qq_authority_adapter(
+            resolve_group=resolve_group,
+            member_resolver=resolve_member,
+            ban_checker=ban_checker,
         )
-        group_admission.register_qq_ban_checker(ban_checker)
         install_roulette_qq_runtime(
             service=service,
             business_gate=business_gate,
@@ -1335,8 +1352,7 @@ async def test_installed_handler_rechecks_authority_inside_the_group_lock(
             )
         finally:
             clear_roulette_qq_runtime()
-            group_admission.register_qq_group_resolver(None)
-            group_admission.register_qq_ban_checker(None)
+            group_admission.clear_qq_authority()
             with suppress(Exception):
                 await ban_service.unban_user(
                     user_id=str(member_qq), target_scope="command"
@@ -1360,6 +1376,9 @@ async def test_installed_matcher_never_borrows_a_token_across_groups(
     )
     from komari_bot.plugins.user_ban.service import UserBanService
     from tests.group_admission.management_support import prepare_control_plane
+    from tests.group_admission.qq_admission_support import (
+        install_qq_authority_adapter,
+    )
     from tests.group_admission.runtime_support import (
         AdmissionStorageFake,
         stored_policy,
@@ -1391,10 +1410,11 @@ async def test_installed_matcher_never_borrows_a_token_across_groups(
 
     async with harness.scope("iso-a") as group_a, harness.scope("iso-b") as group_b:
         resolve_group, resolve_member = await _real_binding_resolvers(harness)
-        group_admission.register_qq_group_resolver(
-            resolve_group, member_resolver=resolve_member
+        install_qq_authority_adapter(
+            resolve_group=resolve_group,
+            member_resolver=resolve_member,
+            ban_checker=ban_checker,
         )
-        group_admission.register_qq_ban_checker(ban_checker)
         install_roulette_qq_runtime(
             service=service,
             business_gate=business_gate,
@@ -1444,7 +1464,6 @@ async def test_installed_matcher_never_borrows_a_token_across_groups(
             assert bot_b.calls[0][1]["msg_id"] == "iso-b-1"
         finally:
             clear_roulette_qq_runtime()
-            group_admission.register_qq_group_resolver(None)
-            group_admission.register_qq_ban_checker(None)
+            group_admission.clear_qq_authority()
             with suppress(Exception):
                 await ban_service.close()

@@ -20,7 +20,6 @@ from nonebot.adapters.onebot.v11 import (
     Bot,
     GroupMessageEvent,
     Message,
-    MessageSegment,
     PrivateMessageEvent,
 )
 from nonebot.adapters.onebot.v11.event import Reply, Sender
@@ -472,29 +471,6 @@ def test_extract_public_flag_only_consumes_leading_flag(debug_commands: Any) -> 
     )
 
 
-def test_reply_context_extracts_message_text_and_images(debug_commands: Any) -> None:
-    """引用消息为 OneBot Message 时同时提取文本与图片。"""
-    message = Message(
-        [
-            MessageSegment.text("引用文本"),
-            MessageSegment("image", {"url": "https://example.com/a.png"}),
-        ]
-    )
-    reply = SimpleNamespace(
-        message=message,
-        message_id=321,
-        sender=SimpleNamespace(user_id=1001, card="", nickname="引用用户"),
-    )
-    event = SimpleNamespace(reply=reply, self_id=669293859)
-
-    context = debug_commands._build_reply_context_from_event(event)
-
-    assert context is not None
-    assert context.text == "引用文本"
-    assert context.message_id == "321"
-    assert context.image_sources == ("https://example.com/a.png",)
-
-
 # ─── spy helpers ───────────────────────────────────────────────
 
 
@@ -569,16 +545,13 @@ async def test_notify_on_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """.debug notify on 成功后回复✅提示。"""
-    mock_updated = SimpleNamespace(error_notify_enabled=True)
-    monkeypatch.setattr(
-        debug_commands,
-        "_komari_context_config_mgr",
-        SimpleNamespace(
-            update_field_async=_make_async_spy(
-                SimpleNamespace(), "_x", return_value=mock_updated
-            ),
-        ),
-    )
+    calls: list[bool] = []
+
+    async def _set_enabled(*, enabled: bool) -> bool:
+        calls.append(enabled)
+        return enabled
+
+    monkeypatch.setattr(debug_commands, "set_error_notify_enabled", _set_enabled)
 
     async with app.test_matcher(debug_commands.debug_notify) as ctx:
         bot = _create_onebot_bot(ctx)
@@ -589,6 +562,8 @@ async def test_notify_on_success(
         ctx.should_call_send(event, "✅ 回复失败 SUPERUSER 通知已开启", bot=bot)
         ctx.should_finished()
 
+    assert calls == [True]
+
 
 @pytest.mark.asyncio
 async def test_notify_off_success(
@@ -597,16 +572,13 @@ async def test_notify_off_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """.debug notify off 成功后回复✅提示。"""
-    mock_updated = SimpleNamespace(error_notify_enabled=False)
-    monkeypatch.setattr(
-        debug_commands,
-        "_komari_context_config_mgr",
-        SimpleNamespace(
-            update_field_async=_make_async_spy(
-                SimpleNamespace(), "_x", return_value=mock_updated
-            ),
-        ),
-    )
+    calls: list[bool] = []
+
+    async def _set_enabled(*, enabled: bool) -> bool:
+        calls.append(enabled)
+        return enabled
+
+    monkeypatch.setattr(debug_commands, "set_error_notify_enabled", _set_enabled)
 
     async with app.test_matcher(debug_commands.debug_notify) as ctx:
         bot = _create_onebot_bot(ctx)
@@ -616,6 +588,8 @@ async def test_notify_off_success(
         ctx.should_pass_rule(matcher=debug_commands.debug_notify)
         ctx.should_call_send(event, "✅ 回复失败 SUPERUSER 通知已关闭", bot=bot)
         ctx.should_finished()
+
+    assert calls == [False]
 
 
 @pytest.mark.asyncio
@@ -632,8 +606,8 @@ async def test_notify_toggle_failure(
 
     monkeypatch.setattr(
         debug_commands,
-        "_komari_context_config_mgr",
-        SimpleNamespace(update_field_async=_fail_update_field_async),
+        "set_error_notify_enabled",
+        _fail_update_field_async,
     )
 
     async with app.test_matcher(debug_commands.debug_notify) as ctx:

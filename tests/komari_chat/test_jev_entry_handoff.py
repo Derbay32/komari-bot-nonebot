@@ -392,12 +392,11 @@ def _install_summary(monkeypatch: pytest.MonkeyPatch, world: _World) -> None:
         "config_manager",
         SimpleNamespace(get=lambda: summary_config),
     )
-    # TSK-188：总结失败通知经既有 config_manager factory 读取 komari_context 资源。
+    # TSK-188：总结失败通知经 komari_context 顶层配置入口读取通知策略。
     monkeypatch.setattr(
         summary_module,
-        "_context_config_manager",
-        SimpleNamespace(get=lambda: memory_config),
-        raising=False,
+        "get_context_config",
+        lambda: memory_config,
     )
     monkeypatch.setattr(summary_module, "adjudicate", _admit_all)
     monkeypatch.setattr(summary_module, "effect_business_admitted", _admit_asset)
@@ -421,6 +420,7 @@ def _install_summary(monkeypatch: pytest.MonkeyPatch, world: _World) -> None:
             filter_label="最近消息",
             time_range="now",
             history_fetch=None,
+            admission_denied=False,
         )
 
     monkeypatch.setattr(summary_module, "check_group_history_supported", _supported)

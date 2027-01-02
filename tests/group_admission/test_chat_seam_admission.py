@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
     from komari_bot.context.redis_store import MessageSchema
+    from komari_bot.plugins.komari_chat.services.image_downloader import (
+        ImageMediaType,
+    )
 
 pytestmark = pytest.mark.group_admission_acceptance
 GROUP_ID = 100
@@ -59,9 +62,9 @@ class _DL:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    async def download(self, url: str) -> str | None:
+    async def download(self, url: str) -> tuple[ImageMediaType, bytes] | None:
         self.calls.append(url)
-        return "data:image/png;base64,QQ=="
+        return ("image/png", b"QQ==")
 
     async def close(self) -> None:
         return None
@@ -78,11 +81,10 @@ async def test_image_download_restricted_blocks_download(
     s = ScriptedAdjudicate("restricted")
     install_scripted_adjudicate(monkeypatch, s)
     dl = _DL()
-    monkeypatch.setattr(native_image, "ImageDownloadSession", lambda _policy: dl)
     images = native_image.NativeImageInput(
         quoted_sources=["https://example.com/a.png"], current_sources=[],
         policy=_pol(), admission_guard=lambda: effect_business_admitted(group_id=GROUP_ID),
-        group_id=str(GROUP_ID), request_trace_id="test-image",
+        request_trace_id="test-image", downloader=dl,
     )
     try:
         with pytest.raises(native_image.ImageChunkAdmissionError):
@@ -603,7 +605,24 @@ async def test_debug_public_restricted_blocks_group_public_output(
     )
     assert s.calls != [], "chat.debug_public 群公开输出前未调用 adjudicate"
     assert result.reply == "", "受限准入下 debug 群公开输出应被安静丢弃"
+    assert result.admission_denied is True
     assert result.request_id == "debug-1"
+
+
+def test_chat_top_level_surface_owns_debug_reply_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TSK-265：聊天顶层调试入口只接收原始事件，不再收预解析图片/引用。"""
+    import inspect
+
+    mod = _fresh_chat_module(monkeypatch)
+
+    assert set(mod.__all__) == {"DebugReplyResult", "generate_debug_reply"}
+    assert mod.DebugReplyResult.__name__ == "DebugReplyResult"
+    parameters = inspect.signature(mod.generate_debug_reply).parameters
+    assert "event" in parameters
+    assert "image_urls" not in parameters
+    assert "reply_context" not in parameters
 
 
 def _fresh_chat_module(monkeypatch: pytest.MonkeyPatch) -> Any:

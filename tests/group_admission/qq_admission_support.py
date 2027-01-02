@@ -34,6 +34,7 @@ from tests.group_admission.registry_isolation_support import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from contextlib import AbstractContextManager
 
 APP_ID = "app-tsk274"
@@ -250,6 +251,60 @@ class ForgedGroupAtMessageCreateEvent(GroupAtMessageCreateEvent):
     """A subclass must not enter the exact QQ event allow-list."""
 
 
+async def _no_claim(_request: Any) -> None:
+    """Inert claimer: this adapter mints no initial ``/bind`` challenge."""
+
+
+async def _no_session(
+    _app_id: str,
+    _group_openid: str,
+    _member_openid: str,
+) -> None:
+    """Inert session resolver: this adapter has no verified binding session."""
+
+
+async def _not_banned(_member_qq: int, _scope: str) -> bool:
+    """Inert ban checker: nothing is banned."""
+    return False
+
+
+def _never_current(_value: Any) -> bool:
+    """Inert freshness predicate: no record counts as current."""
+    return False
+
+
+def install_qq_authority_adapter(
+    *,
+    resolve_group: Callable[[str, str], Awaitable[int | None]],
+    member_resolver: Callable[[str, str, str], Awaitable[int | None]] | None = None,
+    claimer: Callable[[Any], Awaitable[Any]] | None = None,
+    session_resolver: Callable[[str, str, str], Awaitable[Any]] | None = None,
+    ban_checker: Callable[[int, str], Awaitable[bool]] | None = None,
+    claim_is_current: Callable[[Any], bool] | None = None,
+    binding_session_is_current: Callable[[Any], bool] | None = None,
+) -> Any:
+    """Install one real ``QQAuthorityAdapter`` from explicit test callables.
+
+    TSK-263 collapsed the four registration hooks into one atomic adapter, so a
+    test that needs *any* capability installs the whole surface.  Omitted
+    capabilities are present but inert: no claim, no verified session, nobody
+    banned, nothing current.  Nothing is fabricated as an always-true authority,
+    and every call goes through the production ``install_qq_authority``.
+    """
+    package = admission_package()
+    adapter = package.QQAuthorityAdapter(
+        resolve_group=resolve_group,
+        claim_initial_bind=claimer or _no_claim,
+        resolve_binding_session=session_resolver or _no_session,
+        is_command_banned=ban_checker or _not_banned,
+        claim_is_current=claim_is_current or _never_current,
+        binding_session_is_current=binding_session_is_current or _never_current,
+        resolve_member=member_resolver,
+    )
+    package.install_qq_authority(adapter)
+    return adapter
+
+
 def admission_package() -> Any:
     """Load the real package and fail clearly while the production seam is red."""
     return importlib.import_module("komari_bot.plugins.group_admission")
@@ -308,6 +363,7 @@ __all__ = [
     "admission_package",
     "dispatch_qq",
     "event_gate_context",
+    "install_qq_authority_adapter",
     "make_c2c",
     "make_direct_message",
     "make_group_at",

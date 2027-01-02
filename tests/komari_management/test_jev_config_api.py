@@ -24,7 +24,9 @@ from fastapi import FastAPI
 from komari_bot.config.typed_config import ensure_typed_config_model
 from komari_bot.plugins.config_manager import ConfigSnapshot
 from komari_bot.plugins.komari_decision.services.jev_request import (
-    configured_jev_request,
+    JevExchangeSuccess,
+    QuestionPlan,
+    execute_jev_request,
 )
 from komari_bot.plugins.komari_management.config_api import (
     API_PREFIX,
@@ -34,10 +36,9 @@ from komari_bot.plugins.komari_management.managed_resources import (
     ManagedConfigResource,
 )
 from tests.komari_decision.test_jev_request import (
-    CHOICE_QUESTION,
-    NOUL_QUESTION,
+    PROMPT_DATA,
     ScriptedTypesafeTransport,
-    state_payload,
+    conversation_state_payload,
     system_one_payload,
 )
 
@@ -397,19 +398,22 @@ async def test_saved_config_drives_real_sdk_request(
             etag = written.headers["etag"]
 
     transport = ScriptedTypesafeTransport(system_one_payload)
-    async with configured_jev_request(
-        manager.config, transport=transport
-    ) as sdk_client:
-        answer = await sdk_client.system_one(
-            state=state_payload(),
-            questions={"chat": CHOICE_QUESTION, "summary": NOUL_QUESTION},
-        )
+    outcome = await execute_jev_request(
+        config=manager.config,
+        conversation_state=conversation_state_payload(),
+        prompt_data=PROMPT_DATA,
+        plan=QuestionPlan(reply=True, retention=True, summary=True),
+        transport=transport,
+    )
 
+    assert isinstance(outcome, JevExchangeSuccess)
     assert len(transport.requests) == 1
     sent = transport.requests[0]
     assert str(sent.url) == f"{SAVED_BASE_URL}/v1/systemone"
     assert sent.headers["authorization"] == f"Bearer {DUMMY_API_KEY}"
     assert transport.request_json()["model"] == "jev-1.14.0"
-    assert answer.choices["chat"].choice in {"reply", "silent"}
-    assert 0.0 <= answer.nouls["summary"].noul <= 1.0
+    assert outcome.answers.reply is not None
+    assert outcome.answers.reply.value in {"required", "optional", "silent"}
+    assert outcome.answers.summary is not None
+    assert 0.0 <= outcome.answers.summary <= 1.0
     assert transport.closed is True

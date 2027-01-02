@@ -17,12 +17,17 @@ class ReplyResult:
     boundary for native image failures. No remote memory target is carried: a
     confirmed delivery merges the reply into the group's own conversation
     segment instead of freezing a per-reply retain target.
+
+    ``admission_denied`` is the explicit group-admission denial terminal
+    (ADR-0012): the generation seams that stop on a revoked policy set it so
+    callers never have to reinterpret an empty body as a silent refusal.
     """
 
     content: str
     favorability_delta: int | None = None
     favorability_reason: str | None = None
     image_failure_summary: ImageFailureSummary | None = None
+    admission_denied: bool = False
 
 
 __all__ = ["ReplyResult"]

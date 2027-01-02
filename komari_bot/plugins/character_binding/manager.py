@@ -8,45 +8,33 @@
 from __future__ import annotations
 
 import asyncio
-import unicodedata
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nonebot import logger
 from sqlalchemy.exc import IntegrityError
 
-from .database import CharacterBindingDB, _open_session
+from .domain import (
+    MAX_CHARACTER_NAME_LENGTH,
+    BindingConflictError,
+    BindingPersistenceError,
+    CharacterNameValidationError,
+    GroupBindingRecord,
+    character_name_key,
+    validate_character_name,
+)
+from .transaction import (
+    BindingTransaction,
+    check_storage_ready,
+    load_binding_snapshot,
+    load_legacy_character_name,
+    new_session,
+)
 
-MAX_CHARACTER_NAME_LENGTH = 64
-_EMPTY_NAME_ERROR = "角色名不能为空"
-_NAME_TOO_LONG_ERROR = f"角色名不能超过 {MAX_CHARACTER_NAME_LENGTH} 个 Unicode 字符"
-_UNSAFE_NAME_ERROR = "角色名不能包含换行或控制字符"
-_UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
-
-class CharacterNameValidationError(ValueError):
-    """角色名不满足输入约束。"""
-
-
-class BindingConflictError(RuntimeError):
-    """群、成员身份或同群角色名发生冲突。"""
-
-
-class BindingPersistenceError(RuntimeError):
-    """角色绑定无法安全持久化或读取。"""
-
-
-@dataclass(frozen=True, slots=True)
-class GroupBindingRecord:
-    """快照中的一条群成员资料。"""
-
-    app_id: str
-    group_id: str
-    group_openid: str
-    member_qq: str
-    member_openid: str
-    character_name: str | None
-    character_name_key: str | None
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 
 def _require_current_onebot_identity(
@@ -60,26 +48,6 @@ def _require_current_onebot_identity(
     ):
         raise BindingPersistenceError("暂时无法确认本群身份")
     return current
-
-
-def validate_character_name(character_name: str) -> str:
-    """整理并校验角色名，返回可展示的规范文本。"""
-    if not isinstance(character_name, str):
-        raise CharacterNameValidationError(_EMPTY_NAME_ERROR)
-    if any(unicodedata.category(char) in _UNSAFE_CATEGORIES for char in character_name):
-        raise CharacterNameValidationError(_UNSAFE_NAME_ERROR)
-
-    normalized = " ".join(character_name.split())
-    if not normalized:
-        raise CharacterNameValidationError(_EMPTY_NAME_ERROR)
-    if len(normalized) > MAX_CHARACTER_NAME_LENGTH:
-        raise CharacterNameValidationError(_NAME_TOO_LONG_ERROR)
-    return normalized
-
-
-def character_name_key(character_name: str) -> str:
-    """生成同群唯一性使用的 NFKC + casefold 比较键。"""
-    return unicodedata.normalize("NFKC", character_name).casefold()
 
 
 @dataclass(slots=True)
@@ -100,10 +68,20 @@ def get_manager() -> CharacterBindingManager:
 
 
 class CharacterBindingManager:
-    """持有角色资料快照并协调 PostgreSQL 原子写入。"""
+    """持有角色资料快照并协调 PostgreSQL 原子写入。
 
-    def __init__(self) -> None:
-        self._database = CharacterBindingDB()
+    ``session_factory`` 是唯一的会话接缝：默认走规范事务持久化侧的
+    :func:`~.transaction.new_session`，测试可在构造时注入替代实现。
+    """
+
+    def __init__(
+        self,
+        *,
+        session_factory: Callable[[], AsyncSession] | None = None,
+    ) -> None:
+        self._session_factory: Callable[[], AsyncSession] = (
+            session_factory or new_session
+        )
         self._records: tuple[GroupBindingRecord, ...] = ()
         self._lock = asyncio.Lock()
         self._initialized = False
@@ -128,11 +106,12 @@ class CharacterBindingManager:
             if self._initialized:
                 return
             try:
-                await self._database.initialize()
-                rows = await self._database.load_all()
+                await check_storage_ready(session_factory=self._session_factory)
+                rows = await load_binding_snapshot(
+                    session_factory=self._session_factory
+                )
                 snapshot = self._build_snapshot(rows)
             except Exception as error:
-                await self._close_database_after_failure()
                 self._records = ()
                 logger.error(
                     "[CharacterBinding] PostgreSQL 初始化失败，使用空绑定快照降级: error_type={}",
@@ -168,7 +147,7 @@ class CharacterBindingManager:
         )
 
     async def _refresh_snapshot_locked(self) -> None:
-        rows = await self._database.load_all()
+        rows = await load_binding_snapshot(session_factory=self._session_factory)
         self._records = self._build_snapshot(rows)
 
     async def refresh_snapshot(self) -> None:
@@ -194,7 +173,7 @@ class CharacterBindingManager:
         只允许在确认正式删除已提交后调用：按 ``(app_id, group_openid)`` 移除
         整组（``member_openid`` 为空）或单个成员关系，绝不触碰其他成员/群；
         不重载全表、不新增 schema。持 ``_lock`` 与在途快照重建串行，使读+
-        发布原子，避免旧 ``load_all`` 读数回填已删身份。
+        发布原子，避免旧快照读数回填已删身份。
         """
         target_app = str(app_id)
         target_group = str(group_openid)
@@ -220,12 +199,6 @@ class CharacterBindingManager:
                 )
             )
 
-    async def _close_database_after_failure(self) -> None:
-        try:
-            await self._database.close()
-        except Exception:
-            logger.exception("[CharacterBinding] 初始化失败后的数据库清理失败")
-
     async def close(self) -> None:
         """清空快照和全局引用；不销毁共享 ORM engine。"""
         if state.manager is self:
@@ -234,7 +207,6 @@ class CharacterBindingManager:
         async with self._lock:
             self._records = ()
             self._initialized = False
-            await self._database.close()
 
     async def bind_group_member(
         self,
@@ -255,9 +227,7 @@ class CharacterBindingManager:
                 raise BindingPersistenceError(  # noqa: TRY003
                     "character_binding 数据库尚未初始化"
                 )
-            from .transaction import BindingTransaction
-
-            session = _open_session()
+            session = self._session_factory()
             try:
                 async with session.begin():
                     transaction = BindingTransaction(session)
@@ -316,9 +286,7 @@ class CharacterBindingManager:
                 raise BindingPersistenceError(  # noqa: TRY003
                     "character_binding 数据库尚未初始化"
                 )
-            from .transaction import BindingTransaction
-
-            session = _open_session()
+            session = self._session_factory()
             try:
                 async with session.begin():
                     transaction = BindingTransaction(session)
@@ -378,9 +346,7 @@ class CharacterBindingManager:
                 raise BindingPersistenceError(  # noqa: TRY003
                     "character_binding 数据库尚未初始化"
                 )
-            from .transaction import BindingTransaction
-
-            session = _open_session()
+            session = self._session_factory()
             try:
                 async with session.begin():
                     transaction = BindingTransaction(session)
@@ -512,10 +478,21 @@ class CharacterBindingManager:
             character_name=None,
         )
 
+    async def _load_legacy_candidate(self, user_id: str) -> str | None:
+        """旧全局候选名只在已发布快照的前提下读取，否则故障关闭。"""
+        if not self._initialized:
+            raise BindingPersistenceError(  # noqa: TRY003
+                "character_binding 数据库尚未初始化"
+            )
+        return await load_legacy_character_name(
+            user_id,
+            session_factory=self._session_factory,
+        )
+
     async def get_legacy_character_name(self, user_id: str) -> str | None:
         """读取旧全局表作为显式 /bind 迁移候选，不参与日常查询。"""
         try:
-            return await self._database.load_legacy_character_name(user_id)
+            return await self._load_legacy_candidate(user_id)
         except Exception as error:
             logger.error(
                 "[CharacterBinding] 读取旧角色名迁移候选失败: error_type={}",

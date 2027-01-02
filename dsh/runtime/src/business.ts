@@ -16,7 +16,7 @@ import { createUserMessage, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
 import { AttachmentPreparationError, type TaskAttachmentSession, type TaskAttachmentStore } from './attachments.js'
-import { decodeChatTaskData, InvalidChatImageDescriptor, renderChatTaskInput, type ChatTaskData } from './chat-input.js'
+import { decodeChatTaskData, InvalidChatImageDescriptor, renderChatTaskInput, type ChatQueryCapabilities, type ChatTaskData } from './chat-input.js'
 import { decodeSummaryTaskData, renderSummaryTaskInput } from './summary.js'
 import { TaskMutationGate, TaskMutationConflict } from './gate.js'
 import {
@@ -168,6 +168,12 @@ interface LiveTask {
   readonly prompt: string
   /** Deeply frozen, task-owned copy of the decoded request data. */
   readonly taskData: { readonly [key: string]: JsonValue }
+  /**
+   * Frozen capability flags of the single chat-task decode. Set before the
+   * live task is published and before `agents.create`, so the preset declares
+   * its query tool subset from the same decoded snapshot. Absent for summary.
+   */
+  chatCapabilities: ChatQueryCapabilities | undefined
   readonly inputModalities: LlmResolvedModelInfo['inputModalities']
   readonly controller: AbortController
   imageSession: TaskAttachmentSession | undefined
@@ -186,9 +192,30 @@ interface LiveTask {
   handle: AgentHandle | undefined
 }
 
+function cloneTaskDataValue(value: JsonValue): JsonValue {
+  if (Array.isArray(value)) return value.map((item) => cloneTaskDataValue(item))
+  if (isPlainObject(value)) {
+    const clone: { [key: string]: JsonValue } = {}
+    for (const [key, child] of Object.entries(value)) {
+      // defineProperty mirrors JSON.parse: a literal `__proto__` key stays a
+      // data property and never mutates the clone's prototype.
+      Object.defineProperty(clone, key, {
+        value: cloneTaskDataValue(child as JsonValue),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      })
+    }
+    return clone
+  }
+  return value
+}
+
 function snapshotTaskData(data: { readonly [key: string]: JsonValue }): { readonly [key: string]: JsonValue } {
   assertJsonValue(data)
-  return deepFreezeJson(JSON.parse(JSON.stringify(data)) as { [key: string]: JsonValue })
+  // A JSON round-trip would normalize `-0` to `+0`; this clone keeps every
+  // wire value verbatim so the single decoder can reject negative zero.
+  return deepFreezeJson(cloneTaskDataValue(data) as { [key: string]: JsonValue })
 }
 
 function timeoutSentinel<T>(promise: Promise<T>, ms: number): Promise<T | typeof TIMEOUT> {
@@ -310,11 +337,24 @@ export default class KomariAgentRuntime extends Service {
   }
 
   /**
-   * Read the task-owned frozen data snapshot for the actual Agent session.
+   * Read the raw deep-frozen task-data snapshot owned by the actual Agent
+   * session. Inspection and probe plugins read this accessor; business presets
+   * consume the already-decoded snapshots (such as `getChatCapabilities`)
+   * instead of re-decoding the whole payload.
+   *
    * This is a narrow trusted preset seam, never a model-visible tool/callback.
    */
   getTaskData(agent: Agent): { readonly [key: string]: JsonValue } | undefined {
     return this.taskForAgent(agent)?.taskData
+  }
+
+  /**
+   * Read the capability flags decoded once at the cross-process task input
+   * boundary. The chat preset declares its query tool subset from this frozen
+   * snapshot instead of re-decoding the whole task payload.
+   */
+  getChatCapabilities(agent: Agent): ChatQueryCapabilities | undefined {
+    return this.taskForAgent(agent)?.chatCapabilities
   }
 
   /**
@@ -404,11 +444,15 @@ export default class KomariAgentRuntime extends Service {
     try {
       const live: LiveTask = await this.createLiveTask(requestId, request)
       task = live
+      // The chat decoder is the single Node-side cross-process validation point
+      // for the whole task payload, including every image descriptor. Its
+      // frozen capability flags travel with the live task below.
       const chatData: ChatTaskData | undefined = live.kind === 'chat'
         ? this.decodeChatTask(live.taskData)
         : undefined
+      live.chatCapabilities = chatData?.capabilities
       const renderedTaskInput = chatData === undefined
-        ? this.renderTaskInput(live.kind, live.taskData)
+        ? this.renderSummaryTask(live.taskData)
         : renderChatTaskInput(chatData)
       this.liveBySession.set(live.sessionId, live)
       this.liveByRequest.set(live.requestId, live)
@@ -552,6 +596,7 @@ export default class KomariAgentRuntime extends Service {
       reasoningEffort,
       prompt,
       taskData: snapshotTaskData(request.task_data),
+      chatCapabilities: undefined,
       inputModalities: modelInfo.inputModalities,
       controller: new AbortController(),
       imageSession: undefined,
@@ -617,17 +662,11 @@ export default class KomariAgentRuntime extends Service {
     }
   }
 
-  private renderTaskInput(
-    kind: TaskKind,
-    taskData: { readonly [key: string]: JsonValue },
-  ): string {
-    if (kind === 'chat') {
-      try {
-        return renderChatTaskInput(decodeChatTaskData(taskData))
-      } catch {
-        throw new TaskFailure('invalid_task_data')
-      }
-    }
+  /**
+   * Render the summary task input. `runTask` reaches this only for a summary
+   * task, because a chat task always has a decoded `chatData`.
+   */
+  private renderSummaryTask(taskData: { readonly [key: string]: JsonValue }): string {
     try {
       return renderSummaryTaskInput(decodeSummaryTaskData(taskData))
     } catch {

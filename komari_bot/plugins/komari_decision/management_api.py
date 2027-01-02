@@ -45,13 +45,15 @@ from komari_bot.decision.jev import (  # noqa: TC001 -- Pydantic 运行时求值
 from komari_bot.management.management_api import (
     ManagementPrincipal,
     create_bearer_auth_dependency,
-    ensure_management_cors,
 )
 from komari_bot.management.management_audit import (
     hash_management_target,
     management_audit_span,
-    record_management_audit_event,
     resolve_management_request_id,
+)
+from komari_bot.management.management_mounting import (
+    mount_management_router,
+    resolve_management_audit_recorder,
 )
 from komari_bot.plugins.komari_decision.repositories.decision_log_repository import (
     DEFAULT_PAGE_SIZE,
@@ -90,8 +92,8 @@ _INVALID_IDENTIFIER_DETAIL: Final = "判定日志标识必须是 UUID"
 _INVALID_QUERY_DETAIL: Final = "判定日志查询参数无效"
 _HEALTH_UNAVAILABLE_DETAIL: Final = "判定健康快照暂不可用"
 
-_REGISTRATION_FLAG: Final = "_komari_decision_api_registered"
-"""应用状态上的幂等挂载标记（重复注册不重复路由 / CORS 中间件）。"""
+_REGISTRATION_ID: Final = "komari-decision"
+"""共享挂载接缝的注册标识（重复注册不重复路由 / CORS 中间件）。"""
 
 
 # ------------------------------ 响应投影 ------------------------------
@@ -354,7 +356,7 @@ def create_decision_router(
         detail=_BODY_AUTH_DETAIL,
         required_permission=DECISION_BODY_PERMISSION,
     )
-    recorder = audit_recorder or record_management_audit_event
+    recorder = resolve_management_audit_recorder(audit_recorder)
     router = APIRouter(
         prefix=API_PREFIX,
         tags=["komari-decision"],
@@ -488,7 +490,7 @@ def register_decision_api(
     allowed_origins: Sequence[str],
     audit_recorder: ManagementAuditRecorder | None = None,
 ) -> None:
-    """装配判定诊断只读管理面（幂等）。
+    """装配判定诊断只读管理面（幂等，经共享挂载接缝）。
 
     签名与其它插件的管理装配入口一致：``(app, *, api_token, allowed_origins,
     audit_recorder=None)``。健康快照与判定日志仓储都取自插件内部的**同一个**
@@ -496,20 +498,19 @@ def register_decision_api(
     并按既有 503/404 语义回答；不授予任何新权限，不改变既有鉴权、正文审计、禁止
     缓存与保留期行为。
     """
-    if getattr(app.state, _REGISTRATION_FLAG, False):
-        return
-
     runtime = get_decision_runtime()
-    ensure_management_cors(app, list(allowed_origins))
-    app.include_router(
-        create_decision_router(
+    mount_management_router(
+        app,
+        registration_id=_REGISTRATION_ID,
+        allowed_origins=allowed_origins,
+        audit_recorder=audit_recorder,
+        router_factory=lambda recorder: create_decision_router(
             api_token=api_token,
             health_provider=runtime.get_health,
             log_repository=runtime.log_repository,
-            audit_recorder=audit_recorder,
-        )
+            audit_recorder=recorder,
+        ),
     )
-    setattr(app.state, _REGISTRATION_FLAG, True)
 
 
 __all__ = [

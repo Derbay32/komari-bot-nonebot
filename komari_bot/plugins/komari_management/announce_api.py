@@ -7,7 +7,7 @@ import json
 import math
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NoReturn, Protocol
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException
@@ -22,21 +22,19 @@ from komari_bot.llm.content_budget import (
     normalize_required_text,
     validate_text_budget,
 )
-from komari_bot.management.admission_gate import (
-    gate_single,
-    resolve_admission_intent,
-)
 from komari_bot.management.management_api import (
     ManagementPrincipal,
     create_bearer_auth_dependency,
-    ensure_management_cors,
 )
 from komari_bot.management.management_audit import (
     hash_management_target,
     management_audit_span,
-    record_management_audit_event,
     require_management_change_reason,
     resolve_management_request_id,
+)
+from komari_bot.management.management_mounting import (
+    mount_management_router,
+    resolve_management_audit_recorder,
 )
 from komari_bot.onebot.onebot_messages import plain_text_message
 
@@ -59,6 +57,9 @@ ANNOUNCE_BOT_API_TIMEOUT_SECONDS = 15.0
 ANNOUNCE_MAX_FAILOVER_CANDIDATES = 3
 ANNOUNCE_MIN_DISPATCH_LEASE_SECONDS = 300
 ANNOUNCE_MAX_DISPATCH_LEASE_SECONDS = 10_800
+
+#: 单个公告目标的 BUSINESS 裁决投影（受限/不可用分别归类，均不发送）。
+type _GroupAdmissionVerdict = Literal["admitted", "restricted", "unavailable"]
 
 
 class AnnouncementDispatchProtocol(Protocol):
@@ -411,6 +412,85 @@ async def _send_group_announcement(
     )
 
 
+async def _cancel_unstarted_claim(
+    *,
+    dispatches: AnnouncementDispatchProtocol,
+    request_id: str,
+    owner_token: str,
+) -> bool:
+    """在确认尚未调用平台发送接口时释放抢占；释放失败只记安全日志。"""
+    try:
+        return await dispatches.cancel_unstarted(
+            request_id=request_id,
+            owner_token=owner_token,
+        )
+    except Exception as exc:
+        logger.critical(
+            "[Komari Management] 公告未开始占坑释放失败: error_type={}",
+            type(exc).__name__,
+        )
+        return False
+
+
+@dataclass(slots=True)
+class _ClaimAttempt:
+    """一次公告请求的幂等占坑生命周期状态。
+
+    ``started`` 只在第一条平台发送真正开始前一刻置位；``claim_released`` 记录
+    未开始占坑是否已从账本删除。终止分支据两者决定回滚占坑还是标记人工对账。
+    """
+
+    request_id: str
+    owner_token: str
+    started: bool = False
+    claim_released: bool = False
+
+
+async def _abort_unstarted_claim(
+    *,
+    dispatches: AnnouncementDispatchProtocol,
+    attempt: _ClaimAttempt,
+    status_code: int,
+    detail: str,
+    release_failed_detail: str,
+) -> NoReturn:
+    """释放尚未开始的占坑，并抛出对应的发送前错误。
+
+    释放成功时抛业务状态码（403/503），释放失败时统一改报 503 并提示人工核对。
+    两条分支都已尝试过释放，因此 ``attempt.claim_released`` 准确反映账本终态，
+    外层 ``except BaseException`` 不会重复写对账。
+    """
+    released = await _cancel_unstarted_claim(
+        dispatches=dispatches,
+        request_id=attempt.request_id,
+        owner_token=attempt.owner_token,
+    )
+    if not released:
+        raise HTTPException(status_code=503, detail=release_failed_detail)
+    attempt.claim_released = True
+    raise HTTPException(status_code=status_code, detail=detail)
+
+
+def _adjudicate_target(group_id: int) -> _GroupAdmissionVerdict:
+    """对单个公告目标执行一次 BUSINESS 裁决（效果前最后一个同步步骤）。
+
+    只在被调用时惰性 import 群聊准入插件的顶层暴露面（ADR-0005 / ADR-0006）：
+    管理插件导入期不加载业务插件，针对该包顶层 ``adjudicate`` 的替换也才能
+    在此处生效。只认 ``business`` 资格；受限与归属/有效策略不可用分别归类。
+    """
+    import komari_bot.plugins.group_admission as admission_pkg
+
+    result = admission_pkg.adjudicate(
+        [group_id],
+        intent=admission_pkg.AdmissionIntent.BUSINESS,
+    )
+    if result.qualification is admission_pkg.AdmissionQualification.BUSINESS:
+        return "admitted"
+    if result.reason_code == "policy_restricted":
+        return "restricted"
+    return "unavailable"
+
+
 def create_announce_router(
     *,
     api_token: ManagementTokenSource,
@@ -433,14 +513,15 @@ def create_announce_router(
         detail="未授权发送维护通知",
         required_permission="announce:send",
     )
-    recorder = audit_recorder or record_management_audit_event
-    router = APIRouter(
-        prefix=API_PREFIX,
-        dependencies=[Depends(auth_dependency)],
-        tags=["komari-announce"],
-    )
+    recorder = resolve_management_audit_recorder(audit_recorder)
+    # 读鉴权逐端点声明：发送端点只执行一次发送权限校验。
+    router = APIRouter(prefix=API_PREFIX, tags=["komari-announce"])
 
-    @router.get("/groups", response_model=GroupListResponse)
+    @router.get(
+        "/groups",
+        response_model=GroupListResponse,
+        dependencies=[Depends(auth_dependency)],
+    )
     async def list_groups() -> GroupListResponse:
         """获取 Bot 加入的所有群列表。"""
         from nonebot import get_bots
@@ -553,51 +634,79 @@ def create_announce_router(
                 case "claimed":
                     pass
 
-            bots = get_bots()
-            if not bots:
-                try:
-                    released = await dispatches.cancel_unstarted(
-                        request_id=request_id,
-                        owner_token=owner_token,
+            # 从读取 Bot 集合到 complete() 的全部步骤共用一个失败保护范围：
+            # 任何发送前异常或取消都先撤销未开始占坑，只有真正开始发送或释放
+            # 失败才落人工对账（ADR-0012「裁决是效果前的最后一个同步步骤」）。
+            attempt = _ClaimAttempt(request_id=request_id, owner_token=owner_token)
+            try:
+                bots = get_bots()
+                if not bots:
+                    await _abort_unstarted_claim(
+                        dispatches=dispatches,
+                        attempt=attempt,
+                        status_code=503,
+                        detail="Bot 不在线，无法发送消息",
+                        release_failed_detail=(
+                            "Bot 不在线，且公告账本释放失败，请人工核对后再试"
+                        ),
                     )
+
+                try:
+                    snapshot = await _discover_bot_group_routes(bots)
                 except Exception as exc:
-                    logger.critical(
-                        "[Komari Management] 离线公告抢占释放失败: error_type={}",
+                    logger.error(
+                        "[Komari Management] 在线群路由探测失败: error_type={}",
                         type(exc).__name__,
                     )
-                    released = False
-                if not released:
-                    raise HTTPException(
+                    await _abort_unstarted_claim(
+                        dispatches=dispatches,
+                        attempt=attempt,
                         status_code=503,
-                        detail="Bot 不在线，且公告账本释放失败，请人工核对后再试",
+                        detail="在线群路由探测失败，未发送任何消息",
+                        release_failed_detail=(
+                            "在线群路由探测失败，且公告账本释放失败，"
+                            "请人工核对后再试"
+                        ),
                     )
-                raise HTTPException(status_code=503, detail="Bot 不在线，无法发送消息")
 
-            snapshot = await _discover_bot_group_routes(bots)
-            intent = resolve_admission_intent("business")
-            allowed_group_ids: list[int] = []
-            for group_id in payload.group_ids:
-                granted, gate_status = gate_single(
-                    group_id=group_id,
-                    intent=intent,
-                )
-                if not granted:
-                    if gate_status == 503:
-                        raise HTTPException(
+                results: list[AnnounceResult] = []
+                admitted_count = 0
+                for index, group_id in enumerate(payload.group_ids):
+                    try:
+                        verdict = _adjudicate_target(group_id)
+                    except Exception as exc:
+                        logger.error(
+                            "[Komari Management] 公告目标群准入裁决失败: "
+                            "target_hash={} error_type={}",
+                            hash_management_target(group_id),
+                            type(exc).__name__,
+                        )
+                        verdict = "unavailable"
+                    if verdict == "restricted":
+                        # ADR-0012：受限目标静默跳过，不产生结果、不计失败。
+                        continue
+                    if verdict == "unavailable":
+                        if attempt.started:
+                            # 已发出部分目标：禁止回滚，转人工对账并中止剩余。
+                            audit.metadata["reconciliation_required"] = True
+                            raise HTTPException(  # noqa: TRY301
+                                status_code=503,
+                                detail=(
+                                    "已有目标群开始发送，群准入运行时不可用，"
+                                    "已中止剩余发送并标记人工对账"
+                                ),
+                            )
+                        await _abort_unstarted_claim(
+                            dispatches=dispatches,
+                            attempt=attempt,
                             status_code=503,
                             detail="群准入运行时不可用",
+                            release_failed_detail=(
+                                "群准入运行时不可用，且公告账本释放失败，"
+                                "请人工核对后再试"
+                            ),
                         )
-                else:
-                    allowed_group_ids.append(group_id)
-            if not allowed_group_ids:
-                raise HTTPException(
-                    status_code=403,
-                    detail="全部目标群处于受限状态",
-                )
-
-            try:
-                results: list[AnnounceResult] = []
-                for index, group_id in enumerate(allowed_group_ids):
+                    admitted_count += 1
                     candidates = snapshot.routes.get(group_id, ())
                     if not candidates:
                         results.append(
@@ -610,6 +719,8 @@ def create_announce_router(
                             )
                         )
                     else:
+                        # 裁决与平台发送之间不得插入无关 await。
+                        attempt.started = True
                         results.append(
                             await _send_group_announcement(
                                 group_id=group_id,
@@ -619,9 +730,21 @@ def create_announce_router(
                         )
                     if (
                         announce_send_interval_seconds > 0
-                        and index < len(allowed_group_ids) - 1
+                        and index < len(payload.group_ids) - 1
                     ):
                         await asyncio.sleep(announce_send_interval_seconds)
+
+                if admitted_count == 0:
+                    await _abort_unstarted_claim(
+                        dispatches=dispatches,
+                        attempt=attempt,
+                        status_code=403,
+                        detail="全部目标群处于受限状态",
+                        release_failed_detail=(
+                            "全部目标群处于受限状态，且公告账本释放失败，"
+                            "请人工核对后再试"
+                        ),
+                    )
 
                 success_count = sum(
                     1 for result in results if result.status == "success"
@@ -645,6 +768,19 @@ def create_announce_router(
                 )
                 _require_completed_dispatch(completed=completed)
             except BaseException:
+                # 已释放未开始占坑时不再写对账（DELETE 后的 UPDATE 不会复活行）。
+                if attempt.claim_released:
+                    raise
+                if not attempt.started:
+                    # 尚未发出任何消息却仍持有占坑：先撤销占坑；只有撤销失败才
+                    # 需要人工对账，避免把可重试的请求永久卡在 409。
+                    attempt.claim_released = await _cancel_unstarted_claim(
+                        dispatches=dispatches,
+                        request_id=request_id,
+                        owner_token=owner_token,
+                    )
+                    if attempt.claim_released:
+                        raise
                 try:
                     await dispatches.mark_reconciliation_required(
                         request_id=request_id,
@@ -684,20 +820,19 @@ def register_announce_api(
     audit_recorder: ManagementAuditRecorder | None = None,
     dispatch_repository: AnnouncementDispatchProtocol | None = None,
 ) -> None:
-    """注册维护通知 API。"""
-    if getattr(app.state, "komari_announce_api_registered", False):
-        return
-
-    ensure_management_cors(app, allowed_origins)
-    app.include_router(
-        create_announce_router(
+    """注册维护通知 API（幂等，经共享挂载接缝）。"""
+    mount_management_router(
+        app,
+        registration_id="komari-announce",
+        allowed_origins=allowed_origins,
+        audit_recorder=audit_recorder,
+        router_factory=lambda recorder: create_announce_router(
             api_token=api_token,
             status_page_url=status_page_url,
             announce_max_group_count=announce_max_group_count,
             announce_send_interval_seconds=announce_send_interval_seconds,
             announce_request_cooldown_seconds=announce_request_cooldown_seconds,
-            audit_recorder=audit_recorder,
+            audit_recorder=recorder,
             dispatch_repository=dispatch_repository,
-        )
+        ),
     )
-    app.state.komari_announce_api_registered = True

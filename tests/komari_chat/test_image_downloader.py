@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import socket
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, cast
@@ -26,16 +25,12 @@ def _make_image_bytes(
     return buffer.getvalue()
 
 
-def _encode_data_uri(data: bytes, mime_type: str) -> str:
-    return f"data:{mime_type};base64,{base64.b64encode(data).decode('ascii')}"
-
-
 def _download_with_fake_session(
     session: _FakeSession,
     url: str,
     policy: image_downloader.ImageDownloadPolicy | None = None,
     budget: image_downloader._DownloadBudget | None = None,
-) -> str | None:
+) -> tuple[str, bytes] | None:
     return asyncio.run(
         image_downloader._download_single_image(
             cast("Any", session),
@@ -129,7 +124,7 @@ def test_download_single_image_streams_known_length_response_to_eof() -> None:
 
     result = _download_with_fake_session(session, "https://93.184.216.34/a.png")
 
-    assert result == _encode_data_uri(body, "image/png")
+    assert result == ("image/png", body)
     assert response.content.iter_chunked_calls == 1
 
 
@@ -145,7 +140,7 @@ def test_download_single_image_streams_chunked_response_until_eof() -> None:
 
     result = _download_with_fake_session(session, "https://93.184.216.34/a.jpg")
 
-    assert result == _encode_data_uri(body, "image/jpeg")
+    assert result == ("image/jpeg", body)
     assert response.content.iter_chunked_calls == 1
 
 
@@ -164,7 +159,7 @@ def test_download_single_image_uses_detected_format_instead_of_headers() -> None
         "https://93.184.216.34/spoofed.jpg",
     )
 
-    assert result == _encode_data_uri(body, "image/png")
+    assert result == ("image/png", body)
 
 
 def test_download_single_image_rejects_non_image_body() -> None:
@@ -255,7 +250,9 @@ def test_downloads_share_atomic_total_byte_budget() -> None:
     )
     session = _FakeSession([first, second])
 
-    async def _download_both() -> tuple[str | None, str | None]:
+    async def _download_both() -> tuple[
+        tuple[str, bytes] | None, tuple[str, bytes] | None
+    ]:
         first_result = await image_downloader._download_single_image(
             cast("Any", session),
             "https://93.184.216.34/first.png",
@@ -313,13 +310,14 @@ def test_download_single_image_retries_temporary_http_failure(
 
     result = _download_with_fake_session(session, "https://93.184.216.34/a.png")
 
-    assert result == _encode_data_uri(body, "image/png")
+    assert result == ("image/png", body)
     assert session.calls == 2
 
 
-def test_download_batch_limits_image_count_and_concurrency(
+def test_session_enforces_concurrency_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """任务级会话同时进行的下载数不得超过冻结的并发预算。"""
     active_downloads = 0
     max_active_downloads = 0
     downloaded_urls: list[str] = []
@@ -329,57 +327,66 @@ def test_download_batch_limits_image_count_and_concurrency(
         url: str,
         _policy: image_downloader.ImageDownloadPolicy,
         _budget: image_downloader._DownloadBudget,
-    ) -> str:
+    ) -> tuple[str, bytes]:
         nonlocal active_downloads, max_active_downloads
         active_downloads += 1
         max_active_downloads = max(max_active_downloads, active_downloads)
         downloaded_urls.append(url)
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.01)
         active_downloads -= 1
-        return f"data:{url}"
+        return ("image/png", b"IMG")
 
     monkeypatch.setattr(image_downloader, "_download_single_image", _fake_download)
-    policy = image_downloader.ImageDownloadPolicy(max_images=2, concurrency=1)
-
-    results = asyncio.run(
-        image_downloader.download_images_as_base64_aligned(
-            ["https://example.com/1", "https://example.com/2", "https://example.com/3"],
-            policy,
-        )
+    policy = image_downloader.ImageDownloadPolicy(
+        concurrency=2,
+        total_timeout_seconds=30.0,
     )
+    session = image_downloader.ImageDownloadSession(policy)
+    urls = [f"https://example.com/{index}" for index in range(4)]
 
-    assert results == [
-        "data:https://example.com/1",
-        "data:https://example.com/2",
-        None,
-    ]
-    assert downloaded_urls == ["https://example.com/1", "https://example.com/2"]
-    assert max_active_downloads == 1
+    async def _run() -> list[tuple[str, bytes] | None]:
+        try:
+            return list(await asyncio.gather(*[session.download(url) for url in urls]))
+        finally:
+            await session.close()
+
+    results = asyncio.run(_run())
+
+    assert results == [("image/png", b"IMG")] * 4
+    assert downloaded_urls == urls
+    assert max_active_downloads == 2
 
 
-def test_download_batch_enforces_total_timeout(
+def test_concurrent_downloads_share_one_total_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """同一批并发下载共享一个累计总时限，超时后全部失败且底协程被取消。"""
+
     async def _slow_download(
         _session: object,
         _url: str,
         _policy: image_downloader.ImageDownloadPolicy,
         _budget: image_downloader._DownloadBudget,
-    ) -> str:
+    ) -> tuple[str, bytes]:
         await asyncio.sleep(1)
-        return "data:late"
+        return ("image/png", b"late")
 
     monkeypatch.setattr(image_downloader, "_download_single_image", _slow_download)
     policy = image_downloader.ImageDownloadPolicy(total_timeout_seconds=0.01)
+    session = image_downloader.ImageDownloadSession(policy)
 
-    results = asyncio.run(
-        image_downloader.download_images_as_base64_aligned(
-            ["https://example.com/1", "https://example.com/2"],
-            policy,
-        )
-    )
+    async def _run() -> list[tuple[str, bytes] | None]:
+        try:
+            return list(
+                await asyncio.gather(
+                    session.download("https://example.com/1"),
+                    session.download("https://example.com/2"),
+                )
+            )
+        finally:
+            await session.close()
 
-    assert results == [None, None]
+    assert asyncio.run(_run()) == [None, None]
 
 
 def test_normalize_image_source_rejects_data_uri() -> None:
@@ -460,7 +467,7 @@ def test_connection_resolver_returns_only_validated_public_address(
     assert results[0]["host"] == "93.184.216.34"
 
 
-def test_batch_connector_rejects_dns_rebinding_target_before_connection(
+def test_session_connector_rejects_dns_rebinding_target_before_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     resolve_calls = 0
@@ -474,14 +481,17 @@ def test_batch_connector_rejects_dns_rebinding_target_before_connection(
 
     monkeypatch.setattr(image_downloader.socket, "getaddrinfo", _fake_getaddrinfo)
     monkeypatch.setattr(image_downloader, "_DOWNLOAD_RETRY_ATTEMPTS", 1)
-
-    result = asyncio.run(
-        image_downloader.download_images_as_base64_aligned(
-            ["https://rebind.example/image.png"]
-        )
+    session = image_downloader.ImageDownloadSession(
+        image_downloader.ImageDownloadPolicy(total_timeout_seconds=10.0)
     )
 
-    assert result == [None]
+    async def _run() -> tuple[str, bytes] | None:
+        try:
+            return await session.download("https://rebind.example/image.png")
+        finally:
+            await session.close()
+
+    assert asyncio.run(_run()) is None
     assert resolve_calls == 1
 
 
@@ -496,10 +506,10 @@ def test_download_session_accumulates_total_bytes_across_calls(
         url: str,
         _policy: image_downloader.ImageDownloadPolicy,
         budget: image_downloader._DownloadBudget,
-    ) -> str:
+    ) -> tuple[str, bytes]:
         downloaded.append(url)
         assert await budget.consume(len(b"IMG"))
-        return "data:image/png;base64,QQ=="
+        return ("image/png", b"IMG")
 
     monkeypatch.setattr(image_downloader, "_download_single_image", _fake_download)
     policy = image_downloader.ImageDownloadPolicy(
@@ -509,7 +519,7 @@ def test_download_session_accumulates_total_bytes_across_calls(
     )
     session = image_downloader.ImageDownloadSession(policy)
 
-    async def _scenario() -> tuple[str | None, str | None]:
+    async def _scenario() -> tuple[tuple[str, bytes] | None, tuple[str, bytes] | None]:
         # 同一 async scenario 内跨多次调用复用同一会话，结束时 finally close，
         # 避免 unclosed aiohttp session / 跨 event loop 复用。
         try:
@@ -521,8 +531,8 @@ def test_download_session_accumulates_total_bytes_across_calls(
 
     first, second = asyncio.run(_scenario())
 
-    assert first == "data:image/png;base64,QQ=="
-    assert second == "data:image/png;base64,QQ=="
+    assert first == ("image/png", b"IMG")
+    assert second == ("image/png", b"IMG")
     assert downloaded == [
         "https://93.184.216.34/a.png",
         "https://93.184.216.34/b.png",
@@ -542,13 +552,13 @@ def test_download_session_total_timeout_not_reset_across_calls(
         _url: str,
         _policy: image_downloader.ImageDownloadPolicy,
         _budget: image_downloader._DownloadBudget,
-    ) -> str:
+    ) -> tuple[str, bytes]:
         calls.append(1)
         if len(calls) == 1:
             await asyncio.sleep(0.05)
         else:
             await asyncio.sleep(0.2)
-        return "data:image/png;base64,QQ=="
+        return ("image/png", b"IMG")
 
     monkeypatch.setattr(image_downloader, "_download_single_image", _fake_download)
     policy = image_downloader.ImageDownloadPolicy(
@@ -558,7 +568,7 @@ def test_download_session_total_timeout_not_reset_across_calls(
     )
     session = image_downloader.ImageDownloadSession(policy)
 
-    async def _scenario() -> tuple[str | None, str | None]:
+    async def _scenario() -> tuple[tuple[str, bytes] | None, tuple[str, bytes] | None]:
         # 同一 async scenario 内跨多次调用复用同一会话，结束时 finally close。
         try:
             first = await session.download("https://93.184.216.34/a.png")
@@ -602,9 +612,9 @@ def test_download_session_serial_calls_accumulate_elapsed_time(
         _url: str,
         _policy: image_downloader.ImageDownloadPolicy,
         _budget: image_downloader._DownloadBudget,
-    ) -> str:
+    ) -> tuple[str, bytes]:
         await asyncio.sleep(next(sleeps))
-        return "data:image/png;base64,QQ=="
+        return ("image/png", b"IMG")
 
     monkeypatch.setattr(image_downloader, "_download_single_image", _fake_download)
     policy = image_downloader.ImageDownloadPolicy(
@@ -614,7 +624,7 @@ def test_download_session_serial_calls_accumulate_elapsed_time(
     )
     session = image_downloader.ImageDownloadSession(policy)
 
-    async def _run() -> list[str | None]:
+    async def _run() -> list[tuple[str, bytes] | None]:
         first = await session.download("https://93.184.216.34/a.png")
         second = await session.download("https://93.184.216.34/b.png")
         third = await session.download("https://93.184.216.34/c.png")
@@ -646,7 +656,7 @@ def test_download_session_concurrent_shares_deadline_no_double_count(
         _url: str,
         _policy: image_downloader.ImageDownloadPolicy,
         _budget: image_downloader._DownloadBudget,
-    ) -> str:
+    ) -> tuple[str, bytes]:
         nonlocal active, max_active
         active += 1
         max_active = max(max_active, active)
@@ -654,7 +664,7 @@ def test_download_session_concurrent_shares_deadline_no_double_count(
             await asyncio.sleep(sleeps.pop(0))
         finally:
             active -= 1
-        return "data:image/png;base64,QQ=="
+        return ("image/png", b"IMG")
 
     monkeypatch.setattr(image_downloader, "_download_single_image", _fake_download)
     policy = image_downloader.ImageDownloadPolicy(
@@ -664,7 +674,7 @@ def test_download_session_concurrent_shares_deadline_no_double_count(
     )
     session = image_downloader.ImageDownloadSession(policy)
 
-    async def _run() -> list[str | None]:
+    async def _run() -> list[tuple[str, bytes] | None]:
         first_two = await asyncio.gather(
             session.download("https://93.184.216.34/a.png"),
             session.download("https://93.184.216.34/b.png"),
@@ -682,50 +692,6 @@ def test_download_session_concurrent_shares_deadline_no_double_count(
     )
 
 
-def test_download_many_shares_cumulative_time_budget(
-    monkeypatch: Any,
-) -> None:
-    """TSK-195：download_many 与 download 共享同一累计时限。
-
-    total=0.7s：单图 0.4s 后剩余约 0.3s；随后 download_many 两个并发各
-    0.4s 共享该批 deadline 0.3s，两个都必须超时。旧实现给整批一个全新
-    total_timeout 会绕过累计时限而全部成功。
-    """
-    sleeps = iter([0.4, 0.4, 0.4])
-
-    async def _fake_download(
-        _session: object,
-        _url: str,
-        _policy: image_downloader.ImageDownloadPolicy,
-        _budget: image_downloader._DownloadBudget,
-    ) -> str:
-        await asyncio.sleep(next(sleeps))
-        return "data:image/png;base64,QQ=="
-
-    monkeypatch.setattr(image_downloader, "_download_single_image", _fake_download)
-    policy = image_downloader.ImageDownloadPolicy(
-        max_total_bytes=100,
-        concurrency=2,
-        total_timeout_seconds=0.7,
-    )
-    session = image_downloader.ImageDownloadSession(policy)
-
-    async def _run() -> tuple[str | None, list[str | None]]:
-        first = await session.download("https://93.184.216.34/a.png")
-        batch = await session.download_many(
-            ["https://93.184.216.34/b.png", "https://93.184.216.34/c.png"]
-        )
-        await session.close()
-        return first, batch
-
-    first, batch = asyncio.run(_run())
-
-    assert first is not None
-    assert batch == [None, None], (
-        "download_many 必须与 download 共享累计时限，不得绕开预算"
-    )
-
-
 def test_download_session_timeout_cancels_inflight_download(
     monkeypatch: Any,
 ) -> None:
@@ -737,19 +703,19 @@ def test_download_session_timeout_cancels_inflight_download(
         _url: str,
         _policy: image_downloader.ImageDownloadPolicy,
         _budget: image_downloader._DownloadBudget,
-    ) -> str:
+    ) -> tuple[str, bytes]:
         try:
             await asyncio.sleep(10)
         except asyncio.CancelledError:
             cancelled.append("cancelled")
             raise
-        return "data:late"
+        return ("image/png", b"late")
 
     monkeypatch.setattr(image_downloader, "_download_single_image", _slow_download)
     policy = image_downloader.ImageDownloadPolicy(total_timeout_seconds=0.05)
     session = image_downloader.ImageDownloadSession(policy)
 
-    async def _run() -> str | None:
+    async def _run() -> tuple[str, bytes] | None:
         result = await session.download("https://example.com/a.png")
         await session.close()
         return result
@@ -775,9 +741,9 @@ def test_download_session_serial_total_budget_not_reset_by_idle_wait(
         _url: str,
         _policy: image_downloader.ImageDownloadPolicy,
         _budget: image_downloader._DownloadBudget,
-    ) -> str:
+    ) -> tuple[str, bytes]:
         await asyncio.sleep(next(sleeps))
-        return "data:image/png;base64,QQ=="
+        return ("image/png", b"IMG")
 
     monkeypatch.setattr(image_downloader, "_download_single_image", _fake_download)
     policy = image_downloader.ImageDownloadPolicy(
@@ -787,7 +753,7 @@ def test_download_session_serial_total_budget_not_reset_by_idle_wait(
     )
     session = image_downloader.ImageDownloadSession(policy)
 
-    async def _run() -> tuple[str | None, str | None]:
+    async def _run() -> tuple[tuple[str, bytes] | None, tuple[str, bytes] | None]:
         first = await session.download("https://93.184.216.34/a.png")
         await asyncio.sleep(0.05)  # 模拟 LLM 轮次之间的无下载活动间隔（短且稳定）
         second = await session.download("https://93.184.216.34/b.png")

@@ -51,6 +51,8 @@ from .services.conversation_flush import (
     get_conversation_flush_orchestrator,
     get_conversation_flush_runtime,
 )
+from .services.dsh_chat_service import ImageTransportTaskError
+from .services.image_failure import ImageUnderstandingFailureError
 from .services.proactive_reservation import ProactiveReservationService
 from .services.reply_delivery_onebot import (
     OneBotReplySender,
@@ -152,8 +154,7 @@ async def generate_debug_reply(
     user_nickname: str,
     content: str,
     bot: Bot | None = None,
-    image_urls: list[str] | None = None,
-    reply_context: Any = None,
+    event: GroupMessageEvent | None = None,
     caller_is_superuser: bool = False,
     request_trace_id: str | None = None,
 ) -> DebugReplyResult:
@@ -163,18 +164,21 @@ async def generate_debug_reply(
     此 API 不检查聊天插件开关、群白名单或正常权限配置。
     底层依赖未初始化时抛出 RuntimeError。
 
+    调用方只交出原始入站群消息（``event``）；引用消息链构造、图片来源提取、
+    缺图/无正文触发条件判断与平台 ``get_msg`` 补取全部在本插件内部复用正式
+    回复的同一份 helper，调用方不得自行解析图片或构造引用上下文（TSK-265）。
+
     Args:
         group_id: 群 ID
         user_id: 命令发起者 ID
         user_nickname: 命令发起者昵称
         content: 测试文本
         bot: Bot 实例（可选）
-        image_urls: 命令附图的 URL 列表
-        reply_context: 引用消息上下文（ReplyContext），可为 None
+        event: 原始入站群消息；触发图片与引用消息都从它推导
         request_trace_id: 调试命令持有的请求 ID；缺省时生成既有风格 ID
 
     Returns:
-        DebugReplyResult
+        DebugReplyResult（``admission_denied`` 为显式准入拒绝终态）
 
     Raises:
         RuntimeError: 底层服务（Redis / Memory）未初始化
@@ -189,6 +193,7 @@ async def generate_debug_reply(
             favorability_delta=None,
             favorability_reason=None,
             request_id=trace_id,
+            admission_denied=True,
         )
     handler = _get_or_build_handler()
     if handler is None:
@@ -196,17 +201,22 @@ async def generate_debug_reply(
             "KomariChat 底层服务未初始化（Redis 或 Hindsight Memory 未就绪），无法执行 debug reply。"
         )
 
-    return await handler.generate_debug_reply(
-        group_id=group_id,
-        user_id=user_id,
-        user_nickname=user_nickname,
-        content=content,
-        _bot=bot,
-        image_urls=image_urls,
-        reply_context=reply_context,
-        caller_is_superuser=caller_is_superuser,
-        request_trace_id=trace_id,
-    )
+    try:
+        return await handler.generate_debug_reply(
+            group_id=group_id,
+            user_id=user_id,
+            user_nickname=user_nickname,
+            content=content,
+            _bot=bot,
+            event=event,
+            caller_is_superuser=caller_is_superuser,
+            request_trace_id=trace_id,
+        )
+    except (ImageUnderstandingFailureError, ImageTransportTaskError):
+        # 任务自有字节已由服务关闭；本帧同样重绑原始入站事件（引用正文与图片
+        # URL 都在其中）再安全抛出，递归 traceback 投影才不留载荷。
+        event = None
+        raise
 
 
 def _build_send_reply(
@@ -350,4 +360,4 @@ async def handle_group_message(
 
 # 跨插件普通 import 只允许经本顶层暴露面（ADR-0006）：外部插件不得
 # import 任意 komari_chat.* 子模块。
-__all__ = ["generate_debug_reply"]
+__all__ = ["DebugReplyResult", "generate_debug_reply"]

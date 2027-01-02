@@ -26,6 +26,7 @@ from tests.group_admission.qq_admission_support import (
     MEMBER_OPENID,
     QQ_MESSAGE_ID,
     QQProbeBot,
+    install_qq_authority_adapter,
     make_group_at,
     require_qq_contract,
 )
@@ -101,7 +102,7 @@ async def test_roulette_business_gate_revocation_blocks_write_with_real_seam(
     package = require_qq_contract(
         "QQAdmissionToken",
         "QQ_ADMISSION_STATE_KEY",
-        "register_qq_group_resolver",
+        "install_qq_authority",
         "recheck_qq_effect",
     )
     token = _business_token(package)
@@ -120,7 +121,7 @@ async def test_roulette_business_gate_revocation_blocks_write_with_real_seam(
     service = _RecordingService()
     delivery = _RecordingDelivery()
     with registry_isolation_context():
-        package.register_qq_group_resolver(resolve_group)
+        install_qq_authority_adapter(resolve_group=resolve_group)
         try:
             handler = RouletteQQHandler(
                 service=service,
@@ -145,4 +146,4 @@ async def test_roulette_business_gate_revocation_blocks_write_with_real_seam(
             assert len(service.execute_calls) == 1
             assert len(delivery.calls) == 1
         finally:
-            package.register_qq_group_resolver(None)
+            package.clear_qq_authority()

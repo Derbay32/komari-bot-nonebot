@@ -12,6 +12,7 @@ import pytest
 from komari_bot.agent import (
     AgentHost,
     AgentHostError,
+    AgentTaskError,
     AgentTaskResult,
     JsonValue,
     TaskKind,
@@ -690,3 +691,92 @@ def test_twenty_selected_model_rows_survive_while_recall_uses_ten() -> None:
     assert query.count("[history ") <= 10
     assert "消息1\n" not in query
     assert "消息20" in query
+
+
+# ---------------------------------------------------------------------------
+# 任务进行中准入撤销：全部都是正常静默控制流（ADR-0012 / TSK-265）
+# ---------------------------------------------------------------------------
+
+
+def _install_scripted_admit(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """把顶层 ``adjudicate`` 换成可在任务进行中翻转状态的脚本。"""
+    from tests.group_admission.chat_admission_support import (
+        ScriptedAdjudicate,
+        install_scripted_adjudicate,
+    )
+
+    scripted = ScriptedAdjudicate("admitted")
+    install_scripted_adjudicate(monkeypatch, scripted)
+    return scripted
+
+
+def test_midflight_admission_callback_denial_is_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DSH admission 回调撤销：任务终止转为准入拒绝终态，不上抛。"""
+    scripted = _install_scripted_admit(monkeypatch)
+
+    async def sequence(callbacks: dict[str, Any]) -> None:
+        scripted.set_state("restricted")
+        decision = await _invoke(callbacks, "admission", {"purpose": "conversation"})
+        assert decision == {"allow": False}
+        raise AgentTaskError("agent_error", "admission revoked")
+
+    host = _FakeHost({"content": "不应生成"}, sequence)
+    service, memory, session = _service(host)
+
+    result = asyncio.run(_generate(service, session))
+
+    assert result.content == ""
+    assert result.admission_denied is True
+    assert memory.retain_calls == []
+
+
+def test_midflight_submit_final_response_denial_is_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """最终提交前撤销：DSH 回调失败转为准入拒绝终态，不上抛。"""
+    scripted = _install_scripted_admit(monkeypatch)
+
+    async def sequence(callbacks: dict[str, Any]) -> None:
+        scripted.set_state("restricted")
+        with pytest.raises(service_module.ChatSubmissionAdmissionError):
+            await _invoke(
+                callbacks, "chat.submit_final_response", {"content": "不应提交"}
+            )
+        raise AgentTaskError("callback_failed", "admission revoked")
+
+    host = _FakeHost({"content": "不应提交"}, sequence)
+    service, memory, session = _service(host)
+
+    result = asyncio.run(_generate(service, session))
+
+    assert result.content == ""
+    assert result.admission_denied is True
+    assert memory.retain_calls == []
+
+
+def test_midflight_query_tool_denial_is_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """查询工具撤销：DSH 回调失败转为准入拒绝终态，不上抛。"""
+    from komari_bot.plugins.komari_chat.services.chat_query_tools import (
+        ChatQueryAdmissionError,
+    )
+
+    scripted = _install_scripted_admit(monkeypatch)
+
+    async def sequence(callbacks: dict[str, Any]) -> None:
+        scripted.set_state("restricted")
+        with pytest.raises(ChatQueryAdmissionError):
+            await _invoke(callbacks, "chat.recall_memory", {"query": "机密"})
+        raise AgentTaskError("callback_failed", "admission revoked")
+
+    host = _FakeHost({"content": "不应生成"}, sequence)
+    service, memory, session = _service(host)
+
+    result = asyncio.run(_generate(service, session))
+
+    assert result.content == ""
+    assert result.admission_denied is True
+    assert len(memory.recall_calls) == 1, "只允许任务起点的自动召回发生一次"

@@ -11,29 +11,42 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 import hashlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from nonebot import logger
 
-from .image_downloader import ImageDownloadPolicy, ImageDownloadSession
+from .image_downloader import (
+    IMAGE_MEDIA_TYPES,
+    ImageDownloadPolicy,
+    ImageDownloadSession,
+    ImageMediaType,
+)
 from .image_failure import ImageFailureSummary
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
 ImageOrigin = Literal["quoted", "current"]
-ImageMediaType = Literal["image/jpeg", "image/png", "image/gif", "image/webp"]
 
 MAX_TRUSTED_IMAGE_COUNT = 8
 MAX_TRUSTED_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_TRUSTED_AGGREGATE_BYTES = 32 * 1024 * 1024
 MAX_TRUSTED_CHUNK_BYTES = 128 * 1024
-_ALLOWED_MEDIA_TYPES: frozenset[str] = frozenset(
-    {"image/jpeg", "image/png", "image/gif", "image/webp"}
-)
+
+
+class ImageDownloader(Protocol):
+    """Trusted raw-byte image download seam used by the native transport.
+
+    The production default is the SSRF-guarded :class:`ImageDownloadSession`;
+    an injected adapter must already have applied the same real-format, pixel
+    and byte-budget checks before returning ``(media_type, data)``.
+    """
+
+    async def download(self, url: str) -> tuple[ImageMediaType, bytes] | None: ...
+
+    async def close(self) -> None: ...
 
 
 class NativeImageContractError(RuntimeError):
@@ -70,6 +83,28 @@ class ChatImageDescriptor:
             "byte_count": self.byte_count,
             "sha256": self.sha256,
         }
+
+
+def _validated_download_payload(
+    payload: object,
+) -> tuple[ImageMediaType, bytes] | None:
+    """Accept only an adapter's ``(canonical media type, raw bytes)`` pair.
+
+    Binary and media-type checks run here so an unhashable or non-string media
+    type fails as a clean validation miss instead of escaping as a ``TypeError``.
+    """
+    if not isinstance(payload, tuple) or len(payload) != 2:
+        return None
+    media_type: object = payload[0]
+    data: object = payload[1]
+    if (
+        not isinstance(media_type, str)
+        or media_type not in IMAGE_MEDIA_TYPES
+        or not isinstance(data, bytes)
+        or not data
+    ):
+        return None
+    return cast("ImageMediaType", media_type), data
 
 
 class _OwnedImage:
@@ -126,9 +161,7 @@ class NativeImageInput:
         "_download_failures",
         "_downloader",
         "_effective_total",
-        "_group_id",
         "_images",
-        "_policy",
         "_request_trace_id",
         "_sources",
     )
@@ -140,14 +173,14 @@ class NativeImageInput:
         current_sources: list[str],
         policy: ImageDownloadPolicy,
         admission_guard: Callable[[], bool],
-        group_id: str | None,
         request_trace_id: str,
+        downloader: ImageDownloader | None = None,
     ) -> None:
-        self._policy = policy
         self._admission_guard = admission_guard
-        self._group_id = group_id
         self._request_trace_id = request_trace_id
-        self._downloader = ImageDownloadSession(policy)
+        self._downloader: ImageDownloader = (
+            downloader if downloader is not None else ImageDownloadSession(policy)
+        )
         self._images: dict[int, _OwnedImage] = {}
         self._download_failures = 0
         self._effective_total = 0
@@ -254,7 +287,7 @@ class NativeImageInput:
         if not self._admission_guard():
             raise ImageChunkAdmissionError
         try:
-            data_uri = await self._downloader.download(source)
+            payload = await self._downloader.download(source)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -267,22 +300,25 @@ class NativeImageInput:
             return None
         if not self._admission_guard():
             raise ImageChunkAdmissionError
-        if data_uri is None:
+        if payload is None:
             logger.warning(
                 "[KomariChat] native image download failed: index={} origin={}",
                 index,
                 origin,
             )
             return None
-        parsed = _decode_data_uri(data_uri)
-        if parsed is None:
+        # This module is the single authoritative Python validation point for a
+        # descriptor, so an injected adapter can never smuggle in a pair that
+        # would later fail as an invalid image on the Node side.
+        validated = _validated_download_payload(payload)
+        if validated is None:
             logger.warning(
                 "[KomariChat] native image payload validation failed: index={} origin={}",
                 index,
                 origin,
             )
             return None
-        media_type, data = parsed
+        media_type, data = validated
         if len(data) > MAX_TRUSTED_IMAGE_BYTES:
             logger.warning(
                 "[KomariChat] native image exceeds source ceiling: index={} bytes={}",
@@ -370,28 +406,6 @@ class NativeImageInput:
         await self._downloader.close()
 
 
-def _decode_data_uri(value: str) -> tuple[ImageMediaType, bytes] | None:  # noqa: PLR0911
-    """Decode the downloader's trusted data URI without retaining it."""
-    if not value.startswith("data:"):
-        return None
-    try:
-        header, payload = value.split(",", 1)
-    except ValueError:
-        return None
-    if not header.endswith(";base64"):
-        return None
-    media_type = header[5:-7]
-    if media_type not in _ALLOWED_MEDIA_TYPES:
-        return None
-    try:
-        decoded = base64.b64decode(payload, validate=True)
-    except (ValueError, binascii.Error):
-        return None
-    if not decoded or base64.b64encode(decoded).decode("ascii") != payload:
-        return None
-    return cast("ImageMediaType", media_type), decoded
-
-
 __all__ = [
     "MAX_TRUSTED_AGGREGATE_BYTES",
     "MAX_TRUSTED_CHUNK_BYTES",
@@ -400,6 +414,7 @@ __all__ = [
     "ChatImageDescriptor",
     "ImageChunkAdmissionError",
     "ImageChunkRejectedError",
+    "ImageDownloader",
     "NativeImageContractError",
     "NativeImageInput",
 ]

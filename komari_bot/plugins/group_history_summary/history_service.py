@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -66,6 +67,12 @@ class HistoryFetchResult:
 
     messages: list[HistoryMessage]
     metadata: HistoryFetchMetadata
+
+
+# 群内角色名解析与平台历史拉取都是显式注入的接缝：本模块不 import 角色名绑定
+# 插件，调用方（总结执行器）持有并传入群作用域解析器。
+NameResolver = Callable[..., str]
+HistoryFetcher = Callable[..., Awaitable[HistoryFetchResult]]
 
 
 class HistoryIncompleteError(RuntimeError):
@@ -234,7 +241,7 @@ async def fetch_group_history_messages(
     group_id: str,
     count: int,
     batch_size: int,
-    name_resolver: Any,
+    name_resolver: NameResolver,
 ) -> HistoryFetchResult:
     """拉取群最近 N 条历史消息，并返回分页完整度。"""
     target_count = max(1, count)

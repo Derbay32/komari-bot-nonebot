@@ -4,8 +4,8 @@ This support wires the **two real production assemblies** into one isolated
 registry window:
 
 * ``character_binding`` — the real package import (evidence matcher + ``/bind``
-  matcher) plus the real ``init_plugin`` (``QQBindingCoordinator`` +
-  ``BindingWizard`` + ``CharacterBindingManager``), driven by
+  matcher) plus the real ``init_plugin`` (``QQBindingWorkflow`` +
+  ``QQBindingWorkflow`` + ``CharacterBindingManager``), driven by
   :func:`tests.character_binding.tsk281_native_chain_support.binding_chain_window`
   through the real global admission gate and real OneBot ``get_msg`` evidence;
 * ``komari_roulette`` — the real composition root (``lifecycle`` reload + the
