@@ -61,6 +61,7 @@ if TYPE_CHECKING:
 ROULETTE_PACKAGE = "komari_bot.plugins.komari_roulette"
 ROULETTE_MANAGEMENT_MODULE = f"{ROULETTE_PACKAGE}.management_api"
 ROULETTE_STORAGE_MODULE = f"{ROULETTE_PACKAGE}.storage"
+ROULETTE_MAPPER_MODULE = f"{ROULETTE_PACKAGE}.mapper"
 ROULETTE_LIFECYCLE_MODULE = f"{ROULETTE_PACKAGE}.lifecycle"
 
 #: Frozen REST surface (see §14 of the C2 contract).
@@ -374,9 +375,9 @@ def leaderboard_entry(
     wins: int,
     last_won_at: datetime,
 ) -> Any:
-    """Build one safe ``LeaderboardEntry`` through the real top-level type."""
+    """Build one safe ``LeaderboardEntry`` from its defining mapper module."""
 
-    entry_type = load_symbol(ROULETTE_PACKAGE, "LeaderboardEntry")
+    entry_type = load_symbol(ROULETTE_MAPPER_MODULE, "LeaderboardEntry")
     return entry_type(
         display_name=display_name,
         wins=wins,
@@ -393,13 +394,12 @@ def make_inspection(
     discrepancy_codes: Sequence[str] = (),
     consistent: bool | None = None,
 ) -> Any:
-    """Build a real ``LeaderboardInspection`` through the new storage seam type.
+    """Build a real ``LeaderboardInspection`` from its defining mapper module.
 
-    The concrete home module is not pinned: the type only has to be re-exported
-    from the roulette top-level surface (ADR-0006).
+    TSK-270 收窄顶层导出面后，内部类型一律从定义它们的子模块引用。
     """
 
-    inspection_type = load_symbol(ROULETTE_PACKAGE, "LeaderboardInspection")
+    inspection_type = load_symbol(ROULETTE_MAPPER_MODULE, "LeaderboardInspection")
     resolved = not discrepancy_codes if consistent is None else consistent
     return inspection_type(
         app_id=app_id,

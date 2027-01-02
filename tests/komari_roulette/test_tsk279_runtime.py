@@ -5,14 +5,15 @@ the single deep ``RouletteRuntime`` owner introduced by TSK-261: the runtime is
 a deep module with a small interface (``start`` / ``close`` / ``get_state`` /
 ``accepting`` / ``mark_unavailable`` / ``run_recovery_tick``) that drives the
 real maintenance worker directly.  Per-call admission authority lives in the
-installed gates (``lifecycle`` closures + ``qq/handler.py``), so this file no
-longer asserts a dead per-call authority helper: the runtime's own authority is its
-``accepting`` predicate, and every admission recheck is exercised at the gate
-seam it really belongs to.
+installed deep QQ adapter (``qq/adapter.py``), so this file no longer asserts a
+dead per-call authority helper: the runtime's own authority is its ``accepting``
+predicate, and every admission recheck is exercised at the gate seam it really
+belongs to.
 
-The per-call gate cases (handler send gate, delivery runtime recheck) stay here
-because they are the "no process-global current event" contract at the seam that
-really decides, and they run against the **real** handler/delivery.
+The per-call gate cases (pre-claim local gate, post-claim effect and DB-clock
+window rechecks) stay here because they are the "no process-global current
+event" contract at the seam that really decides, and they run against the
+**real** adapter.
 """
 
 from __future__ import annotations

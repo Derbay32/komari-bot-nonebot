@@ -40,10 +40,10 @@ from komari_bot.plugins.character_binding.repair import (
 )
 from komari_bot.plugins.character_binding.transaction import BindingTransaction
 from komari_bot.plugins.komari_roulette import (
-    CanonicalCommand,
     GroupRef,
     PostgresRouletteStorage,
 )
+from komari_bot.plugins.komari_roulette.command_service import CanonicalCommand
 from tests.character_binding.tsk280_support import (
     PG_REQUIRED,
     CommitFailureSwitch,

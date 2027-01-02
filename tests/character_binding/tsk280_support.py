@@ -22,10 +22,12 @@ from sqlalchemy.orm import Session as _SyncSession
 
 from komari_bot.management.management_audit import hash_management_target
 from komari_bot.plugins.komari_roulette import (
-    CanonicalCommand,
-    CommandRequest,
     GroupRef,
     PostgresRouletteStorage,
+)
+from komari_bot.plugins.komari_roulette.command_service import (
+    CanonicalCommand,
+    CommandRequest,
     ReplyProjection,
     RouletteCommandService,
 )
@@ -657,7 +659,7 @@ async def create_waiting_in_session(
     复用 TSK-275 storage_support 的公开域 seam（``waiting_state`` +
     ``game_state_to_snapshot`` + ``PostgresRouletteStorage.create_waiting``）。
     """
-    from komari_bot.plugins.komari_roulette import game_state_to_snapshot
+    from komari_bot.plugins.komari_roulette.mapper import game_state_to_snapshot
     from tests.komari_roulette.storage_support import group_for, waiting_state
 
     resolved = game_id or f"game-{uuid4().hex}"

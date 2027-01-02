@@ -73,8 +73,8 @@ from komari_bot.plugins.komari_help.engine import create_standalone_help_engine
 from komari_bot.plugins.komari_roulette import (
     GroupRef,
     PostgresRouletteStorage,
-    RouletteCommandService,
 )
+from komari_bot.plugins.komari_roulette.command_service import RouletteCommandService
 from komari_bot.plugins.komari_roulette.qq.adapter import RouletteQQAdapter
 from tests.db.hybrid_retrieval_support import RecordingEmbeddingService
 from tests.db.tsk197_gate_support import (

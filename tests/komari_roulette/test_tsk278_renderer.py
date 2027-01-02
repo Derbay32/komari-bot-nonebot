@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from komari_bot.plugins.komari_roulette import (
+from komari_bot.plugins.komari_roulette.command_service import (
     ReplyProjection,
     ReplyProjectionContext,
 )

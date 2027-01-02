@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from komari_bot.db.group_transaction_locks import lock_group_scope
-from komari_bot.plugins.komari_roulette import (
+from komari_bot.plugins.komari_roulette.command_service import (
     CanonicalCommand,
     CommandReceipt,
     CommandRequest,

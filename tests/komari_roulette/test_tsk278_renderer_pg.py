@@ -22,7 +22,7 @@ import pytest
 from sqlalchemy import text
 
 from komari_bot.plugins.character_binding.manager import CharacterBindingManager
-from komari_bot.plugins.komari_roulette import RouletteCommandService
+from komari_bot.plugins.komari_roulette.command_service import RouletteCommandService
 from komari_bot.plugins.komari_roulette.domain import ItemType
 from komari_bot.plugins.komari_roulette.qq.renderer import render_reply
 

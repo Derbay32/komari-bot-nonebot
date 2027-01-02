@@ -30,7 +30,7 @@ from nonebot.adapters.qq.event import (
 from nonebot.adapters.qq.message import Message, MessageSegment
 from nonebot.adapters.qq.models.qq import GroupMemberAuthor
 
-from komari_bot.plugins.komari_roulette import (
+from komari_bot.plugins.komari_roulette.command_service import (
     CommandReceipt,
     FulfillmentClaim,
     FulfillmentState,
