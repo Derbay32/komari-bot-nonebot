@@ -3,61 +3,27 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
 
 from komari_bot.llm.content_budget import ContentValidationError
 from komari_bot.plugins.komari_custom.models import SessionData
-from komari_bot.plugins.komari_custom.publication_service import (
-    ProposalPublicationDraft,
+from komari_bot.plugins.komari_custom.session_manager import (
+    SESSION_TTL_SECONDS,
+    CustomSessionManager,
 )
-from komari_bot.plugins.komari_custom.session_manager import CustomSessionManager
+from komari_bot.plugins.komari_custom.workflow import ProposalPublicationDraft
+from tests.group_admission.custom_acceptance_support import (
+    AdmissionProbe,
+    install_admission_probe,
+)
+from tests.komari_custom.workflow_support import FakeSessionRedis
 
 
-class _FakeRedis:
-    def __init__(self) -> None:
-        self.values: dict[str, str] = {}
+class _BarrierRedis(FakeSessionRedis):
+    """在两个并发读之间插入栅栏，逼出读-改-写冲突（CAS 重放）。"""
 
-    async def get(self, key: str) -> str | None:
-        return self.values.get(key)
-
-    async def set(self, key: str, value: str, *, ex: int) -> bool:
-        del ex
-        self.values[key] = value
-        return True
-
-    async def delete(self, key: str) -> int:
-        existed = key in self.values
-        self.values.pop(key, None)
-        return 1 if existed else 0
-
-    async def execute_command(self, command: str, *args: object) -> int:
-        assert command == "EVAL"
-        script, key_count, key, expected, replacement, _ttl, expect_missing = args
-        assert "custom_session_cas_v1" in str(script)
-        assert int(str(key_count)) == 1
-        key_text = str(key)
-        current = self.values.get(key_text)
-        if str(expect_missing) == "1":
-            if current is not None:
-                return 0
-        elif current != str(expected):
-            return 0
-        self.values[key_text] = str(replacement)
-        return 1
-
-    async def close(self) -> None:
-        return None
-
-
-class _FakeConfigManager:
-    def get(self) -> object:
-        return SimpleNamespace(redis_db=0)
-
-
-class _BarrierRedis(_FakeRedis):
     def __init__(self) -> None:
         super().__init__()
         self.barrier_enabled = False
@@ -65,7 +31,7 @@ class _BarrierRedis(_FakeRedis):
         self._barrier = asyncio.Event()
 
     async def get(self, key: str) -> str | None:
-        captured = self.values.get(key)
+        captured = await super().get(key)
         if self.barrier_enabled and self._barrier_reads < 2:
             self._barrier_reads += 1
             if self._barrier_reads == 2:
@@ -75,16 +41,13 @@ class _BarrierRedis(_FakeRedis):
 
 
 @pytest.fixture
-def fake_redis(monkeypatch: pytest.MonkeyPatch) -> _FakeRedis:
-    redis = _FakeRedis()
-    monkeypatch.setattr(CustomSessionManager, "_redis_client", redis)
-    return redis
+def fake_redis() -> FakeSessionRedis:
+    return FakeSessionRedis()
 
 
 @pytest.fixture
-def manager(fake_redis: _FakeRedis) -> CustomSessionManager:
-    del fake_redis
-    return CustomSessionManager(_FakeConfigManager())
+def manager(fake_redis: FakeSessionRedis) -> CustomSessionManager:
+    return CustomSessionManager(redis_client=fake_redis)
 
 
 @pytest.mark.asyncio
@@ -103,13 +66,10 @@ async def test_new_with_title_creates_session_title(
 
 
 @pytest.mark.asyncio
-async def test_concurrent_appends_replay_on_latest_session_without_lost_update(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_concurrent_appends_replay_on_latest_session_without_lost_update() -> None:
     redis = _BarrierRedis()
-    monkeypatch.setattr(CustomSessionManager, "_redis_client", redis)
-    first = CustomSessionManager(_FakeConfigManager())
-    second = CustomSessionManager(_FakeConfigManager())
+    first = CustomSessionManager(redis_client=redis)
+    second = CustomSessionManager(redis_client=redis)
     await first.create_session(100, "200", title="原标题")
     redis.barrier_enabled = True
 
@@ -229,13 +189,14 @@ def test_session_model_validates_assignment_and_publication_draft() -> None:
 
 @pytest.mark.asyncio
 async def test_legacy_prompt_message_ids_are_ignored(
-    fake_redis: _FakeRedis,
+    fake_redis: FakeSessionRedis,
     manager: CustomSessionManager,
 ) -> None:
     key = manager._key(100, "200")
     fake_redis.values[key] = (
         '{"phase":"title","title":"标题","content":"",'
-        '"prompt_message_ids":[123],"undo_stack":[],"created_at":"2026-06-08T00:00:00+08:00"}'
+        '"prompt_message_ids":[123],"undo_stack":[],"created_at":"2026-06-08T00:00:00+08:00"}',
+        SESSION_TTL_SECONDS,
     )
 
     session = await manager.get_session(100, "200")
@@ -256,3 +217,48 @@ async def test_publication_message_id_is_saved_in_editing_session(
     saved = await manager.get_session(100, "200")
     assert saved is not None
     assert saved.publication_message_id == 9988
+
+
+@pytest.mark.asyncio
+async def test_session_manager_is_policy_agnostic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """受限准入下 Redis 适配层仍然可用：裁决只在业务编排层。
+
+    ADR-0012 要求低层持久化 Adapter 策略无感；冻结/拒绝写入必须由
+    ``ProposalWorkflow`` 在调用适配器之前裁决，适配器自身绝不消费准入。
+    """
+    probe = AdmissionProbe(admitted=False)
+    install_admission_probe(monkeypatch, probe)
+    redis = FakeSessionRedis()
+    manager = CustomSessionManager(redis_client=redis)
+
+    session = await manager.create_session(100, "200", title="受限草稿")
+    appended = await manager.append_text(100, "200", "第二行")
+
+    assert session.title == "受限草稿"
+    assert appended.title.splitlines() == ["受限草稿", "第二行"]
+    assert probe.adjudicate_count == 0
+    assert redis.remaining_ttl(manager._key(100, "200")) > 0
+
+
+@pytest.mark.asyncio
+async def test_session_manager_instances_do_not_share_client_or_lock() -> None:
+    """实例级客户端与 loop 绑定锁：两个实例互不串行、互不共享连接。"""
+    first_redis = FakeSessionRedis()
+    second_redis = FakeSessionRedis()
+    first = CustomSessionManager(redis_client=first_redis)
+    second = CustomSessionManager(redis_client=second_redis)
+
+    await first.create_session(100, "200", title="第一实例")
+
+    assert await second.get_session(100, "200") is None
+    assert first._redis_client is first_redis
+    assert second._redis_client is second_redis
+    first_lock = first._get_client_lock()
+    second_lock = second._get_client_lock()
+    assert first_lock is not second_lock
+    assert first._get_client_lock() is first_lock
+    assert second._get_client_lock() is second_lock
+    assert first._owns_client is False
+    assert second._owns_client is False

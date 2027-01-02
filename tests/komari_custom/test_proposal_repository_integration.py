@@ -11,16 +11,36 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
+from komari_bot.db.orm_connection import get_shared_orm_connection_pool
+from komari_bot.db.pgvector_schema import get_vector_column_dimension
 from komari_bot.plugins.komari_custom.orm_models import ProposalRow
 from komari_bot.plugins.komari_custom.proposal_repository import (
     ProposalRepository,
 )
+from komari_bot.plugins.komari_custom.session_manager import CustomSessionManager
+from komari_bot.plugins.komari_custom.workflow import (
+    KnowledgeWriter,
+    ProposalWorkflow,
+)
+from komari_bot.plugins.komari_knowledge.engine import (
+    create_standalone_knowledge_engine,
+)
+from tests.db.hybrid_retrieval_support import (
+    EMBEDDING_DIMENSION,
+    RecordingEmbeddingService,
+)
+from tests.komari_custom.workflow_support import (
+    FakeConfigReader,
+    FakeSessionRedis,
+    FakeVoteBot,
+)
+from tests.komari_knowledge.knowledge_engine_support import configured_schema
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -73,6 +93,9 @@ def _row(
     knowledge_id: int | None = None,
     expired_at: datetime | None = None,
     updated_at: datetime | None = None,
+    vote_epoch: int = 1,
+    admission_state: str = "ACTIVE",
+    execution_hold_code: str | None = None,
 ) -> ProposalRow:
     now = _now()
     # 主键 id 由数据库 SERIAL 生成，构造时缺省属预期（pyright 静态告警忽略）
@@ -99,6 +122,9 @@ def _row(
         approved_at=approved_at,
         knowledge_id=knowledge_id,
         expired_at=expired_at,
+        vote_epoch=vote_epoch,
+        admission_state=admission_state,
+        execution_hold_code=execution_hold_code,
     )
 
 
@@ -160,31 +186,10 @@ def _assert_proposal_matches(proposal: Proposal, row: ProposalRow) -> None:
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
-async def test_initialize_is_concurrency_safe_and_close_resets() -> None:
-    require_postgres()
-    await reset_shared_orm_engine()
-    repository = ProposalRepository()
-    try:
-        import asyncio
-
-        await asyncio.gather(repository.initialize(), repository.initialize())
-        assert repository._ready is True
-
-        await repository.close()
-        assert repository._ready is False
-        with pytest.raises(RuntimeError, match="komari_custom 数据库尚未初始化"):
-            await repository.get_by_id(1)
-    finally:
-        await reset_shared_orm_engine()
-
-
-@pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
-@pytest.mark.asyncio
 async def test_claim_publication_creates_publishing_proposal_with_attempts() -> None:
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     publication_key = _make_key("stable")
     proposal: Proposal | None = None
     try:
@@ -198,7 +203,6 @@ async def test_claim_publication_creates_publishing_proposal_with_attempts() -> 
             content="正文",
             required_votes=3,
             expire_hours=2,
-            lease_seconds=300,
         )
         assert proposal is not None
         assert proposal.status == "publishing"
@@ -223,7 +227,6 @@ async def test_claim_publication_creates_publishing_proposal_with_attempts() -> 
             content="正文",
             required_votes=3,
             expire_hours=2,
-            lease_seconds=300,
         )
         assert refused is None
         assert (await _fetch_row(proposal.id)) is not None
@@ -238,7 +241,6 @@ async def test_failed_publication_retry_reuses_same_proposal_and_bumps_attempts(
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     publication_key = _make_key("retry")
     first: Proposal | None = None
     try:
@@ -252,7 +254,6 @@ async def test_failed_publication_retry_reuses_same_proposal_and_bumps_attempts(
             content="正文",
             required_votes=3,
             expire_hours=2,
-            lease_seconds=300,
         )
         assert first is not None
         failed = await repository.mark_publication_failed(
@@ -273,7 +274,6 @@ async def test_failed_publication_retry_reuses_same_proposal_and_bumps_attempts(
             content="正文",
             required_votes=3,
             expire_hours=2,
-            lease_seconds=300,
         )
         assert retried is not None
         assert retried.id == first.id
@@ -297,7 +297,6 @@ async def test_failed_publication_retry_reuses_same_proposal_and_bumps_attempts(
             content="正文",
             required_votes=3,
             expire_hours=2,
-            lease_seconds=300,
         )
         assert refused is None
     finally:
@@ -311,7 +310,6 @@ async def test_complete_publication_requires_current_claim_token_and_backfills_i
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     publication_key = _make_key("complete")
     proposal: Proposal | None = None
     try:
@@ -325,7 +323,6 @@ async def test_complete_publication_requires_current_claim_token_and_backfills_i
             content="正文",
             required_votes=3,
             expire_hours=2,
-            lease_seconds=300,
         )
         assert proposal is not None
 
@@ -362,7 +359,6 @@ async def test_recover_publication_restores_interrupted_commit() -> None:
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     publishing_id = 0
     failed_id = 0
     voting_id = 0
@@ -411,7 +407,6 @@ async def test_get_by_publication_key_and_get_by_id_with_group() -> None:
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     proposal_id = 0
     try:
         row = _row(status="voting", group_id=101, proposer_id=201)
@@ -439,7 +434,6 @@ async def test_count_active_by_user_only_counts_in_progress() -> None:
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     ids: list[int] = []
     try:
         ids = await _insert_rows(
@@ -474,7 +468,6 @@ async def test_list_proposals_pages_and_filters_active_only() -> None:
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     ids: list[int] = []
     try:
         approved = _row(status="approved", title="已通过提案", group_id=100)
@@ -535,7 +528,6 @@ async def test_find_in_group_by_index_or_keyword() -> None:
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     ids: list[int] = []
     try:
         ids = await _insert_rows(
@@ -604,7 +596,6 @@ async def test_add_vote_deduplicates_and_rejects_proposer_and_expired() -> None:
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     voting_id = 0
     expired_id = 0
     approved_id = 0
@@ -664,7 +655,6 @@ async def test_replace_votes_overwrites_collection_and_count() -> None:
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     voting_id = 0
     try:
         (voting_id,) = await _insert_rows(
@@ -702,7 +692,6 @@ async def test_claim_for_approval_requires_votes_and_allows_stale_takeover() -> 
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     ready_id = 0
     short_id = 0
     stale_id = 0
@@ -810,7 +799,6 @@ async def test_list_approval_candidates_includes_stale_claims_and_missed_votes()
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     ids: list[int] = []
     try:
         ready = _row(
@@ -881,7 +869,6 @@ async def test_release_approval_and_mark_approved_are_token_scoped() -> None:
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     approving_id = 0
     try:
         (approving_id,) = await _insert_rows(
@@ -942,7 +929,6 @@ async def test_cleanup_expired_removes_expired_and_stale_records() -> None:
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     ids: list[int] = []
     try:
         expired_voting = _row(
@@ -1005,7 +991,6 @@ async def test_full_state_machine_flow_via_public_api() -> None:
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     publication_key = _make_key("flow")
     proposal: Proposal | None = None
     try:
@@ -1019,7 +1004,6 @@ async def test_full_state_machine_flow_via_public_api() -> None:
             content="全链路正文",
             required_votes=1,
             expire_hours=2,
-            lease_seconds=300,
         )
         assert proposal is not None
         assert await repository.mark_publication_failed(
@@ -1035,7 +1019,6 @@ async def test_full_state_machine_flow_via_public_api() -> None:
             content="全链路正文",
             required_votes=1,
             expire_hours=2,
-            lease_seconds=300,
         )
         assert retried is not None
         assert retried.id == proposal.id
@@ -1075,26 +1058,10 @@ async def test_full_state_machine_flow_via_public_api() -> None:
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
-async def test_uninitialized_methods_raise_runtime_error() -> None:
-    require_postgres()
-    await reset_shared_orm_engine()
-    repository = ProposalRepository()
-    try:
-        with pytest.raises(RuntimeError, match="komari_custom 数据库尚未初始化"):
-            await repository.cleanup_expired()
-        with pytest.raises(RuntimeError, match="komari_custom 数据库尚未初始化"):
-            await repository.list_proposals(group_id=100, limit=10, offset=0)
-    finally:
-        await reset_shared_orm_engine()
-
-
-@pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
-@pytest.mark.asyncio
 async def test_updated_at_order_in_list_approval_candidates() -> None:
     require_postgres()
     await reset_shared_orm_engine()
     repository = ProposalRepository()
-    await repository.initialize()
     ids: list[int] = []
     try:
         older = _row(
@@ -1117,4 +1084,262 @@ async def test_updated_at_order_in_list_approval_candidates() -> None:
         assert candidates.index(ids[0]) < candidates.index(ids[1])
     finally:
         await _cleanup(ids)
+        await reset_shared_orm_engine()
+
+
+@pytest.mark.asyncio
+async def test_check_connection_propagates_session_factory_failure() -> None:
+    """``check_connection`` 只是可选启动探针，失败原样上抛且不留就绪状态。"""
+
+    def _broken() -> "AsyncSession":
+        msg = "数据库不可用"
+        raise RuntimeError(msg)
+
+    repository = ProposalRepository(session_factory=_broken)
+
+    with pytest.raises(RuntimeError, match="数据库不可用"):
+        await repository.check_connection()
+
+
+@pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
+@pytest.mark.asyncio
+async def test_repository_is_usable_without_initialize_and_accepts_factory() -> None:
+    """策略无关仓储无就绪门：不调 ``initialize()`` 也可直接访问真实库。"""
+    require_postgres()
+    await reset_shared_orm_engine()
+    calls = 0
+
+    def _factory() -> "AsyncSession":
+        nonlocal calls
+        calls += 1
+        return _open_session()
+
+    repository = ProposalRepository(session_factory=_factory)
+    try:
+        await repository.check_connection()
+        assert calls == 1
+
+        listed, total = await repository.list_proposals(
+            group_id=987_654_321,
+            limit=5,
+            offset=0,
+        )
+        assert listed == []
+        assert total == 0
+        assert calls == 2
+    finally:
+        await reset_shared_orm_engine()
+
+
+@pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
+@pytest.mark.asyncio
+async def test_claim_for_approval_takes_over_approving_with_null_started_at() -> None:
+    """``approval_started_at IS NULL`` 的陈旧 ``approving`` 可被原子接管。
+
+    旧 SQL 只比较 ``approval_started_at < now() - interval``，NULL 比较结果为
+    unknown，导致这类行永远不可认领、也永远不进恢复候选；修复后与
+    ``list_approval_candidates`` 对齐。
+    """
+    require_postgres()
+    await reset_shared_orm_engine()
+    repository = ProposalRepository()
+    proposal_id = 0
+    try:
+        (proposal_id,) = await _insert_rows(
+            [
+                _row(
+                    status="approving",
+                    approval_token="orphan-token",
+                    approval_started_at=None,
+                    vote_count=3,
+                    required_votes=3,
+                )
+            ]
+        )
+
+        claimed = await repository.claim_for_approval(
+            proposal_id,
+            "takeover-token",
+            lease_seconds=300,
+        )
+
+        assert claimed is not None
+        assert claimed.status == "approving"
+        assert claimed.approval_token == "takeover-token"
+        assert claimed.approval_started_at is not None
+    finally:
+        await _cleanup([proposal_id])
+        await reset_shared_orm_engine()
+
+
+@pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
+@pytest.mark.asyncio
+async def test_list_approval_candidates_excludes_deferred_and_held_rows() -> None:
+    """DEFERRED 与运维 execution hold 行不得占用恢复批次容量。"""
+    require_postgres()
+    await reset_shared_orm_engine()
+    repository = ProposalRepository()
+    ids: list[int] = []
+    try:
+        ids = await _insert_rows(
+            [
+                _row(status="voting", vote_count=3, required_votes=3),
+                _row(
+                    status="voting",
+                    vote_count=3,
+                    required_votes=3,
+                    admission_state="DEFERRED",
+                ),
+                _row(
+                    status="voting",
+                    vote_count=3,
+                    required_votes=3,
+                    execution_hold_code="ops_hold",
+                ),
+            ]
+        )
+
+        candidates = await repository.list_approval_candidates(
+            lease_seconds=300,
+            limit=50,
+        )
+
+        assert candidates == [ids[0]]
+    finally:
+        await _cleanup(ids)
+        await reset_shared_orm_engine()
+
+
+async def _delete_knowledge_by_source_key(source_key: str) -> None:
+    async with get_shared_orm_connection_pool().acquire() as conn:
+        await conn.execute(
+            "DELETE FROM komari_knowledge WHERE source_key = $1",
+            source_key,
+        )
+
+
+@pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
+@pytest.mark.asyncio
+async def test_workflow_takes_over_expired_approving_lease_without_reembedding() -> None:
+    """真实 PG + 真实 KnowledgeEngine + ProposalWorkflow 的过期租约接管。
+
+    验证两件事：
+    1. 活跃（未过期）``approving`` 租约被原子认领严格拒绝，至多一个执行者；
+    2. 租约过期后周期恢复接管并在 ``mark_approved`` 回填崩溃后再次接管，
+       ``source_key`` 预查短路使外部向量化次数保持不变、复用既有
+       ``knowledge_id``、知识行无重复。
+    """
+    require_postgres()
+    await reset_shared_orm_engine()
+    pool = get_shared_orm_connection_pool()
+    dimension = await get_vector_column_dimension(
+        pool,
+        table_name="komari_knowledge",
+        column_name="embedding",
+    )
+    embedding = RecordingEmbeddingService(
+        dimension=dimension or EMBEDDING_DIMENSION
+    )
+    engine = await create_standalone_knowledge_engine(
+        pool=pool,
+        config=configured_schema(),
+        embedding_service=embedding,
+    )
+    await engine.initialize()
+    repository = ProposalRepository()
+    workflow = ProposalWorkflow(
+        repository=repository,
+        sessions=CustomSessionManager(redis_client=FakeSessionRedis()),
+        config_reader=FakeConfigReader(),
+        # 知识插件类目是 Literal 子集，协议按 str 声明（注入点显式收窄）。
+        knowledge=cast("KnowledgeWriter", engine),
+    )
+    bot = FakeVoteBot()
+    ids: list[int] = []
+    source_key = ""
+    try:
+        ids = await _insert_rows(
+            [
+                _row(
+                    status="approving",
+                    approval_token="crashed-token",
+                    approval_started_at=_now() - timedelta(seconds=900),
+                    vote_count=3,
+                    required_votes=3,
+                    voted_users=["111", "222", "333"],
+                ),
+                _row(
+                    status="approving",
+                    approval_token="active-token",
+                    approval_started_at=_now(),
+                    vote_count=3,
+                    required_votes=3,
+                    voted_users=["111", "222", "333"],
+                ),
+            ]
+        )
+        expired_id, active_id = ids
+        source_key = f"komari_custom:proposal:{expired_id}"
+
+        # 活跃租约：任何入口都不得接管。
+        assert (
+            await repository.claim_for_approval(
+                active_id,
+                "probe-token",
+                lease_seconds=300,
+            )
+            is None
+        )
+        assert await workflow.approve_if_ready(bot, active_id) is None
+        active_row = await _fetch_row(active_id)
+        assert active_row is not None
+        assert active_row.approval_token == "active-token"
+
+        # 过期租约：周期恢复接管并写入知识（首次真实嵌入）。
+        completed = await workflow.recover_pending_approvals(bot)
+
+        assert completed == 1
+        assert len(embedding.embed_calls) == 1
+        approved = await repository.get_by_id(expired_id)
+        assert approved is not None
+        assert approved.status == "approved"
+        knowledge_id = approved.knowledge_id
+        assert knowledge_id is not None
+        assert len(bot.sent_group_msg) == 1
+
+        # 模拟「知识已提交、状态回填崩溃」：行退回 approving 且租约已过期。
+        async with _open_session() as session:
+            await session.execute(
+                update(ProposalRow)
+                .where(_P.c.id == expired_id)
+                .values(
+                    status="approving",
+                    knowledge_id=None,
+                    approval_token="backfill-crash-token",
+                    approval_started_at=_now() - timedelta(seconds=900),
+                )
+            )
+            await session.commit()
+
+        recovered = await workflow.recover_pending_approvals(bot)
+
+        assert recovered == 1
+        assert len(embedding.embed_calls) == 1
+        final = await repository.get_by_id(expired_id)
+        assert final is not None
+        assert final.status == "approved"
+        assert final.knowledge_id == knowledge_id
+        assert len(bot.sent_group_msg) == 2
+
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT id FROM komari_knowledge WHERE source_key = $1",
+                source_key,
+            )
+        assert [int(row["id"]) for row in rows] == [knowledge_id]
+    finally:
+        await _cleanup(ids)
+        if source_key:
+            await _delete_knowledge_by_source_key(source_key)
+        await engine.close()
         await reset_shared_orm_engine()

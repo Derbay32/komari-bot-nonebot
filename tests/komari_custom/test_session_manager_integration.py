@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 from types import SimpleNamespace
-from typing import Any, cast
 
 import pytest
 import redis.asyncio as aioredis
@@ -16,14 +15,13 @@ REDIS_URL = os.getenv("KOMARI_TEST_REDIS_URL", "")
 
 
 @pytest.mark.skipif(not REDIS_URL, reason="未配置真实 Redis 测试连接")
-def test_real_redis_concurrent_appends_keep_both_updates(monkeypatch: Any) -> None:
+def test_real_redis_concurrent_appends_keep_both_updates() -> None:
     async def _run() -> None:
         client = aioredis.from_url(REDIS_URL, decode_responses=True)
         await client.flushdb()
-        monkeypatch.setattr(CustomSessionManager, "_redis_client", client)
-        config_manager = cast("Any", SimpleNamespace())
-        first = CustomSessionManager(config_manager)
-        second = CustomSessionManager(config_manager)
+        config_manager = SimpleNamespace()
+        first = CustomSessionManager(config_manager, redis_client=client)
+        second = CustomSessionManager(config_manager, redis_client=client)
         try:
             await first.create_session(100, "200", title="原标题")
             await asyncio.gather(
@@ -42,6 +40,7 @@ def test_real_redis_concurrent_appends_keep_both_updates(monkeypatch: Any) -> No
             assert len(saved.undo_stack) == 2
         finally:
             await client.flushdb()
+            await first.close()
             await client.aclose()
 
     asyncio.run(_run())

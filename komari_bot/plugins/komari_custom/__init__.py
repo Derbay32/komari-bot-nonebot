@@ -1,15 +1,21 @@
-"""群成员知识库提案插件。"""
+"""群成员知识库提案插件。
+
+本模块只保留 OneBot 命令 / 通知 / 调度适配：提案发布、投票同步、采纳与周期
+恢复的全部状态机语义，以及每个不可分业务效果前的准入裁决，都由单一深层模块
+``workflow.ProposalWorkflow`` 拥有。
+"""
 
 from __future__ import annotations
 
 from typing import cast
 
-from nonebot import get_driver, logger, on_command
+from nonebot import get_bots, get_driver, logger, on_command, on_notice
 from nonebot.adapters.onebot.v11 import (
     ActionFailed,
     Bot,
     GroupMessageEvent,
     Message,
+    NoticeEvent,
 )
 from nonebot.exception import FinishedException
 from nonebot.params import Command, CommandArg
@@ -29,24 +35,6 @@ from komari_bot.llm.content_budget import (
 from komari_bot.onebot.onebot_messages import plain_text_message
 
 from .config_schema import DynamicConfigSchema
-from .models import Proposal, SessionData  # noqa: TC001
-from .proposal_repository import ProposalRepository
-from .publication_service import (
-    ProposalPublicationDraft,
-    ProposalPublicationError,
-    ProposalPublicationInProgressError,
-    ProposalPublicationReconciliationRequiredError,
-    ProposalPublicationService,
-    build_publication_key,
-)
-from .session_manager import CustomSessionManager, split_replace_args
-from .vote_handler import (
-    KnowledgePlugin,
-    approve_if_ready,
-    fetch_and_update_votes,
-    recover_pending_approvals,
-    setup_vote_handler,
-)
 
 __plugin_meta__ = PluginMetadata(
     name="komari-custom",
@@ -75,19 +63,30 @@ require("group_admission")
 from komari_bot.plugins import character_binding
 from komari_bot.plugins import config_manager as config_manager_plugin
 from komari_bot.plugins import komari_knowledge as knowledge_plugin
-from komari_bot.plugins.group_admission import (
-    AdmissionQualification,
-    adjudicate,
+
+from .models import Proposal, SessionData  # noqa: TC001
+from .proposal_repository import ProposalRepository
+from .session_manager import CustomSessionManager, split_replace_args
+from .workflow import (
+    KnowledgeWriter,
+    ProposalPublicationDraft,
+    ProposalPublicationError,
+    ProposalPublicationInProgressError,
+    ProposalPublicationReconciliationRequiredError,
+    ProposalWorkflow,
+    build_publication_key,
 )
 
 config_manager = config_manager_plugin.get_config_manager(
     "komari_custom", DynamicConfigSchema
 )
 repository = ProposalRepository()
-proposal_publisher = ProposalPublicationService(repository)
 custom_sessions = CustomSessionManager(config_manager)
-setup_vote_handler(
-    repository, config_manager, cast("KnowledgePlugin", knowledge_plugin)
+proposal_workflow = ProposalWorkflow(
+    repository=repository,
+    sessions=custom_sessions,
+    config_reader=config_manager,
+    knowledge=cast("KnowledgeWriter", knowledge_plugin),
 )
 
 driver = get_driver()
@@ -112,11 +111,35 @@ custom_action = on_command(
 )
 
 
+def _is_emoji_like_event(event: NoticeEvent) -> bool:
+    return getattr(event, "notice_type", None) == "group_msg_emoji_like"
+
+
+vote_notice = on_notice(rule=_is_emoji_like_event, priority=99, block=False)
+
+
+@vote_notice.handle()
+async def handle_emoji_like(bot: Bot, event: NoticeEvent) -> None:
+    """监听群消息表情回应：交给提案工作流同步权威票数并按需采纳。"""
+    message_id = _get_int_attr(event, "message_id")
+    group_id = _get_int_attr(event, "group_id")
+    if message_id is None or group_id is None:
+        return
+    try:
+        await proposal_workflow.handle_emoji_reaction(
+            bot,
+            group_id=group_id,
+            message_id=message_id,
+        )
+    except Exception:
+        logger.exception("[KomariCustom] 处理提案投票事件失败")
+
+
 @driver.on_startup
 async def on_startup() -> None:
-    """启用时预初始化数据库；未启用则保持零影响。"""
+    """启用时预检数据库连通性并清理过期记录；未启用则保持零影响。"""
     scheduler.add_job(
-        recover_pending_approvals,
+        _run_scheduled_approval_recovery,
         "interval",
         seconds=60,
         id=APPROVAL_RECOVERY_JOB_ID,
@@ -135,7 +158,7 @@ async def on_startup() -> None:
         )
         return
     try:
-        await repository.initialize()
+        await repository.check_connection()
         await repository.cleanup_expired()
         logger.info("[KomariCustom] 插件启动完成")
     except Exception:
@@ -144,16 +167,35 @@ async def on_startup() -> None:
 
 @driver.on_shutdown
 async def on_shutdown() -> None:
-    """释放数据库与 Redis 资源。"""
+    """注销调度任务并关闭自有 Redis 连接。"""
     try:
         scheduler.remove_job(APPROVAL_RECOVERY_JOB_ID)
     except JobLookupError:
         logger.debug("[KomariCustom] 采纳恢复任务不存在，无需注销")
-    await repository.close()
     await custom_sessions.close()
 
 
-async def _admission_gate(event: GroupMessageEvent) -> bool:
+async def _run_scheduled_approval_recovery() -> None:
+    """周期恢复任务：只选 OneBot V11 Bot，接管达标与租约过期提案。
+
+    本进程同时运行 OneBot V11 与 QQ 官 Bot 适配器：``get_bots()`` 会混入官
+    Bot，而本插件全部平台调用都是 OneBot V11 API。这里先按适配器类型过滤，
+    再按 self_id 字典序确定性选取。
+    """
+    onebot_bots: dict[str, Bot] = {
+        self_id: bot for self_id, bot in get_bots().items() if isinstance(bot, Bot)
+    }
+    if not onebot_bots:
+        logger.debug("[KomariCustom] 无在线 OneBot Bot，跳过采纳恢复")
+        return
+    bot = min(onebot_bots.items(), key=lambda item: str(item[0]))[1]
+    try:
+        await proposal_workflow.recover_pending_approvals(bot)
+    except Exception:
+        logger.exception("[KomariCustom] 周期恢复提案采纳任务失败")
+
+
+def _admission_gate(event: GroupMessageEvent) -> bool:
     """统一准入复查与本插件自有开关的前置门。
 
     先由 ``group_admission`` 裁决关联群（命令只在群内触发）：获准后读取本
@@ -164,10 +206,7 @@ async def _admission_gate(event: GroupMessageEvent) -> bool:
     group_id = getattr(event, "group_id", None)
     if not isinstance(group_id, int) or group_id <= 0:
         return False
-    if adjudicate([group_id]).qualification is not AdmissionQualification.BUSINESS:
-        return False
-    config = cast("DynamicConfigSchema", config_manager.get())
-    return bool(getattr(config, "knowledge_proposals_enabled", True))
+    return proposal_workflow.is_group_enabled(group_id)
 
 
 @custom.handle()
@@ -178,7 +217,7 @@ async def handle_custom_help(
 ) -> None:
     """显示 .custom 帮助。"""
     del bot
-    if not await _admission_gate(event):
+    if not _admission_gate(event):
         return
     arg_text = args.extract_plain_text().strip()
     if arg_text:
@@ -197,11 +236,10 @@ async def handle_custom_action(
 ) -> None:
     """分发 .custom 子命令。"""
     _, action = cmd
-    if not await _admission_gate(event):
+    if not _admission_gate(event):
         return
 
     try:
-        await repository.initialize()
         await repository.cleanup_expired()
         text = args.extract_plain_text().strip()
         user_id = event.get_user_id()
@@ -221,7 +259,12 @@ async def handle_custom_action(
             case "confirm":
                 await _handle_confirm(bot, event, group_id, user_id)
             case "cancel":
-                await custom_sessions.delete_session(group_id, user_id)
+                if not await proposal_workflow.cancel_edit_session(
+                    group_id,
+                    user_id,
+                ):
+                    # 命令执行中准入被撤销：静默结束，不删 Redis、不发群回复。
+                    return
                 await custom_action.finish("已取消当前提案编辑会话")
             case "list":
                 await _handle_list(bot, group_id, text)
@@ -240,11 +283,14 @@ async def handle_custom_action(
 
 
 async def _handle_new(group_id: int, user_id: str, title: str) -> None:
-    existing = await custom_sessions.get_session(group_id, user_id)
+    existing = await proposal_workflow.get_edit_session(group_id, user_id)
     if existing is not None:
         await custom_action.finish(
             "❌ 你已经有正在编辑的提案啦，先 confirm/cancel 处理掉吧"
         )
+    if not proposal_workflow.is_business_admitted(group_id):
+        # 命令执行中准入被撤销：不读数据库、不写 Redis、不发群回复。
+        return
 
     config = cast("DynamicConfigSchema", config_manager.get())
     active_count = await repository.count_active_by_user(group_id, int(user_id))
@@ -255,7 +301,10 @@ async def _handle_new(group_id: int, user_id: str, title: str) -> None:
             )
         )
 
-    await custom_sessions.create_session(group_id, user_id, title=title)
+    session = await proposal_workflow.create_edit_session(group_id, user_id, title=title)
+    if session is None:
+        # 命令执行中准入被撤销：静默结束，不写 Redis、不发群回复。
+        return
     if title:
         response = (
             f"已记录标题：{title}\n"
@@ -270,7 +319,9 @@ async def _handle_new(group_id: int, user_id: str, title: str) -> None:
 async def _handle_append(group_id: int, user_id: str, text: str) -> None:
     if not text:
         await custom_action.finish("❌ 请输入要追加的文本")
-    session = await custom_sessions.append_text(group_id, user_id, text)
+    session = await proposal_workflow.append_edit_text(group_id, user_id, text)
+    if session is None:
+        return
     await custom_action.finish(plain_text_message(_format_edit_state(session)))
 
 
@@ -278,19 +329,25 @@ async def _handle_replace(group_id: int, user_id: str, text: str) -> None:
     old, new = split_replace_args(text)
     if not new:
         await custom_action.finish("❌ 请输入替换后的文本")
-    session = await custom_sessions.replace_text(group_id, user_id, old, new)
+    session = await proposal_workflow.replace_edit_text(group_id, user_id, old, new)
+    if session is None:
+        return
     await custom_action.finish(plain_text_message(_format_edit_state(session)))
 
 
 async def _handle_undo(group_id: int, user_id: str) -> None:
-    session = await custom_sessions.undo(group_id, user_id)
+    session = await proposal_workflow.undo_edit(group_id, user_id)
     if session is None:
+        if not proposal_workflow.is_business_admitted(group_id):
+            return
         await custom_action.finish("❌ 没有可撤销的编辑操作")
     await custom_action.finish(plain_text_message(_format_edit_state(session)))
 
 
 async def _handle_delete(group_id: int, user_id: str, text: str) -> None:
-    session = await custom_sessions.delete_text(group_id, user_id, text)
+    session = await proposal_workflow.delete_edit_text(group_id, user_id, text)
+    if session is None:
+        return
     await custom_action.finish(plain_text_message(_format_edit_state(session)))
 
 
@@ -300,26 +357,33 @@ async def _handle_confirm(
     group_id: int,
     user_id: str,
 ) -> None:
-    session = await custom_sessions.get_session(group_id, user_id)
+    session = await proposal_workflow.get_edit_session(group_id, user_id)
     if session is None:
+        if not proposal_workflow.is_business_admitted(group_id):
+            # 命令执行中准入被撤销：静默结束，不报“没有正在编辑的提案”。
+            return
         await custom_action.finish("❌ 没有正在编辑的提案，请先使用 .custom new")
 
     match session.phase:
         case "title":
             if not session.title:
                 await custom_action.finish("❌ 标题不能为空，请使用 .custom append <标题> 输入标题")
-            session = await custom_sessions.set_phase(group_id, user_id, "content")
+            confirmed = await proposal_workflow.set_edit_phase(group_id, user_id, "content")
+            if confirmed is None:
+                return
             await custom_action.send(
                 plain_text_message(
-                    f"标题已确认：{session.title}\n请使用 .custom append <正文> 输入提案正文。"
+                    f"标题已确认：{confirmed.title}\n请使用 .custom append <正文> 输入提案正文。"
                 )
             )
             await custom_action.finish()
         case "content":
             if not session.content:
                 await custom_action.finish("❌ 正文不能为空，请使用 .custom append <正文> 输入内容")
-            session = await custom_sessions.set_phase(group_id, user_id, "review")
-            await custom_action.finish(plain_text_message(_format_review(session)))
+            reviewed = await proposal_workflow.set_edit_phase(group_id, user_id, "review")
+            if reviewed is None:
+                return
+            await custom_action.finish(plain_text_message(_format_review(reviewed)))
         case "review":
             await _commit_proposal(bot, event, group_id, user_id, session)
 
@@ -356,14 +420,14 @@ async def _commit_proposal(
         )
 
     async def _remember_message_id(message_id: int) -> None:
-        await custom_sessions.remember_publication_message_id(
+        await proposal_workflow.remember_publication_message_id(
             group_id,
             user_id,
             message_id,
         )
 
     try:
-        proposal = await proposal_publisher.publish(
+        proposal = await proposal_workflow.publish_proposal(
             draft,
             remembered_message_id=session.publication_message_id,
             send_message=_send_vote_message,
@@ -389,15 +453,20 @@ async def _commit_proposal(
     if message_id is None:
         msg = "已发布提案缺少投票消息 ID"
         raise RuntimeError(msg)
-    try:
-        await bot.call_api(
-            "set_msg_emoji_like",
-            message_id=message_id,
-            emoji_id=str(config.vote_emoji_id),
-        )
-    except Exception as e:
-        logger.debug("[KomariCustom] 给投票消息添加默认表情失败: {}", e)
-    await custom_sessions.delete_session(group_id, user_id)
+    if proposal_workflow.is_business_admitted(group_id):
+        try:
+            await bot.call_api(
+                "set_msg_emoji_like",
+                message_id=message_id,
+                emoji_id=str(config.vote_emoji_id),
+            )
+        except Exception as e:
+            logger.debug("[KomariCustom] 给投票消息添加默认表情失败: {}", e)
+    # 提案已提交：草稿只剩技术清理价值（与用户取消的业务裁决语义不同）。
+    await proposal_workflow.clear_published_edit_session(group_id, user_id)
+    if not proposal_workflow.is_business_admitted(group_id):
+        # 命令执行中准入被撤销：静默结束，不发已发布群回执。
+        return
     await custom_action.finish(
         plain_text_message(
             f"提案 #{proposal.id} 已发布，达到 {proposal.required_votes} 票后会自动加入知识库。"
@@ -424,13 +493,7 @@ async def _handle_list(bot: Bot, group_id: int, text: str) -> None:
 
     for proposal in proposals:
         if proposal.status in {"voting", "approving"}:
-            if proposal.vote_message_id is not None and proposal.status == "voting":
-                await fetch_and_update_votes(
-                    bot,
-                    message_id=proposal.vote_message_id,
-                    proposal_id=proposal.id,
-                )
-            await approve_if_ready(bot, proposal.id)
+            await proposal_workflow.sync_votes_and_approve(bot, proposal.id)
     proposals, total = await repository.list_proposals(
         group_id=group_id,
         limit=limit,
@@ -466,22 +529,15 @@ async def _handle_show(bot: Bot, group_id: int, selector: str) -> None:
     if proposal is None:
         await custom_action.finish("❌ 没找到对应提案")
     if proposal.status in {"voting", "approving"}:
-        if proposal.vote_message_id is not None and proposal.status == "voting":
-            updated = await fetch_and_update_votes(
-                bot,
-                message_id=proposal.vote_message_id,
-                proposal_id=proposal.id,
-            )
-            if updated is not None:
-                proposal = updated
-        await approve_if_ready(bot, proposal.id)
-        proposal = await repository.get_by_id(proposal.id, group_id) or proposal
+        proposal = await proposal_workflow.sync_votes_and_approve(bot, proposal.id) or proposal
     await custom_action.finish(plain_text_message(_format_proposal_detail(proposal)))
 
 
 async def _handle_status(group_id: int, user_id: str) -> None:
-    session = await custom_sessions.get_session(group_id, user_id)
+    session = await proposal_workflow.get_edit_session(group_id, user_id)
     if session is None:
+        if not proposal_workflow.is_business_admitted(group_id):
+            return
         await custom_action.finish("当前没有正在编辑的提案")
     await custom_action.finish(plain_text_message(_format_edit_state(session)))
 
@@ -571,3 +627,13 @@ def _phase_name(phase: str) -> str:
             return "最终确认"
         case _:
             return phase
+
+
+def _get_int_attr(event: NoticeEvent, name: str) -> int | None:
+    value = getattr(event, name, None)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None

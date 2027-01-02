@@ -1,10 +1,20 @@
-"""komari_custom Redis 编辑会话管理。"""
+"""komari_custom Redis 编辑会话管理。
+
+本模块是**策略无关**的 Redis 持久化 Adapter（ADR-0012）：不读取群归属策略、
+不做任何准入裁决。编辑会话是否写入、续期或读取由业务编排层
+（``workflow.ProposalWorkflow``）在每次 Redis 交互前同步裁决；低层存储不得
+自行猜群或解释策略。
+
+客户端所有权：无参构造时懒创建自有客户端（含 loop 绑定的实例级初始化锁），
+``close()`` 只关闭自有客户端；显式注入 ``redis_client`` 时调用方保留所有权，
+``close()`` 不关闭也不替换该客户端。
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import redis.asyncio as aioredis
 
@@ -15,7 +25,6 @@ from komari_bot.llm.content_budget import (
     normalize_required_text,
 )
 
-from .admission import business_admitted
 from .models import SessionData, UndoRecord
 
 if TYPE_CHECKING:
@@ -24,6 +33,7 @@ if TYPE_CHECKING:
 SESSION_TTL_SECONDS = 24 * 60 * 60
 MAX_UNDO_RECORDS = 20
 MAX_SESSION_CAS_ATTEMPTS = 8
+_CLOSED_MESSAGE = "komari_custom 编辑会话管理器已关闭"
 
 _SESSION_CAS_SCRIPT = """
 -- custom_session_cas_v1
@@ -48,47 +58,69 @@ return 1
 
 
 class CustomSessionManager:
-    """基于 Redis 的提案编辑会话管理器。"""
+    """基于 Redis 的提案编辑会话管理器（无准入策略）。"""
 
-    _redis_client: ClassVar[aioredis.Redis | None] = None
-    _redis_client_lock: ClassVar[asyncio.Lock | None] = None
-    _redis_client_lock_loop: ClassVar[asyncio.AbstractEventLoop | None] = None
-
-    def __init__(self, config_manager: Any) -> None:
+    def __init__(
+        self,
+        config_manager: Any | None = None,
+        *,
+        redis_client: Any | None = None,
+    ) -> None:
         self.config_manager = config_manager
+        self._redis_client: aioredis.Redis | None = redis_client
+        self._redis_client_lock: asyncio.Lock | None = None
+        self._redis_client_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._owns_client = redis_client is None
+        self._closed = False
 
     async def close(self) -> None:
-        """关闭共享 Redis 连接。"""
+        """关闭自有 Redis 连接；注入的客户端由调用方保留所有权。
+
+        关闭后实例进入终态：任何后续 ``_get_client()`` 都报错，绝不因懒加载
+        重建连接（ADR/AGENTS 闭包资源纪律：关闭必须释放全部引用且不复用）。
+        """
+        if not self._owns_client:
+            return
         async with self._get_client_lock():
-            client = self.__class__._redis_client
-            self.__class__._redis_client = None
+            self._closed = True
+            client = self._redis_client
+            self._redis_client = None
             if client is not None:
                 await client.aclose()
 
     async def _get_client(self) -> aioredis.Redis:
-        if self.__class__._redis_client is None:
-            async with self._get_client_lock():
-                if self.__class__._redis_client is None:
-                    config = await self.config_manager.get_async()
-                    db_config = get_shared_redis_config()
-                    self.__class__._redis_client = aioredis.Redis(
-                        host=db_config.redis_host,
-                        port=db_config.redis_port,
-                        db=config.redis_db,
-                        password=db_config.redis_password or None,
-                        decode_responses=True,
-                        encoding="utf-8",
-                    )
-        return self.__class__._redis_client
+        if self._closed:
+            msg = _CLOSED_MESSAGE
+            raise RuntimeError(msg)
+        if self._redis_client is not None:
+            return self._redis_client
+        async with self._get_client_lock():
+            if self._closed:
+                msg = _CLOSED_MESSAGE
+                raise RuntimeError(msg)
+            if self._redis_client is None:
+                if self.config_manager is None:
+                    msg = "komari_custom 编辑会话缺少 Redis 客户端与配置管理器"
+                    raise RuntimeError(msg)
+                config = await self.config_manager.get_async()
+                db_config = get_shared_redis_config()
+                self._redis_client = aioredis.Redis(
+                    host=db_config.redis_host,
+                    port=db_config.redis_port,
+                    db=config.redis_db,
+                    password=db_config.redis_password or None,
+                    decode_responses=True,
+                    encoding="utf-8",
+                )
+            return self._redis_client
 
-    @classmethod
-    def _get_client_lock(cls) -> asyncio.Lock:
-        """获取绑定到当前事件循环的共享客户端初始化锁。"""
+    def _get_client_lock(self) -> asyncio.Lock:
+        """获取绑定到当前事件循环的实例级客户端初始化锁。"""
         loop = asyncio.get_running_loop()
-        if cls._redis_client_lock is None or cls._redis_client_lock_loop is not loop:
-            cls._redis_client_lock = asyncio.Lock()
-            cls._redis_client_lock_loop = loop
-        return cls._redis_client_lock
+        if self._redis_client_lock is None or self._redis_client_lock_loop is not loop:
+            self._redis_client_lock = asyncio.Lock()
+            self._redis_client_lock_loop = loop
+        return self._redis_client_lock
 
     @staticmethod
     def _key(group_id: int, user_id: str) -> str:
@@ -183,14 +215,8 @@ class CustomSessionManager:
         user_id: str,
         *,
         title: str = "",
-    ) -> SessionData | None:
-        """创建新会话。
-
-        受限群不写入 Redis、不启动业务存活时钟（PTTL 不续期），返回 ``None``：
-        编辑会话属于持久群归属数据，恢复准入后按换届式恢复，只恢复剩余时间。
-        """
-        if not business_admitted(group_id):
-            return None
+    ) -> SessionData:
+        """创建新会话（无准入策略：写入与否由业务编排层裁决）。"""
         normalized_title = (
             self._validate_field_text("title", title) if title.strip() else ""
         )
