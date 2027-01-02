@@ -5,12 +5,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import importlib.util
 import os
+import sys
 import types
 from importlib import import_module
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from nonebot.adapters.onebot.v11 import Message, MessageSegment
+from nonebot.adapters.onebot.v11.event import Reply, Sender
 
 from komari_bot.agent import AgentTaskError
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
@@ -224,6 +230,147 @@ def test_all_download_failure_and_debug_frames_have_no_canaries(
     assert debug_frame.f_locals.get("image_urls") is None
     assert debug_frame.f_locals.get("reply_context") is None
     assert debug_frame.f_locals.get("refetched_context") is None
+
+
+def _build_debug_event() -> Any:
+    """原始入站群事件替身：自身字典携带当前图片 URL 与引用正文/图片 URL。"""
+    reply = Reply.model_construct(
+        time=1,
+        message_type="group",
+        message_id=321,
+        real_id=321,
+        sender=Sender.model_construct(user_id=42, nickname="引用用户", card=""),
+        message=Message(
+            [
+                MessageSegment("text", {"text": _BODY}),
+                MessageSegment("image", {"url": _URL}),
+            ]
+        ),
+    )
+    return SimpleNamespace(
+        message=[{"type": "image", "data": {"url": _URL_B}}],
+        original_message=[{"type": "image", "data": {"url": _URL_B}}],
+        reply=reply,
+        self_id=669293859,
+        group_id="g-native-event",
+        user_id="42",
+        message_id="m-native-event",
+        raw_message="native traceback",
+    )
+
+
+def _load_chat_entry_module() -> Any:
+    """按 test_plugin_entry 模式独立加载聊天插件入口（避开 NoneBot 装载）。
+
+    ``komari_chat/__init__.py`` 的路径形如包初始化文件，``spec_from_file_location``
+    默认会把它当成独立包，使相对 import 派生出第二份 ``services`` 模块副本。
+    显式取消 ``submodule_search_locations``，让 ``__package__`` 回到真实的
+    ``komari_bot.plugins.komari_chat``，因此入口抛出的安全异常与生产类是
+    同一个对象。
+    """
+    module_name = "komari_bot.plugins.komari_chat._trace_entry_under_test"
+    module_path = (
+        Path(__file__).resolve().parents[2]
+        / "komari_bot"
+        / "plugins"
+        / "komari_chat"
+        / "__init__.py"
+    )
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    assert spec is not None
+    assert spec.loader is not None
+    spec.submodule_search_locations = None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _patch_service_favorability_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    service_module = import_module(
+        "komari_bot.plugins.komari_chat.services.dsh_chat_service"
+    )
+    monkeypatch.setattr(
+        service_module,
+        "_user_data_config",
+        lambda: SimpleNamespace(max_favorability_delta_per_reply=3),
+    )
+
+
+@pytest.mark.parametrize("failure_kind", ["understanding", "transport"])
+def test_debug_event_entry_scrubs_resolved_and_top_level_event(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str,
+) -> None:
+    """事件驱动 debug 图片失败：递归 traceback 帧不得保留引用/事件载荷。
+
+    顶层 ``komari_chat.generate_debug_reply`` 与 ``MessageHandler.generate_debug_reply``
+    都必须重绑自身的载荷 locals（``event`` / ``resolved``），否则安全异常会把
+    原始入站事件与被引用正文/图片 URL 带出 traceback（AGENTS.md §6）。
+    """
+    monkeypatch.setattr(
+        message_handler_module,
+        "get_config",
+        lambda: _config(),
+    )
+    monkeypatch.setattr(
+        message_handler_module,
+        "get_context_config",
+        lambda: _context_config(),
+    )
+    _patch_no_store_recall(monkeypatch)
+    _patch_service_favorability_cap(monkeypatch)
+    service_module = import_module(
+        "komari_bot.plugins.komari_chat.services.dsh_chat_service"
+    )
+    if failure_kind == "understanding":
+        downloader = _FakeDownloader({_URL: None, _URL_B: None})
+        expected: type[BaseException] = failure_module.ImageUnderstandingFailureError
+        host = _ImageHost()
+    else:
+        downloader = _FakeDownloader({_URL: _DATA_URI, _URL_B: _DATA_URI})
+        expected = service_module.ImageTransportTaskError
+        host = _ImageHost(
+            error=AgentTaskError("invalid_image_input", "unsafe transport body")
+        )
+    _wire_downloader(monkeypatch, downloader)
+    handler = _debug_handler(host)
+    entry = _load_chat_entry_module()
+    monkeypatch.setattr(entry, "_get_or_build_handler", lambda: handler)
+
+    with pytest.raises(expected) as excinfo:
+        asyncio.run(
+            entry.generate_debug_reply(
+                group_id="g-native-event",
+                user_id="42",
+                user_nickname="Debug",
+                content="native traceback",
+                bot=SimpleNamespace(self_id="669293859"),
+                event=_build_debug_event(),
+                request_trace_id="debug-native-event",
+            )
+        )
+
+    assert excinfo.value.__cause__ is None
+    assert excinfo.value.__context__ is None
+    frames = _assert_frames_safe(excinfo.value)
+    debug_frames = [
+        frame
+        for frame in frames
+        if frame.f_code.co_name == "generate_debug_reply"
+    ]
+    assert len(debug_frames) == 2, "顶层入口与处理器帧都必须出现在 traceback 中"
+    for frame in debug_frames:
+        assert frame.f_locals.get("event") is None
+    handler_frame = next(
+        frame
+        for frame in debug_frames
+        if "handlers/message_handler.py"
+        in frame.f_code.co_filename.replace(os.sep, "/")
+    )
+    assert handler_frame.f_locals.get("resolved") is None
+    assert handler_frame.f_locals.get("image_urls") is None
+    assert handler_frame.f_locals.get("reply_context") is None
 
 
 def test_terminal_provider_failure_and_projection_failure_frames_are_safe(

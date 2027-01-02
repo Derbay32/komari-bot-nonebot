@@ -101,7 +101,7 @@ komari-bot/
 
 插件的 `require()` 声明就是硬依赖，修改前必须理解依赖链。
 
-跨插件 import 边界（ADR-0006）：`require()` 仅作依赖加载声明，实际引用一律走普通 import；import 只允许指向依赖插件的顶层包暴露面（`__all__`），禁止指向其内部子模块（`services` / `repositories` / `handlers` 等）。唯一豁免：管理插件 import 各插件配置 Schema 以注册管理资源。`komari_context` 是近期上下文 Redis 客户端以及共享会话身份/通知策略的唯一所有者，顶层暴露 `KomariContextConfigSchema` / `RecentContextStore` / `MessageSchema` / `get_context_config` / `get_context_store`；`komari_memory` 顶层只暴露 `KomariMemoryConfigSchema` / `HindsightMemoryService` / `HindsightRecallSession` / `HindsightRetainRequest` / `HindsightUnavailableError` / `get_hindsight_memory`；旧 `MemoryService` / `get_memory_service` / `get_plugin_manager` / `get_redis_manager` 已移除；共享 `retry_async` 位于 `komari_bot.core.retry`。komari_chat 经自有 `config_interface`、chat/context 配置与上述顶层暴露面读取配置和共享资源，不再读取 memory 配置，不属于管理插件豁免。详见 `docs/adr/0006-cross-plugin-top-level-imports-decision-contracts.md`。
+跨插件 import 边界（ADR-0006）：`require()` 仅作依赖加载声明，实际引用一律走普通 import；import 只允许指向依赖插件的顶层包暴露面（`__all__`），禁止指向其内部子模块（`services` / `repositories` / `handlers` 等）。唯一豁免：管理插件 import 各插件配置 Schema 以注册管理资源。`komari_context` 是近期上下文 Redis 客户端以及共享会话身份/通知策略的唯一所有者，顶层暴露 `KomariContextConfigSchema` / `RecentContextStore` / `MessageSchema` / `get_context_config` / `get_context_store` / `set_error_notify_enabled`（通知开关的唯一写入面，其他插件不得自建 `komari_context` 配置管理器）；`komari_memory` 顶层只暴露 `KomariMemoryConfigSchema` / `HindsightMemoryService` / `HindsightRecallSession` / `HindsightRetainRequest` / `HindsightUnavailableError` / `get_hindsight_memory`；旧 `MemoryService` / `get_memory_service` / `get_plugin_manager` / `get_redis_manager` 已移除；共享 `retry_async` 位于 `komari_bot.core.retry`。komari_chat 经自有 `config_interface`、chat/context 配置与上述顶层暴露面读取配置和共享资源，不再读取 memory 配置，不属于管理插件豁免。详见 `docs/adr/0006-cross-plugin-top-level-imports-decision-contracts.md`。
 
 ```
 基础服务层（被依赖，不应依赖业务插件）
@@ -167,13 +167,17 @@ SUPERUSER 消息 → komari_debug（命令处理器）
          ├─ 运行时 await SUPERUSER(bot, event) 校验（不在 matcher 层）
          ├─ favor — 调用 user_data.get/set_user_favorability
          ├─ bind — 通过 character_binding.get_binding_manager() 操作；list 明细默认私聊
-         ├─ reply — 调用 komari_chat.generate_debug_reply，走纯读取/生成核心，
-         │         跳过决策引擎、Redis push、好感度 adjust、Hindsight 写入、冷却/频控，
-         │         读取真实群上下文与附图/引用消息；完整诊断报告仅私聊 SUPERUSER，
-         │         群内默认只发 request ID/状态，`--public` 仅追加二次脱敏摘要
-         └─ summary — 调用 group_history_summary.execute_group_summary 共享服务，
-                      总结图片与完整诊断报告按顺序私聊 SUPERUSER；群内遵循相同回执/脱敏规则
-         └─ notify — on|off 切换 komari_context.error_notify_enabled（回复失败 SUPERUSER 通知）
+         ├─ reply — 只把原始入站群事件交给 komari_chat.generate_debug_reply；
+         │         聊天插件内部复用正式回复的引用消息链/图片来源提取与 get_msg 补取，
+         │         再走纯读取/生成核心；跳过决策引擎、Redis push、好感度 adjust、
+         │         Hindsight 写入、冷却/频控；完整诊断报告仅私聊 SUPERUSER，
+         │         群内默认只发 request ID/状态，`--public` 仅追加二次脱敏摘要；
+         │         结果 `admission_denied` 时零群回执、零私聊报告、零公开摘要
+         ├─ summary — 调用 group_history_summary 顶层 execute_group_summary（不传配置），
+         │            总结图片与完整诊断报告按顺序私聊 SUPERUSER；群内遵循相同回执/
+         │            脱敏规则；逐页私聊图片各自在发送前按目标群裁决一次（撤销即停止
+         │            剩余页并零报告退出）；结果 `admission_denied` 时完全静默
+         └─ notify — on|off 调用 komari_context.set_error_notify_enabled（回复失败 SUPERUSER 通知）
 ```
 
 ## 核心机制详解
@@ -580,9 +584,11 @@ System One 不提供人为停用开关。
 - 同群缓冲包含已送达的角色回复。
 - `store_current` 控制当前消息入缓冲。
 - `_generate_reply_core()` 执行读取与生成，不执行记忆写入。
+- `DshChatService.generate()` 用 `denied` 闩锁把任务进行中的每一次逐效果裁决拒绝（`admission` 回调 `/` 最终提交 `/` 好感度提交 `/` `ChatQueryTools` 查询工具）统一收敛为 `ReplyResult(admission_denied=True)`；DSH 只能回报固定任务/回调错误码，因此本地闩锁优先于错误码分类（同 `GroupSummaryExecutor`）。
 - 生成结果不再冻结任何远端记忆目标指纹；角色回复经群对话片段写入。
 - 生成核心只向 DSH 提交结构化数据。
 - `process_message()` 在一次请求内完成生成 → 发送 → 后置动作，共享同一个预占租约作用域。
+- 生成阶段群准入被撤销是正常静默控制流：`_generate_pending_reply()` 见到 `ReplyResult.admission_denied` 时直接返回 `(None, stored, None)`，不记 `WARNING`、不产出 `EmptyReplyError` 失败诊断（因而零群错误文本、零私聊诊断卡）、不发送、不执行三项后置动作。
 - 发送窄接缝 `_build_send_reply()` 先做一次 `effect_business_admitted(group_id=…)`，受限时安静丢弃。
 - 平台发送结果是两态：`delivered` 或 `not_delivered`；不存在待确认中间态。
 - `ActionFailed` 时降级为纯文本重试一次；纯文本成功仍记 `delivered`。
@@ -618,10 +624,16 @@ System One 不提供人为停用开关。
 `process_message(..., reply_allowed=False)` 用于 chat 封禁：保留原消息的判定和缓冲写入，但在 `_attempt_reply()` 前返回，并记录 `blocked_by_user_ban`。
 
 公开 debug 入口：
-- `komari_chat.generate_debug_reply()` 使用发起者身份与当前群上下文。
+- `komari_chat.generate_debug_reply()` 只接收发起者身份、测试文本与**原始入站群事件**
+  （`event`）；引用消息链构造、`extract_image_sources` 图片来源提取、
+  `_should_refetch_reply_context` 缺图/无正文判定与平台 `get_msg` 补取全部在聊天插件
+  内部复用正式回复的同一份 helper，调用方不得自行解析图片或构造 `ReplyContext`。
 - debug 只执行读取与生成，跳过判定与业务副作用。
 - debug 使用 `debug-reply-*` 任务标识。
-- debug 返回 `DebugReplyResult` 安全生成结果。
+- debug 返回 `DebugReplyResult` 安全生成结果；`admission_denied` 是显式准入拒绝终态，调用方必须完全静默：
+  入口裁决、生成入口、DSH 轮次回调（`admission` / 最终提交 / 好感度提交 / 查询工具）、
+  图片下载分块、以及引用补取（`ResolvedReplyContext.admission_denied`）任一处受限即成立；
+  引用补取受限时直接返回拒绝终态，不读取缓冲、不进入生成。
 - 底层依赖未初始化时抛出 `RuntimeError`（可展示的错误信息）
 
 #### 原生图片输入
@@ -650,10 +662,18 @@ debug 干跑不发送失败通知。
 
 ### 7. 群聊总结执行服务 (`group_history_summary`)
 
-`execute_group_summary()` 冻结配置并持有 Redis 群租约。
+`GroupSummaryExecutor` 是总结执行编排、DSH 总结任务会话驱动与单调用方文本投影
+的单一可实例化深模块；DSH 宿主获取器、分布式群锁、群内角色名解析、历史能力/
+拉取适配器与图片渲染全部经构造函数显式注入，历史工具不 import 角色名绑定插件。
+每次执行冻结配置并持有 Redis 群租约。
 能力检查在创建 DSH 任务前完成。
 正常入口继续消费同次 Jev 总结判定与单次交接资格。
-debug 复用执行服务，保留能力检查与群锁。
+debug 复用同一执行器，保留能力检查与群锁。
+顶层导出面 `__all__` 公开执行器、`execute_group_summary`（唯一对外总结入口，缺省自行
+读取本插件动态配置并把配置读取失败收敛为 `SummaryTaskConfigError`）、结果载体与全部
+结构化业务异常；`execution_service` 只有执行器，不再提供自由函数入口。
+`komari_debug` 等调用方只 import 顶层暴露面，禁止 import `execution_service` /
+`config_schema` 等内部子模块。
 
 DSH 总结预设与聊天预设隔离提示词、工具和会话。
 模型只获得近期、用户、主题历史查询与最终总结提交工具。
@@ -663,9 +683,15 @@ Python 历史工具保留数量限制、过滤规则与部分覆盖校验。
 
 `summary_planning_round_limit` 继续作为任务预算输入。
 历史数量、锁设置与渲染布局保持原有配置所有权。
-最终结果经过校验后才进入纯渲染与既有输出流程。
+最终结果经过校验后才进入渲染与既有输出流程。
 租约丢失时先取消并等待任务释放，再归还群锁。
-准入拒绝保持静默，不伪装为生成技术失败。
+全部受治理效果（前置检查、平台历史读取、DSH 准入与历史回调、最终提交、图片
+渲染、逐页群输出）统一经群聊准入顶层 `adjudicate` 同步裁决；历史拉取器、群锁与
+图片渲染器保持策略无感。
+准入拒绝保持静默：结果载体以显式 `admission_denied` 终态返回，受限群不发出
+任何群消息，不伪装为生成技术失败。
+`.debug` 报告同样受准入约束（ADR-0012）：失败诊断仍按既有封闭运维类别私聊
+SUPERUSER，但群回执逐次按目标群裁决，成功报告在受限群不产生。
 
 ### 8. 编码规范（必须遵守）
 
@@ -804,4 +830,4 @@ KOMARI_TEST_POSTGRES_URL=postgresql+asyncpg://user:pass@host:5432/komari_bot_tes
 
 ---
 
-*本文件由 AI 生成于 2026-04-26，最后更新于 TSK-229（ADR-0026 回复履约退役收尾：配置、user_data 幂等账本、上下文证据键、迁移 0002 与文档同步）。发现不一致请以实际代码为准并更新本文档。*
+*本文件由 AI 生成于 2026-04-26，最后更新于 TSK-265（封堵 `komari_debug` 全部跨插件深导入、聊天顶层调试入口收口引用/图片补取、受限群调试回复与调试总结完全静默、总结业务异常细分安全错误码、共享上下文配置改走 `komari_context` 顶层暴露面）。发现不一致请以实际代码为准并更新本文档。*

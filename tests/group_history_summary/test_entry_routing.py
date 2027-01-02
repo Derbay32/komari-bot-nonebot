@@ -268,7 +268,7 @@ def _install_context_config(
     error_notify_enabled: bool = True,
     error: BaseException | None = None,
 ) -> SimpleNamespace:
-    """替身既有 config_manager factory 返回的 komari_context 通知策略资源。"""
+    """替身 komari_context 顶层配置读取入口返回的通知策略资源。"""
     context_config = SimpleNamespace(error_notify_enabled=error_notify_enabled)
 
     def _get() -> object:
@@ -276,12 +276,7 @@ def _install_context_config(
             raise error
         return context_config
 
-    monkeypatch.setattr(
-        summary_module,
-        "_context_config_manager",
-        SimpleNamespace(get=_get),
-        raising=False,
-    )
+    monkeypatch.setattr(summary_module, "get_context_config", _get)
     return context_config
 
 
@@ -866,7 +861,11 @@ async def test_confirmed_summary_stops_propagation_and_reuses_capability_check(
         assert kwargs["config"] is config
         assert kwargs["history_capability_confirmed"] is True
         assert kwargs["requested_count"] == expected_count
-        return SimpleNamespace(image_base64="aW1hZ2U=", summary_text="总结正文")
+        return SimpleNamespace(
+            image_base64="aW1hZ2U=",
+            summary_text="总结正文",
+            admission_denied=False,
+        )
 
     monkeypatch.setattr(summary_module, "execute_group_summary", _execute)
     bot = _Bot()
