@@ -1,8 +1,8 @@
-"""TSK-186 判定诊断管理面生产装配验收：真实 loader → 真实 registrar → 真实运行时。
+"""TSK-186 判定诊断管理面生产装配验收：真实清单 → 真实 registrar → 真实运行时。
 
 被证明的生产链路（不是路由器工厂测试）：
 
-``komari_management`` 真实模块的 ``_load_management_components`` →
+``komari_management.api_runtime`` 的声明式路由清单 →
 ``register_management_api_for_driver`` → 真实顶层
 ``komari_decision.register_decision_api`` → 进程内单例 ``DecisionRuntime`` 的
 ``get_health`` 与 ``log_repository`` → 真实 FastAPI ASGI 请求。
@@ -47,6 +47,7 @@ from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import komari_bot.plugins.group_admission as admission_package
+import komari_bot.plugins.komari_decision as decision_package
 from komari_bot.decision.jev import (
     DecisionLogMetadata,
     DecisionResult,
@@ -92,7 +93,6 @@ from tests.komari_decision.jev_test_support import (
     write_prompt,
 )
 from tests.komari_decision.test_jev_runtime import _start_admission, decision_database
-from tests.komari_management.test_plugin_integration import real_management_loader
 from tests.pg_support import reset_shared_orm_engine
 
 if TYPE_CHECKING:
@@ -105,7 +105,6 @@ if TYPE_CHECKING:
 __all__ = [
     # 直接复用既有验收夹具（同目录 / 判定目录），不复制整套运行时夹具。
     "decision_database",
-    "real_management_loader",
 ]
 
 _REAL_ADJUDICATE = admission_package.adjudicate
@@ -344,7 +343,7 @@ class _ManagementEnv:
     credentials: _CredentialSource
     engine: AsyncEngine
     mount: Any
-    components: Any
+    decision_mounts: list[Any]
     last_identity: EventIdentity | None = None
 
     async def evaluate(self) -> Any:
@@ -411,7 +410,6 @@ def orm_plugin_loaded() -> Any:
 async def management_env(
     orm_plugin_loaded: Any,
     decision_database: str,
-    real_management_loader: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[_ManagementEnv]:
     """真实 loader + 真实 registrar + 真实运行时 + 真实 HTTP。"""
@@ -471,11 +469,29 @@ async def management_env(
     monkeypatch.setattr(jev_runtime_module, "_runtime", runtime)
 
     audit = _AuditSink()
-    monkeypatch.setattr(decision_management_api, "record_management_audit_event", audit)
+    # TSK-264：判定适配器的审计记录器经共享挂载接缝解析，本用例把该接缝替
+    # 换为内存 sink（作用域仅限判定适配器，不影响其他管理路由的缺省审计）。
+    monkeypatch.setattr(
+        decision_management_api,
+        "resolve_management_audit_recorder",
+        lambda _recorder: audit,
+    )
     credentials = _CredentialSource(_initial_credentials())
 
-    # 生产 loader（真实 komari_management 模块文件）产出的真实组件。
-    components = real_management_loader.load_components()
+    # 观测声明式装配是否经顶层公共入口调用判定 registrar。
+    decision_mounts: list[Any] = []
+
+    def _spy_register_decision_api(*args: Any, **kwargs: Any) -> None:
+        decision_mounts.append(top_level_register_decision_api)
+        top_level_register_decision_api(*args, **kwargs)
+
+    monkeypatch.setattr(
+        decision_package,
+        "register_decision_api",
+        _spy_register_decision_api,
+        raising=True,
+    )
+
     app = FastAPI(docs_url="/api/docs", openapi_url="/api/openapi.json", redoc_url=None)
     app.add_middleware(_RequestScopeMiddleware)
     logger = _FakeLogger()
@@ -490,7 +506,6 @@ async def management_env(
                     "komari_management_api_allowed_origins": [ORIGIN],
                 }
             ),
-            component_loader=lambda: components,
             logger=logger,
         )
 
@@ -510,7 +525,7 @@ async def management_env(
         credentials=credentials,
         engine=engine,
         mount=_mount,
-        components=components,
+        decision_mounts=decision_mounts,
     )
     try:
         yield env
@@ -575,10 +590,10 @@ def _all_keys(value: Any) -> set[str]:
 async def test_production_loader_mounts_exactly_four_decision_routes_once(
     management_env: _ManagementEnv,
 ) -> None:
-    """AC1：真实 loader 携带真实 registrar；重复挂载不复制路由或 CORS。"""
+    """AC1：装配经真实顶层 registrar；重复挂载不复制路由或 CORS。"""
     env = management_env
-    assert env.components.register_decision_api is top_level_register_decision_api, (
-        "生产 loader 必须携带真实顶层 register_decision_api"
+    assert env.decision_mounts == [top_level_register_decision_api], (
+        "生产装配必须经 komari_decision 顶层 register_decision_api 挂载判定路由"
     )
 
     expected_paths = {
@@ -833,7 +848,6 @@ async def test_credentials_rotate_and_revoke_after_restart(
                     "komari_management_api_allowed_origins": [ORIGIN],
                 }
             ),
-            component_loader=lambda: env.components,
             logger=_FakeLogger(),
         )
         async with httpx.AsyncClient(

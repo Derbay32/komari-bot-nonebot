@@ -125,7 +125,6 @@ Token 至少包含 8 种不同字符。
 | 维护公告 | `announce:read` | `announce:send` |
 | 知识库 | `knowledge:read` | `knowledge:write` |
 | 帮助库 | `help:read` | `help:write` |
-| 记忆库 | `memory:read` | `memory:write` |
 | 搜索提供者描述 | `search:read` | 无写接口 |
 | 用户封禁 | `user_ban:read` | `user_ban:write` |
 
@@ -485,7 +484,7 @@ Base path：`/api/v2/komari-user-bans`
 
 ## 7. 知识库与帮助库页面
 
-### 8.1 知识库
+### 7.1 知识库
 
 Base path：`/api/v2/komari-knowledge`
 
@@ -500,7 +499,7 @@ Base path：`/api/v2/komari-knowledge`
 
 知识分类：`general`、`character`、`setting`、`plot`、`other`、`custom`。创建时 `content` 和非空 `keywords` 必填；检索请求为 `{"query":"关键词","limit":5}`。
 
-### 8.2 帮助库
+### 7.2 帮助库
 
 Base path：`/api/v2/komari-help`
 
@@ -518,28 +517,7 @@ Base path：`/api/v2/komari-help`
 
 知识库和帮助库的 GET/搜索需要对应读权限，增删改和帮助扫描需要对应写权限。目前这些接口不要求 `X-Komari-Change-Reason`。
 
-## 8. 记忆库页面
-
-Base path：`/api/v2/komari-memory`
-
-| 数据区 | 端点 |
-| --- | --- |
-| 对话总结失败队列 | `GET /conversation-dead-letters`、`POST /conversation-dead-letters/{group_id}/{snapshot_id}/requeue` |
-| 对话记忆 | `GET/POST /conversations`、`GET/PATCH/DELETE /conversations/{id}` |
-| 用户画像 | `GET /user-profiles`、`GET/PUT/DELETE /user-profiles/{group_id}/{user_id}` |
-| 互动事件 | `GET /interactions`、`GET/PATCH/DELETE /interactions/{event_id}` |
-
-对话记忆、用户画像和互动事件列表统一使用 `items`、`total`、`limit`、`offset`，单页 `limit` 为 1～100；失败队列响应只有 `items` 和 `limit`。主要筛选项：
-
-- 对话记忆：`group_id`、`participant`、`q`；
-- 用户画像：`group_id`、`user_id`、`q`；
-- 互动事件：`user_id`、`q`。
-
-用户画像 PUT 的正文是画像 JSON 本身，不要额外包 `value` 或 `profile`；重要度通过查询参数 `importance=1..5` 传递。路径中的 `user_id` 与正文中的 `user_id` 如果同时存在必须一致。
-
-读操作需要 `memory:read`，写操作和失败快照重新入队需要 `memory:write`。当前这些写接口不要求审计请求头。
-
-## 9. Agent Run 日志页面
+## 8. Agent Run 日志页面
 
 Base path：`/api/v2/agent-run-logs`
 
@@ -561,7 +539,7 @@ Base path：`/api/v2/agent-run-logs`
 
 PostgreSQL 只保存可重建的定位元数据；列表预览来自当前页命中的 JSONL。PG 索引不可用时读取器自动降级扫描保留期文件，读取器整体未初始化时返回 `503`。稳定定位键为 `run_id`。
 
-## 9.5 Komari Search 提供者描述
+## 8.5 Komari Search 提供者描述
 
 Base path：`/api/v2/komari-search`
 
@@ -580,7 +558,7 @@ Base path：`/api/v2/komari-search`
 - 本端点只表达 provider 条件字段（通用字段 + 按提供者分组的专用字段），不承载动态配置页面的视觉分区元数据：响应与 OpenAPI 中都没有 `sections` 或 `section_id`，前端不要在这里查找分区信息，也不要给搜索表单套用动态配置页面的 `sections` 归组逻辑；
 - 响应形状保持不变，前端以 `common_fields` 与 `providers[].fields` 作为该表单的唯一字段来源。
 
-## 10. 前端实现优先级与验收清单
+## 9. 前端实现优先级与验收清单
 
 建议按以下顺序接入：
 
@@ -589,7 +567,7 @@ Base path：`/api/v2/komari-search`
 3. Prompt 编辑器，实现 revision 冲突处理和草稿保留；
 4. 公告群选择、幂等提交和逐群结果；
 5. 用户封禁；
-6. 知识库、帮助库、记忆库 CRUD；
+6. 知识库、帮助库 CRUD；
 7. 搜索提供者动态表单；
 8. Agent Run 日志筛选与完整详情，并为正文区域增加敏感数据提示。
 
@@ -608,12 +586,14 @@ Base path：`/api/v2/komari-search`
 - 公告重试不会生成新的 request ID，也不会因 HTTP `200` 忽略单群失败；
 - 前端生产 Origin 已加入 CORS 白名单。
 
-## 11. 后端运行说明
+## 10. 后端运行说明
 
 - 动态配置存储于 PostgreSQL 强类型单行表 `komari_<插件>_config`（由 Alembic 单基线 `0001_v2_baseline.py` 建表）；
 - Jev Prompt 存储于 `komari_prompt_komari_decision`。
 - 聊天与总结 Prompt 统一存储于 DSH。
 - 初始数据文件不是运行时回退来源。
 - 业务插件自己的管理 API 挂载逻辑已经移除，统一由本插件注册；
+- 管理面装配由 `komari_management/api_runtime.py` 的声明式清单驱动（14 个受管配置资源、1 个 Jev Prompt 资源、12 个路由适配器），不再有组件传参容器；
+- 导入插件包只在 ASGI lifespan 启动前登记一次管理面 CORS 中间件；路由挂载在 `driver.on_startup` 中完成，导入期不产生路由挂载副作用。
 - 知识库或帮助库依赖未初始化时，对应接口可能返回 `503`；
 - FastAPI OpenAPI 是字段级类型、格式和长度限制的最终机器可读契约，前端类型应优先从 OpenAPI 生成或定期校对。

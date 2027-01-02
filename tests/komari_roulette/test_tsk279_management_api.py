@@ -18,10 +18,8 @@
 from __future__ import annotations
 
 import builtins
-import dataclasses
 import importlib
 import json
-from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -63,7 +61,6 @@ from .tsk279_management_support import (
     assert_error_envelope,
     auth_headers,
     build_control_plane,
-    build_management_components,
     inspect_body,
     install_real_observation_owner,
     leaderboard_entry,
@@ -706,7 +703,11 @@ async def test_shared_audit_span_started_is_fail_closed_and_final_is_swallowed()
     assert body_ran == ["succeeded"]
 
 
-async def test_real_management_assembly_mounts_roulette_routes() -> None:
+async def test_real_management_assembly_mounts_roulette_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """生产声明式装配把轮盘控制面挂到真实 FastAPI 应用上。"""
+    import komari_bot.plugins.komari_roulette as roulette_package
     from komari_bot.plugins.komari_management.api_runtime import (
         register_management_api_for_driver,
     )
@@ -715,12 +716,12 @@ async def test_real_management_assembly_mounts_roulette_routes() -> None:
         runtime_status="ready",
         runtime_reason="policy_admitted",
     )
-
-    def _loader() -> Any:
-        return dataclasses.replace(
-            build_management_components(),
-            roulette_observation_getter=lambda: observation,
-        )
+    # 唯一被替换的接缝是顶层观测 getter；路由、鉴权与权限判定都是生产实现。
+    monkeypatch.setattr(
+        roulette_package,
+        "get_roulette_observation",
+        lambda: observation,
+    )
 
     api_app = FastAPI(docs_url="/api/docs", openapi_url="/api/openapi.json")
     logger = _FakeLogger()
@@ -734,7 +735,6 @@ async def test_real_management_assembly_mounts_roulette_routes() -> None:
     registered = register_management_api_for_driver(
         driver=_FakeDriver("fastapi", api_app),
         config=config,
-        component_loader=_loader,
         logger=logger,
     )
     assert registered is True

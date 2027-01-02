@@ -36,7 +36,6 @@ _READ_PERMISSION_IMPLICATIONS: Mapping[str, frozenset[str]] = {
     "config:read": frozenset({"config:write"}),
     "help:read": frozenset({"help:write"}),
     "knowledge:read": frozenset({"knowledge:write"}),
-    "memory:read": frozenset({"memory:write"}),
     "prompt:read": frozenset({"prompt:write"}),
     "roulette:read": frozenset({"roulette:manage"}),
     "user_ban:read": frozenset({"user_ban:write"}),
@@ -300,6 +299,16 @@ def ensure_management_cors(app: FastAPI, allowed_origins: Sequence[str]) -> None
     app.state.komari_management_cors_origins = origins
 
 
+def management_credentials_are_valid(credentials: Sequence[object]) -> bool:
+    """静默判断凭据序列是否至少含一条规范化后仍可用的凭据。
+
+    与 :func:`resolve_management_settings` 共用同一套规范化逻辑（长度、字符集、
+    字段模式与权限模式）：无效、过弱或字段畸形的凭据一律视为未配置。本函数不
+    产生任何日志，供导入期/启动期门禁静默丢弃无效配置。
+    """
+    return bool(_normalize_credentials(credentials))
+
+
 def resolve_management_settings(
     *,
     credentials: Sequence[object],
@@ -308,7 +317,7 @@ def resolve_management_settings(
     warning_prefix: str = "[Komari Management]",
 ) -> SharedManagementSettings | None:
     """从启动凭据与跨域白名单解析管理 API 共用设置。"""
-    if not _normalize_credentials(credentials):
+    if not management_credentials_are_valid(credentials):
         logger.warning(f"{warning_prefix} 未配置有效管理凭据，跳过管理 API 注册")
         return None
 

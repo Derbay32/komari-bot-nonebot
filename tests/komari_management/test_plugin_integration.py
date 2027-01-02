@@ -1,55 +1,74 @@
-"""Komari Management 与 NoneBot FastAPI 驱动集成测试。"""
+"""Komari Management 与 NoneBot FastAPI 驱动集成测试（TSK-269 真实装配）。
+
+本文件只经两个运行期装配入口验证生产行为：:func:`mount_management_api`（对任意
+FastAPI 应用挂载完整管理面）与 :func:`register_management_api_for_driver`（驱动级
+启停门禁）。不再手工按路径加载生产模块、也不再构造组件传参袋。
+
+``test_importing_management_plugin_mounts_no_routes_and_lifespan_mounts_all``
+执行真实 ``komari_management/__init__.py``，并用真实 ``FastAPIDriver`` 走完整
+ASGI lifespan：导入期零路由挂载 + 非空 Origin 白名单下 CORS 正常登记（
+``add_middleware`` 在 ``lifespan.startup`` 之后会抛 ``RuntimeError``），启动后
+十二个前缀全部生效、``Access-Control-Expose-Headers`` 携带 ``ETag``。
+"""
 
 from __future__ import annotations
 
-import importlib.util
+import asyncio
+import importlib
 import json
 import sys
-from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import httpx
 import nonebot
 import nonebot.plugin
 import pytest
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from nonebot.config import Config, Env
 from nonebot.drivers import combine_driver
 from nonebot.drivers.fastapi import Driver as FastAPIDriver
 from nonebot.drivers.httpx import Mixin as HttpxMixin
 from nonebot.drivers.websockets import Mixin as WebsocketsMixin
-from pydantic import BaseModel
 
-from komari_bot.plugins.character_binding.management_api import (
-    register_character_binding_repair_api,
-)
-from komari_bot.plugins.group_admission import register_group_admission_api
-from komari_bot.plugins.komari_custom.config_schema import (
-    DynamicConfigSchema as CustomConfigSchema,
-)
-from komari_bot.plugins.komari_decision import register_decision_api
-from komari_bot.plugins.komari_help.api import register_help_api
-from komari_bot.plugins.komari_knowledge.api import register_knowledge_api
+from komari_bot.management.management_mounting import mounted_management_prefixes
 from komari_bot.plugins.komari_management.api_runtime import (
-    ManagementApiComponents,
+    MANAGED_CONFIG_SPECS,
+    MANAGEMENT_ROUTE_SPECS,
+    build_managed_config_resources,
+    build_managed_prompt_resources,
+    mount_management_api,
+    prepare_management_cors_for_driver,
     register_management_api_for_driver,
 )
 from komari_bot.plugins.komari_management.config_schema import ManagementConfig
-from komari_bot.plugins.komari_management.managed_resources import (
-    ManagedConfigResource,
-)
-from komari_bot.plugins.komari_search.api import register_search_api
 from komari_bot.plugins.komari_search.config_schema import (
     DynamicConfigSchema as SearchConfigSchema,
 )
-from komari_bot.plugins.user_ban.api import register_user_ban_api
-from tests.config.prompt_field_contract import (
-    make_managed_prompt_resource,
-    prompt_display_name,
+from tests.config.prompt_field_contract import prompt_display_name
+from tests.management.management_mounting_support import (
+    MANAGEMENT_PREFIXES,
+    InMemoryConfigManagerRegistry,
+    install_in_memory_config_managers,
 )
 
 if TYPE_CHECKING:
+    from types import ModuleType
+    from typing import Self
+
     from komari_bot.management.management_audit import ManagementAuditEvent
+
+_TEST_TOKEN = "test-startup-token-0123456789"
+_TEST_ORIGIN = "https://ui.example.com"
+_CUSTOM_IMMEDIATE_FIELDS = (
+    "knowledge_proposals_enabled",
+    "required_votes",
+    "vote_emoji_id",
+    "proposal_expire_hours",
+    "list_chunk_size",
+    "max_proposals_per_user",
+)
+_SENTINEL_SEARCH_API_KEY = "sentinel-search-key-0123456789"
 
 
 class _FakeLogger:
@@ -64,92 +83,30 @@ class _FakeLogger:
         self.warning_messages.append(message % args if args else message)
 
 
-class _DummyConfigModel(BaseModel):
-    plugin_enable: bool = True
+def _credentials() -> list[dict[str, object]]:
+    return [
+        {
+            "credential_id": "startup-test",
+            "token": _TEST_TOKEN,
+            "permissions": ["*"],
+        }
+    ]
 
 
-class _DummyConfigManager:
-    @property
-    def config_source(self) -> str:
-        return "postgres:komari_plugin_configs/komari_management"
-
-    @property
-    def config_schema(self) -> type[BaseModel]:
-        return _DummyConfigModel
-
-    def get_cached_versioned_snapshot_or_none(self) -> Any:
-        from datetime import UTC, datetime
-
-        from komari_bot.plugins.config_manager import ConfigSnapshot
-
-        return ConfigSnapshot(
-            value=_DummyConfigModel(),
-            revision=1,
-            updated_at=datetime(2026, 11, 29, 0, 0, 0, tzinfo=UTC),
-        )
-
-    async def get_fresh_snapshot_async(self) -> Any:
-        return self.get_cached_versioned_snapshot_or_none()
-
-    async def update_field_strict_async(
-        self,
-        field_name: str,
-        value: object,
-        *,
-        expected_revision: int,
-    ) -> Any:
-        del field_name, value, expected_revision
-        return self.get_cached_versioned_snapshot_or_none()
-
-    async def reload_snapshot_async(self) -> Any:
-        return self.get_cached_versioned_snapshot_or_none()
-
-
-def _noop_roulette_registrar(*_args: object, **_kwargs: object) -> None:
-    """Dummy roulette management registrar for this integration fixture."""
-
-
-def _noop_roulette_observation_getter() -> None:
-    """Dummy roulette observation getter for this integration fixture."""
-
-
-def _build_components() -> ManagementApiComponents:
-    return ManagementApiComponents(
-        register_group_admission_api=register_group_admission_api,
-        register_knowledge_api=register_knowledge_api,
-        knowledge_engine_getter=lambda: None,
-        register_help_api=register_help_api,
-        help_engine_getter=lambda: None,
-        register_search_api=register_search_api,
-        register_user_ban_api=register_user_ban_api,
-        user_ban_service_getter=lambda: None,
-        register_character_binding_repair_api=register_character_binding_repair_api,
-        character_binding_repair_service_getter=lambda: None,
-        register_roulette_management_api=_noop_roulette_registrar,
-        roulette_observation_getter=_noop_roulette_observation_getter,
-        register_decision_api=register_decision_api,
-        config_resources=(
-            ManagedConfigResource(
-                resource_id="komari_management",
-                display_name="Komari Management",
-                manager_getter=lambda: _DummyConfigManager(),
-            ),
-        ),
-        prompt_resources=(
-            make_managed_prompt_resource(
-                "komari_decision",
-                prompt_display_name("komari_decision"),
-            ),
-        ),
+def _management_config(*, origins: list[str] | None = None) -> ManagementConfig:
+    return ManagementConfig.model_validate(
+        {
+            "komari_management_api_enabled": True,
+            "komari_management_api_credentials": _credentials(),
+            "komari_management_api_allowed_origins": origins or [],
+        }
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("combined", [False, True], ids=["fastapi", "fastapi-httpx-websockets"])
-async def test_nonebot_fastapi_driver_exposes_docs_and_management_routes(
+def _driver(
     *,
-    combined: bool,
-) -> None:
+    combined: bool = False,
+) -> FastAPIDriver:
     driver_class = (
         combine_driver(FastAPIDriver, HttpxMixin, WebsocketsMixin)
         if combined
@@ -158,6 +115,7 @@ async def test_nonebot_fastapi_driver_exposes_docs_and_management_routes(
     settings = {
         "fastapi_docs_url": "/api/docs",
         "fastapi_openapi_url": "/api/openapi.json",
+        "fastapi_redoc_url": None,
         "fastapi_include_adapter_schema": False,
     }
     driver = driver_class(
@@ -165,32 +123,43 @@ async def test_nonebot_fastapi_driver_exposes_docs_and_management_routes(
         Config(_env_file=None, **settings),
     )
     assert isinstance(driver, FastAPIDriver)
+    return driver
+
+
+def _cors_layer_count(app: FastAPI) -> int:
+    return sum(1 for layer in app.user_middleware if layer.cls is CORSMiddleware)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "combined",
+    [False, True],
+    ids=["fastapi", "fastapi-httpx-websockets"],
+)
+async def test_nonebot_fastapi_driver_exposes_docs_and_management_routes(
+    *,
+    combined: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_in_memory_config_managers(monkeypatch)
+    driver = _driver(combined=combined)
     assert driver.type == ("fastapi+httpx+websockets" if combined else "fastapi")
     logger = _FakeLogger()
 
     registered = register_management_api_for_driver(
         driver=driver,
-        config=ManagementConfig.model_validate(
-            {
-                "komari_management_api_enabled": True,
-                "komari_management_api_credentials": [
-                    {
-                        "credential_id": "test-operator",
-                        "token": "secret-token-00000000",
-                        "permissions": ["*"],
-                    }
-                ],
-                "komari_management_api_allowed_origins": [],
-            }
-        ),
-        component_loader=_build_components,
+        config=_management_config(),
         logger=logger,
     )
 
     assert registered is True
+    assert set(mounted_management_prefixes(driver.server_app)) == set(
+        MANAGEMENT_PREFIXES
+    )
 
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=driver.server_app), base_url="http://management.test",
+        transport=httpx.ASGITransport(app=driver.server_app),
+        base_url="http://management.test",
     ) as client:
         docs = await client.get("/api/docs")
         schema_response = await client.get("/api/openapi.json")
@@ -209,6 +178,8 @@ async def test_nonebot_fastapi_driver_exposes_docs_and_management_routes(
     assert "/api/v2/komari-agent/prompts/{kind}" in schema["paths"]
     assert "/api/v2/komari-user-bans/bans" in schema["paths"]
     assert "/api/v2/character-bindings/repair/diagnose" in schema["paths"]
+    assert "/api/v2/komari-roulette/status" in schema["paths"]
+    assert "/api/v2/group-admission/policy" in schema["paths"]
     tag_names = {
         tag
         for operations in schema["paths"].values()
@@ -228,230 +199,254 @@ async def test_nonebot_fastapi_driver_exposes_docs_and_management_routes(
 
 
 # ---------------------------------------------------------------------------
-# TSK-279 C2: the *production* loader must carry the real roulette symbols.
-#
-# The suite shims ``komari_bot.plugins.komari_management`` (``__file__`` is
-# ``None``) so its module body cannot be imported normally.  The fixture below
-# deliberately loads the real file so the assertions exercise the actual
-# ``_load_management_components`` wiring instead of a hand-built component
-# object.  It does **not** pin the ``from import`` shape.
+# TSK-269：导入期解耦 + ASGI lifespan 全量挂载（含非空 CORS 白名单）。
 # ---------------------------------------------------------------------------
 
-_REAL_MANAGEMENT_INIT = (
-    Path(__file__).resolve().parents[2]
-    / "komari_bot"
-    / "plugins"
-    / "komari_management"
-    / "__init__.py"
-)
 
-#: Symbols the production loader reads off plugin tops the suite shims.
-_LOADER_DEPENDENCY_SYMBOLS: dict[str, tuple[str, ...]] = {
-    "komari_knowledge": ("register_knowledge_api", "get_engine"),
-    "user_ban": ("register_user_ban_api", "get_service"),
-    "character_binding": (
-        "register_character_binding_repair_api",
-        "get_binding_repair_service",
-    ),
-}
-
-
-def _loader_registrar_stub(*_args: object, **_kwargs: object) -> None:
-    """Stand-in registrar for plugins the loader only stores, never calls here."""
-
-
-def _loader_getter_stub() -> None:
-    """Stand-in getter for plugins the loader only stores, never calls here."""
-
-
-class _RecordingDriver:
-    """Fake NoneBot driver that only records lifecycle-hook registration."""
+class _LifecycleRecorder:
+    """记录管理面绑定修复服务生命周期的调用顺序。"""
 
     def __init__(self) -> None:
-        self.config = Config(_env_file=None)
-        self.startup_hooks: list[object] = []
-        self.shutdown_hooks: list[object] = []
+        self.calls: list[str] = []
 
-    def on_startup(self, func: object) -> object:
-        self.startup_hooks.append(func)
-        return func
+    def start(self) -> None:
+        self.calls.append("start")
 
-    def on_shutdown(self, func: object) -> object:
-        self.shutdown_hooks.append(func)
-        return func
+    async def stop(self) -> None:
+        self.calls.append("stop")
 
 
-@pytest.fixture
-def real_management_loader(
-    monkeypatch: pytest.MonkeyPatch,
-) -> SimpleNamespace:
-    """Execute the production ``komari_management/__init__.py`` loader.
+class _AsgiLifespanSession:
+    """驱动一次真实的 Starlette ASGI lifespan 协议（startup → shutdown）。"""
 
-    Patches a recording driver and the plugin-top symbols the loader reads, then
-    loads the real module file and hands back the *production*
-    ``_load_management_components`` plus the recorded ``require`` declarations.
+    def __init__(self, app: Any) -> None:
+        self._app = app
+        self._inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._sent: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._task: asyncio.Task[None] | None = None
+
+    async def __aenter__(self) -> Self:
+        self._task = asyncio.create_task(
+            self._app(
+                {
+                    "type": "lifespan",
+                    "asgi": {"version": "3.0", "spec_version": "2.0"},
+                },
+                self._receive,
+                self._send,
+            )
+        )
+        await self._inbox.put({"type": "lifespan.startup"})
+        await self._expect("lifespan.startup.complete")
+        return self
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        await self._inbox.put({"type": "lifespan.shutdown"})
+        await self._expect("lifespan.shutdown.complete")
+        assert self._task is not None
+        await self._task
+
+    async def _receive(self) -> dict[str, Any]:
+        return await self._inbox.get()
+
+    async def _send(self, message: dict[str, Any]) -> None:
+        await self._sent.put(message)
+
+    async def _expect(self, message_type: str) -> dict[str, Any]:
+        message = await asyncio.wait_for(self._sent.get(), timeout=10)
+        assert message["type"] == message_type, message
+        return message
+
+
+def _warm_managed_plugins() -> None:
+    """预热全部下游插件模块。
+
+    生产启动钩子执行时全部插件都已加载；预热保证本用例劫持 ``get_driver()`` 之后
+    不会在 lifespan 中途导入并注册新的插件启动钩子。
     """
+    for plugin_name in {
+        plugin for spec in MANAGEMENT_ROUTE_SPECS for plugin in spec.required_plugins
+    }:
+        importlib.import_module(f"komari_bot.plugins.{plugin_name}")
+    for spec in MANAGED_CONFIG_SPECS:
+        importlib.import_module(spec.schema_module)
+    importlib.import_module("komari_bot.plugins.komari_decision.prompt_schema")
 
-    import komari_bot.plugins.config_manager as manager_plugin
-    from komari_bot.plugins.komari_management import api_runtime
 
+def _load_real_management_init(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    driver: FastAPIDriver,
+    origins: list[str],
+    lifecycle: _LifecycleRecorder,
+) -> ModuleType:
+    """执行生产 ``komari_bot.plugins.komari_management`` 包入口（标准 import）。"""
     monkeypatch.setenv("KOMARI_MANAGEMENT_API_ENABLED", "true")
     monkeypatch.setenv(
         "KOMARI_MANAGEMENT_API_CREDENTIALS",
-        '[{"credential_id":"startup-test","token":"test-startup-token-0123456789","permissions":["*"]}]',
+        json.dumps(_credentials()),
     )
-    monkeypatch.setenv("KOMARI_MANAGEMENT_API_ALLOWED_ORIGINS", "[]")
-    fake_driver = _RecordingDriver()
-    monkeypatch.setattr(nonebot, "get_driver", lambda: fake_driver)
-    monkeypatch.setattr(nonebot.plugin, "get_driver", lambda: fake_driver)
-    manager_getter = manager_plugin.get_config_manager
-    manager_requests: list[str] = []
+    monkeypatch.setenv(
+        "KOMARI_MANAGEMENT_API_ALLOWED_ORIGINS",
+        json.dumps(origins),
+    )
+    monkeypatch.setattr(nonebot, "get_driver", lambda: driver)
+    monkeypatch.setattr(nonebot.plugin, "get_driver", lambda: driver)
 
-    def guarded_manager_getter(name: str, schema: type[BaseModel]) -> object:
-        manager_requests.append(name)
-        assert name != "komari_management", (
-            "startup must not read PostgreSQL management config"
-        )
-        return manager_getter(name, schema)
-
-    monkeypatch.setattr(manager_plugin, "get_config_manager", guarded_manager_getter)
-    registration: dict[str, object] = {}
-
-    def capture_registration(**kwargs: object) -> bool:
-        registration.update(kwargs)
-        return True
+    from komari_bot.plugins.komari_management import binding_repair_lifecycle
 
     monkeypatch.setattr(
-        api_runtime, "register_management_api_for_driver", capture_registration
+        binding_repair_lifecycle,
+        "start_binding_repair_service",
+        lifecycle.start,
+    )
+    monkeypatch.setattr(
+        binding_repair_lifecycle,
+        "stop_binding_repair_service",
+        lifecycle.stop,
     )
 
-    for plugin_name, symbols in _LOADER_DEPENDENCY_SYMBOLS.items():
-        module = sys.modules.get(f"komari_bot.plugins.{plugin_name}")
-        if module is None:
-            continue
-        for symbol in symbols:
-            stub: object = (
-                _loader_registrar_stub
-                if symbol.startswith("register_")
-                else _loader_getter_stub
+    _warm_managed_plugins()
+
+    # 生产包入口必须能被标准 import 直接执行：只移除 conftest 注入的包 shim。
+    monkeypatch.delitem(sys.modules, "komari_bot.plugins.komari_management")
+    return importlib.import_module("komari_bot.plugins.komari_management")
+
+
+async def test_importing_management_plugin_mounts_no_routes_and_lifespan_mounts_all(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """导入期零路由挂载；真实 ASGI lifespan 启动后全部入口与 CORS 生效。"""
+    lifecycle = _LifecycleRecorder()
+    driver = _driver()
+    server_app = driver.server_app
+    module = _load_real_management_init(
+        monkeypatch,
+        driver=driver,
+        origins=[_TEST_ORIGIN],
+        lifecycle=lifecycle,
+    )
+
+    # (a) 导入期不产生任何挂载副作用，只登记一次 CORS 中间件。
+    assert mounted_management_prefixes(server_app) == ()
+    assert module.state.api_registered is False
+    assert module.driver is driver
+    assert _cors_layer_count(server_app) == 1
+    assert server_app.state.komari_management_cors_origins == (_TEST_ORIGIN,)
+    assert lifecycle.calls == []
+
+    async with _AsgiLifespanSession(server_app):
+        # (b) lifespan.startup 之后：全部十二个前缀生效、绑定修复服务已创建。
+        assert module.state.api_registered is True
+        assert set(mounted_management_prefixes(server_app)) == set(MANAGEMENT_PREFIXES)
+        assert _cors_layer_count(server_app) == 1
+        assert lifecycle.calls == ["start"]
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server_app),
+            base_url="http://management.test",
+        ) as client:
+            docs = await client.get("/api/docs")
+            schema_response = await client.get(
+                "/api/openapi.json",
+                headers={"Origin": _TEST_ORIGIN},
             )
-            monkeypatch.setattr(module, symbol, stub, raising=False)
+            unauthorized = await client.get(
+                "/api/v2/komari-management-config/resources",
+                headers={"Origin": _TEST_ORIGIN},
+            )
 
-    spec = importlib.util.spec_from_file_location(
-        "komari_bot.plugins.komari_management",
-        _REAL_MANAGEMENT_INIT,
-        submodule_search_locations=[str(_REAL_MANAGEMENT_INIT.parent)],
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    module.__package__ = "komari_bot.plugins.komari_management"
-    spec.loader.exec_module(module)
+        assert docs.status_code == 200
+        assert schema_response.status_code == 200
+        assert schema_response.headers["access-control-allow-origin"] == _TEST_ORIGIN
+        assert "ETag" in schema_response.headers["access-control-expose-headers"]
+        assert unauthorized.status_code == 401
+        assert unauthorized.headers["access-control-allow-origin"] == _TEST_ORIGIN
+        assert set(schema_response.json()["paths"]) >= {
+            "/api/v2/komari-knowledge/knowledge",
+            "/api/v2/komari-help/help",
+            "/api/v2/komari-search/provider-descriptors",
+            "/api/v2/komari-user-bans/bans",
+            "/api/v2/group-admission/policy",
+            "/api/v2/character-bindings/repair/diagnose",
+            "/api/v2/komari-roulette/status",
+            "/api/v2/komari-decision/health",
+            "/api/v2/komari-management-config/resources",
+            "/api/v2/komari-management-prompt/resources",
+            "/api/v2/komari-agent/providers",
+            "/api/v2/komari-announce/groups",
+        }
 
-    required_plugins: list[str] = []
-
-    # ``nonebot.plugin.require`` is globally stubbed by the suite to a whitelist
-    # that has no ``komari_help`` / ``komari_roulette`` entry.  The production
-    # loader only uses ``require`` as a load declaration (its return value is
-    # discarded), so record every name and stub the loading itself; the real
-    # symbols the loader reads below still come from the real package tops.
-    def _require(name: str) -> None:
-        required_plugins.append(name)
-
-    monkeypatch.setattr(module, "require", _require)
-    return SimpleNamespace(
-        load_components=module._load_management_components,
-        required_plugins=required_plugins,
-        registration=registration,
-        driver=fake_driver,
-        manager_requests=manager_requests,
-    )
+    # (c) shutdown 对称关闭绑定修复服务，路由保持挂载（进程内不再变更文档）。
+    assert lifecycle.calls == ["start", "stop"]
+    assert set(mounted_management_prefixes(server_app)) == set(MANAGEMENT_PREFIXES)
 
 
-def test_production_loader_carries_real_roulette_symbols(
-    real_management_loader: SimpleNamespace,
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        [{"credential_id": "weak", "token": "short", "permissions": ["*"]}],
+        [
+            {
+                "credential_id": "bad-permission",
+                "token": _TEST_TOKEN,
+                "permissions": ["Not A Permission"],
+            }
+        ],
+    ],
+    ids=["weak-token", "malformed-permission"],
+)
+def test_prepare_management_cors_ignores_invalid_credentials(
+    credentials: list[dict[str, object]],
 ) -> None:
-    """真实 loader 必须把真实 roulette 两符号传入管理组件（行为证据）。"""
-
-    import komari_bot.plugins.komari_roulette as roulette_plugin
-
-    components = real_management_loader.load_components()
-
-    assert "komari_roulette" in real_management_loader.required_plugins
-    assert "komari_agent" in real_management_loader.required_plugins
-    assert (
-        components.register_roulette_management_api
-        is roulette_plugin.register_roulette_management_api
-    )
-    assert (
-        components.roulette_observation_getter
-        is roulette_plugin.get_roulette_observation
+    """凭据未通过规范化时不登记 CORS，且整个过程保持完全静默。"""
+    driver = _driver()
+    invalid = ManagementConfig.model_construct(
+        komari_management_api_enabled=True,
+        komari_management_api_credentials=credentials,
+        komari_management_api_allowed_origins=[_TEST_ORIGIN],
     )
 
+    prepare_management_cors_for_driver(driver=driver, config=invalid)
 
-# ---------------------------------------------------------------------------
-# TSK-186: the *production* loader must carry the real decision registrar.
-#
-# The suite shims ``komari_bot.plugins.komari_management`` (``__file__`` is
-# ``None``), so its module body cannot be imported normally.  The assertions
-# below therefore execute the real file through ``real_management_loader`` and
-# check the actual ``_load_management_components`` wiring, not a hand-built
-# component object.
-# ---------------------------------------------------------------------------
+    assert _cors_layer_count(driver.server_app) == 0
+    assert not hasattr(driver.server_app.state, "komari_management_cors_origins")
 
+    valid_driver = _driver()
+    prepare_management_cors_for_driver(
+        driver=valid_driver,
+        config=_management_config(origins=[_TEST_ORIGIN]),
+    )
 
-def test_production_loader_carries_real_decision_registrar(
-    real_management_loader: SimpleNamespace,
-) -> None:
-    """真实 loader 必须把真实顶层 decision registrar 传入管理组件（行为证据）。"""
-
-    import komari_bot.plugins.komari_decision as decision_plugin
-
-    components = real_management_loader.load_components()
-
-    assert "komari_decision" in real_management_loader.required_plugins
-    assert components.register_decision_api is decision_plugin.register_decision_api
+    assert _cors_layer_count(valid_driver.server_app) == 1
 
 
-def test_production_startup_uses_dotenv_without_management_storage(
-    real_management_loader: SimpleNamespace,
-) -> None:
-    config = real_management_loader.registration["config"]
-    assert isinstance(config, ManagementConfig)
-    assert config.komari_management_api_enabled is True
-    assert config.komari_management_api_credentials[0].credential_id == "startup-test"
-    components = real_management_loader.load_components()
-    resource_ids = {resource.resource_id for resource in components.config_resources}
-    assert "komari_management" not in resource_ids
-    assert {
-        "komari_chat",
-        "komari_context",
-        "komari_decision",
-        "komari_knowledge",
-        "komari_search",
-        "komari_custom",
-    } <= resource_ids
-    assert "komari_management" not in real_management_loader.manager_requests
+def test_managed_prompt_manifest_is_the_single_jev_resource() -> None:
+    prompt_resources = build_managed_prompt_resources()
+    assert len(prompt_resources) == 1
+    assert prompt_resources[0].resource_id == "komari_decision"
+    assert prompt_resources[0].display_name == prompt_display_name("komari_decision")
+
+
+def test_managed_config_manifest_binds_each_resource_to_its_own_schema() -> None:
+    resources = build_managed_config_resources()
+    assert [resource.resource_id for resource in resources] == [
+        spec.resource_id for spec in MANAGED_CONFIG_SPECS
+    ]
+    assert all(resource.resource_id != "komari_management" for resource in resources)
+    assert len({spec.schema_cls for spec in MANAGED_CONFIG_SPECS}) == 14
 
 
 @pytest.mark.asyncio
 async def test_production_config_routes_do_not_expose_management_credentials(
-    real_management_loader: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from fastapi import FastAPI
-
-    from komari_bot.plugins.komari_management.config_api import register_config_api
-
-    components = real_management_loader.load_components()
-    config = real_management_loader.registration["config"]
+    install_in_memory_config_managers(monkeypatch)
     api_app = FastAPI()
-    register_config_api(
-        api_app,
-        api_token=config.komari_management_api_credentials,
-        allowed_origins=[],
-        resources=components.config_resources,
-    )
+    config = _management_config()
+    assert mount_management_api(api_app, config=config, logger=_FakeLogger()) is True
     headers = {
-        "Authorization": "Bearer test-startup-token-0123456789",
+        "Authorization": f"Bearer {_TEST_TOKEN}",
         "X-Komari-Change-Reason": "test-retired-resource",
         "If-Match": '"1"',
     }
@@ -473,85 +468,18 @@ async def test_production_config_routes_do_not_expose_management_credentials(
 
 
 # ---------------------------------------------------------------------------
-# FIX-SEARCH-CUSTOM-CONFIG: the production loader must expose the search and
-# custom config resources, and the real routes must manage them end to end.
-# The manager factory is the only storage seam replaced here; every Schema is
-# the production class, so default construction and PATCH validation are real.
+# FIX-SEARCH-CUSTOM-CONFIG: 生产清单必须暴露 search / custom 配置资源，且真实
+# 路由能端到端管理它们。唯一被替换的接缝是配置管理器工厂；Schema 全部是生产
+# 类，因此默认构造与 PATCH 校验都是真实的。
 # ---------------------------------------------------------------------------
-
-_CUSTOM_IMMEDIATE_FIELDS = (
-    "knowledge_proposals_enabled",
-    "required_votes",
-    "vote_emoji_id",
-    "proposal_expire_hours",
-    "list_chunk_size",
-    "max_proposals_per_user",
-)
-_SENTINEL_SEARCH_API_KEY = "sentinel-search-key-0123456789"
-
-
-class _InMemoryConfigManager:
-    """用真实 Schema 实例校验写入的内存配置管理器，不访问存储。"""
-
-    def __init__(self, schema: type[BaseModel], *, source: str) -> None:
-        from datetime import UTC, datetime
-
-        self._schema = schema
-        self._config = schema()
-        self._source = source
-        self.revision = 1
-        self.updated_at = datetime(2026, 11, 29, 0, 0, 0, tzinfo=UTC)
-        self.update_calls: list[tuple[str, object]] = []
-        self.reload_count = 0
-
-    @property
-    def config_source(self) -> str:
-        return self._source
-
-    @property
-    def config_schema(self) -> type[BaseModel]:
-        return self._schema
-
-    def get_cached_versioned_snapshot_or_none(self) -> Any:
-        from komari_bot.plugins.config_manager import ConfigSnapshot
-
-        return ConfigSnapshot(
-            value=self._config,
-            revision=self.revision,
-            updated_at=self.updated_at,
-        )
-
-    async def get_fresh_snapshot_async(self) -> Any:
-        return self.get_cached_versioned_snapshot_or_none()
-
-    async def update_field_strict_async(
-        self,
-        field_name: str,
-        value: object,
-        *,
-        expected_revision: int,
-    ) -> Any:
-        if expected_revision != self.revision:
-            return None
-        data = self._config.model_dump()
-        if field_name not in data:
-            msg = f"未知的配置字段: {field_name}"
-            raise ValueError(msg)
-        data[field_name] = value
-        self._config = self._schema.model_validate(data)
-        self.revision += 1
-        self.update_calls.append((field_name, value))
-        return self.get_cached_versioned_snapshot_or_none()
-
-    async def reload_snapshot_async(self) -> Any:
-        self.reload_count += 1
-        return self.get_cached_versioned_snapshot_or_none()
 
 
 def _config_headers(
-    *, request_id: str | None = None, if_match: str | None = None
+    *,
+    request_id: str | None = None,
+    if_match: str | None = None,
 ) -> dict[str, str]:
-    headers = {"Authorization": "Bearer test-startup-token-0123456789"}
+    headers = {"Authorization": f"Bearer {_TEST_TOKEN}"}
     if request_id is not None:
         headers["X-Komari-Change-Reason"] = "verify config resource registration"
         headers["X-Request-ID"] = request_id
@@ -562,50 +490,26 @@ def _config_headers(
 
 @pytest.mark.asyncio
 async def test_production_config_routes_manage_search_and_custom_resources(
-    real_management_loader: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """两个资源必须可列、可读、可写、可重载，且秘密值全程只露掩码。"""
-
-    from fastapi import FastAPI
-
-    import komari_bot.plugins.config_manager as manager_plugin
-    from komari_bot.plugins.komari_management.config_api import register_config_api
-
-    factory_calls: list[tuple[str, type[BaseModel]]] = []
-    managers: dict[str, _InMemoryConfigManager] = {}
-
-    def fake_get_config_manager(
-        name: str,
-        schema: type[BaseModel],
-    ) -> _InMemoryConfigManager:
-        factory_calls.append((name, schema))
-        manager = managers.get(name)
-        if manager is None:
-            manager = _InMemoryConfigManager(schema, source=f"memory:{name}")
-            managers[name] = manager
-        return manager
-
-    monkeypatch.setattr(manager_plugin, "get_config_manager", fake_get_config_manager)
-
-    components = real_management_loader.load_components()
-    resource_ids = {resource.resource_id for resource in components.config_resources}
-    assert {"komari_search", "komari_custom"} <= resource_ids
-
-    config = real_management_loader.registration["config"]
+    registry: InMemoryConfigManagerRegistry = install_in_memory_config_managers(
+        monkeypatch
+    )
     audit_events: list[ManagementAuditEvent] = []
 
     async def _record_audit(event: ManagementAuditEvent) -> None:
         audit_events.append(event)
 
-    api_app = FastAPI()
-    register_config_api(
-        api_app,
-        api_token=config.komari_management_api_credentials,
-        allowed_origins=[],
-        resources=components.config_resources,
-        audit_recorder=_record_audit,
+    # 只替换缺省落盘审计的写入接缝：事件内容与两阶段语义全部走生产实现。
+    monkeypatch.setattr(
+        "komari_bot.management.management_mounting.record_management_audit_event",
+        _record_audit,
     )
+    api_app = FastAPI()
+    config = _management_config()
+    assert mount_management_api(api_app, config=config, logger=_FakeLogger()) is True
+
     prefix = "/api/v2/komari-management-config/resources"
     search_base = f"{prefix}/komari_search"
     custom_base = f"{prefix}/komari_custom"
@@ -657,10 +561,10 @@ async def test_production_config_routes_manage_search_and_custom_resources(
     items = {item["resource_id"]: item for item in listed.json()["items"]}
     assert items["komari_search"]["display_name"] == "Komari Search"
     assert items["komari_custom"]["display_name"] == "Komari Custom"
+    assert set(items) == {spec.resource_id for spec in MANAGED_CONFIG_SPECS}
 
-    # The loader must ask for each resource name with its own production Schema.
-    assert ("komari_search", SearchConfigSchema) in factory_calls
-    assert ("komari_custom", CustomConfigSchema) in factory_calls
+    # 清单必须把每个资源标识绑到它自己的生产 Schema。
+    assert ("komari_search", SearchConfigSchema) in registry.factory_calls
     assert search_detail.status_code == 200
     assert custom_detail.status_code == 200
     assert search_detail.json()["config_source"] == "memory:komari_search"
@@ -675,18 +579,13 @@ async def test_production_config_routes_manage_search_and_custom_resources(
 
     assert key_updated.status_code == 200
     assert ("search_api_key", _SENTINEL_SEARCH_API_KEY) in (
-        managers["komari_search"].update_calls
+        registry.managers["komari_search"].update_calls
     )
     assert key_updated.json()["values"]["search_api_key"] == "******"
     key_state = key_updated.json()["field_states"]["search_api_key"]
     assert key_state["configured_value"] == "******"
     assert key_state["effective_value"] == "******"
     assert key_refetched.json()["values"]["search_api_key"] == "******"
-    serialized_audit = json.dumps(
-        [event.to_dict() for event in audit_events],
-        ensure_ascii=False,
-    )
-    assert _SENTINEL_SEARCH_API_KEY not in serialized_audit
 
     custom_states = custom_detail.json()["field_states"]
     for field_name in _CUSTOM_IMMEDIATE_FIELDS:
@@ -700,5 +599,22 @@ async def test_production_config_routes_manage_search_and_custom_resources(
 
     assert search_reload.status_code == 200
     assert custom_reload.status_code == 200
-    assert managers["komari_search"].reload_count == 1
-    assert managers["komari_custom"].reload_count == 1
+    assert registry.managers["komari_search"].reload_count == 1
+    assert registry.managers["komari_custom"].reload_count == 1
+
+    # 审计要真实记录本次秘密字段写入，且绝不回显秘密正文。
+    audited_fields = [event.field_name for event in audit_events]
+    assert "search_api_key" in audited_fields, audited_fields
+    serialized_audit = json.dumps(
+        [event.to_dict() for event in audit_events],
+        ensure_ascii=False,
+    )
+    assert _SENTINEL_SEARCH_API_KEY not in serialized_audit
+
+
+def test_management_config_schema_is_not_a_managed_resource() -> None:
+    """ADR-0017：管理插件自身只读 dotenv，绝不出现在受管资源里。"""
+    assert "komari_management" not in {
+        spec.resource_id for spec in MANAGED_CONFIG_SPECS
+    }
+    assert isinstance(build_managed_config_resources(), tuple)

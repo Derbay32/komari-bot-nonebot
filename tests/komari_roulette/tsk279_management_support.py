@@ -26,8 +26,6 @@ C2 冻结的接缝（生产实现必须满足，否则用例红）：
 
 from __future__ import annotations
 
-import importlib
-import inspect
 import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -37,7 +35,6 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
-from pydantic import BaseModel
 
 from komari_bot.plugins.komari_roulette.observability import RouletteObservation
 
@@ -59,8 +56,6 @@ ROULETTE_PACKAGE = "komari_bot.plugins.komari_roulette"
 ROULETTE_MANAGEMENT_MODULE = f"{ROULETTE_PACKAGE}.management_api"
 ROULETTE_STORAGE_MODULE = f"{ROULETTE_PACKAGE}.storage"
 ROULETTE_LIFECYCLE_MODULE = f"{ROULETTE_PACKAGE}.lifecycle"
-MANAGEMENT_MODULE = "komari_bot.plugins.komari_management"
-MANAGEMENT_RUNTIME_MODULE = f"{MANAGEMENT_MODULE}.api_runtime"
 
 #: Frozen REST surface (see §14 of the C2 contract).
 API_PREFIX = "/api/v2/komari-roulette"
@@ -214,7 +209,6 @@ __all__ = [
     "assert_error_envelope",
     "auth_headers",
     "build_control_plane",
-    "build_management_components",
     "inspect_body",
     "install_real_observation_owner",
     "leaderboard_entry",
@@ -621,112 +615,4 @@ def build_control_plane(
         session_factory=resolved_sessions,
         audit=recorder,
         registration_kwargs=registration_kwargs,
-    )
-
-
-class _FakeConfigSchema(BaseModel):
-    roulette_enabled: bool = True
-
-
-class _FakeConfigManager:
-    """Minimal ``ConfigManagerProtocol`` stand-in for route construction."""
-
-    __slots__ = ()
-
-    @property
-    def config_source(self) -> str:
-        return "postgres:komari_plugin_configs/komari_management"
-
-    @property
-    def config_schema(self) -> type[BaseModel]:
-        return _FakeConfigSchema
-
-    def get_cached_versioned_snapshot_or_none(self) -> Any:
-        from datetime import UTC, datetime
-
-        from komari_bot.plugins.config_manager import ConfigSnapshot
-
-        return ConfigSnapshot(
-            value=_FakeConfigSchema(),
-            revision=1,
-            updated_at=datetime(2026, 11, 29, 0, 0, 0, tzinfo=UTC),
-        )
-
-    async def get_fresh_snapshot_async(self) -> Any:
-        return self.get_cached_versioned_snapshot_or_none()
-
-    async def update_field_strict_async(
-        self,
-        field_name: str,
-        value: Any,
-        *,
-        expected_revision: int,
-    ) -> Any:
-        del field_name, value, expected_revision
-        return self.get_cached_versioned_snapshot_or_none()
-
-    async def reload_snapshot_async(self) -> Any:
-        return self.get_cached_versioned_snapshot_or_none()
-
-
-ROULETTE_COMPONENT_FIELDS: tuple[str, ...] = (
-    "register_roulette_management_api",
-    "roulette_observation_getter",
-)
-
-
-def build_management_components() -> Any:
-    """Build real ``ManagementApiComponents`` including the C2 roulette fields.
-
-    A missing field is the expected C2 RED (the production assembly must not
-    keep old component constructions green with a no-op default).
-    """
-
-    from komari_bot.plugins.character_binding.management_api import (
-        register_character_binding_repair_api,
-    )
-    from komari_bot.plugins.group_admission import register_group_admission_api
-    from komari_bot.plugins.komari_decision import register_decision_api
-    from komari_bot.plugins.komari_help.api import register_help_api
-    from komari_bot.plugins.komari_knowledge.api import register_knowledge_api
-    from komari_bot.plugins.komari_management.api_runtime import (
-        ManagementApiComponents,
-    )
-    from komari_bot.plugins.komari_management.managed_resources import (
-        ManagedConfigResource,
-    )
-    from komari_bot.plugins.komari_search.api import register_search_api
-    from komari_bot.plugins.user_ban.api import register_user_ban_api
-
-    parameters = inspect.signature(ManagementApiComponents).parameters
-    missing = [name for name in ROULETTE_COMPONENT_FIELDS if name not in parameters]
-    assert not missing, "ManagementApiComponents 缺少 TSK-279 C2 字段: " + ", ".join(
-        missing
-    )
-    roulette = importlib.import_module(ROULETTE_PACKAGE)
-    return ManagementApiComponents(
-        register_knowledge_api=register_knowledge_api,
-        knowledge_engine_getter=lambda: None,
-        register_help_api=register_help_api,
-        help_engine_getter=lambda: None,
-        register_search_api=register_search_api,
-        register_user_ban_api=register_user_ban_api,
-        user_ban_service_getter=lambda: None,
-        register_group_admission_api=register_group_admission_api,
-        config_resources=(
-            ManagedConfigResource(
-                resource_id="komari_management",
-                display_name="Komari Management",
-                manager_getter=lambda: _FakeConfigManager(),
-            ),
-        ),
-        prompt_resources=(),
-        register_character_binding_repair_api=register_character_binding_repair_api,
-        character_binding_repair_service_getter=lambda: None,
-        register_roulette_management_api=required_attr(
-            roulette, "register_roulette_management_api"
-        ),
-        roulette_observation_getter=required_attr(roulette, "get_roulette_observation"),
-        # TSK-182：真实顶层 decision 注册入口（必填组件，无 noop 默认）。
-        register_decision_api=register_decision_api,
     )

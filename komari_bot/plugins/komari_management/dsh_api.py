@@ -36,14 +36,16 @@ from komari_bot.management.management_api import (
     ManagementPrincipal,
     create_bearer_auth_dependency,
     create_validation_error_route_class,
-    ensure_management_cors,
 )
 from komari_bot.management.management_audit import (
     hash_management_target,
     management_audit_span,
-    record_management_audit_event,
     require_management_change_reason,
     resolve_management_request_id,
+)
+from komari_bot.management.management_mounting import (
+    mount_management_router,
+    resolve_management_audit_recorder,
 )
 
 if TYPE_CHECKING:
@@ -569,7 +571,7 @@ def create_dsh_router(
         detail="未授权修改 DSH 提示词",
         required_permission="prompt:write",
     )
-    recorder = audit_recorder or record_management_audit_event
+    recorder = resolve_management_audit_recorder(audit_recorder)
     router = APIRouter(
         prefix=API_PREFIX,
         tags=["komari-agent"],
@@ -615,7 +617,6 @@ def create_dsh_router(
         payload: Annotated[DshProviderPutRequest, Body()],
         response: Response,
         if_match: Annotated[str | None, Header(alias="If-Match")] = None,
-        _read: ManagementPrincipal = Depends(config_read),  # noqa: FAST002
         principal: ManagementPrincipal = Depends(config_write),  # noqa: FAST002
         reason: str = Depends(require_management_change_reason),  # noqa: FAST002
         request_id: str = Depends(resolve_management_request_id),  # noqa: FAST002
@@ -642,7 +643,6 @@ def create_dsh_router(
         provider: str,
         response: Response,
         if_match: Annotated[str | None, Header(alias="If-Match")] = None,
-        _read: ManagementPrincipal = Depends(config_read),  # noqa: FAST002
         principal: ManagementPrincipal = Depends(config_write),  # noqa: FAST002
         reason: str = Depends(require_management_change_reason),  # noqa: FAST002
         request_id: str = Depends(resolve_management_request_id),  # noqa: FAST002
@@ -681,7 +681,6 @@ def create_dsh_router(
         payload: Annotated[DshCredentialPutRequest, Body()],
         response: Response,
         if_match: Annotated[str | None, Header(alias="If-Match")] = None,
-        _read: ManagementPrincipal = Depends(config_read),  # noqa: FAST002
         principal: ManagementPrincipal = Depends(config_write),  # noqa: FAST002
         reason: str = Depends(require_management_change_reason),  # noqa: FAST002
         request_id: str = Depends(resolve_management_request_id),  # noqa: FAST002
@@ -715,7 +714,6 @@ def create_dsh_router(
         provider: str,
         response: Response,
         if_match: Annotated[str | None, Header(alias="If-Match")] = None,
-        _read: ManagementPrincipal = Depends(config_read),  # noqa: FAST002
         principal: ManagementPrincipal = Depends(config_write),  # noqa: FAST002
         reason: str = Depends(require_management_change_reason),  # noqa: FAST002
         request_id: str = Depends(resolve_management_request_id),  # noqa: FAST002
@@ -750,7 +748,6 @@ def create_dsh_router(
         payload: Annotated[DshBindingPutRequest, Body()],
         response: Response,
         if_match: Annotated[str | None, Header(alias="If-Match")] = None,
-        _read: ManagementPrincipal = Depends(config_read),  # noqa: FAST002
         principal: ManagementPrincipal = Depends(config_write),  # noqa: FAST002
         reason: str = Depends(require_management_change_reason),  # noqa: FAST002
         request_id: str = Depends(resolve_management_request_id),  # noqa: FAST002
@@ -783,7 +780,6 @@ def create_dsh_router(
         kind: str,
         response: Response,
         if_match: Annotated[str | None, Header(alias="If-Match")] = None,
-        _read: ManagementPrincipal = Depends(config_read),  # noqa: FAST002
         principal: ManagementPrincipal = Depends(config_write),  # noqa: FAST002
         reason: str = Depends(require_management_change_reason),  # noqa: FAST002
         request_id: str = Depends(resolve_management_request_id),  # noqa: FAST002
@@ -818,7 +814,6 @@ def create_dsh_router(
         payload: Annotated[DshPromptPutRequest, Body()],
         response: Response,
         if_match: Annotated[str | None, Header(alias="If-Match")] = None,
-        _read: ManagementPrincipal = Depends(prompt_read),  # noqa: FAST002
         principal: ManagementPrincipal = Depends(prompt_write),  # noqa: FAST002
         reason: str = Depends(require_management_change_reason),  # noqa: FAST002
         request_id: str = Depends(resolve_management_request_id),  # noqa: FAST002
@@ -860,18 +855,18 @@ def register_dsh_management_api(
     client_getter: Callable[[], object | None],
     audit_recorder: ManagementAuditRecorder | None = None,
 ) -> None:
-    """Register the DSH management routes once."""
-    if getattr(app.state, "komari_agent_management_api_registered", False):
-        return
-    ensure_management_cors(app, allowed_origins)
-    app.include_router(
-        create_dsh_router(
+    """Register the DSH management routes once (through the shared mount seam)."""
+    mount_management_router(
+        app,
+        registration_id="komari-agent",
+        allowed_origins=allowed_origins,
+        audit_recorder=audit_recorder,
+        router_factory=lambda recorder: create_dsh_router(
             api_token=api_token,
             client_getter=client_getter,
-            audit_recorder=audit_recorder,
-        )
+            audit_recorder=recorder,
+        ),
     )
-    app.state.komari_agent_management_api_registered = True
 
 
 __all__ = [
