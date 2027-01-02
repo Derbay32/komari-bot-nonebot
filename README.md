@@ -68,7 +68,7 @@ podman compose up -d
 
 ## 许可
 
-本项目遵循 MITNC-1.0 许可证。
+本项目遵循 MIT 许可证。
 
 ## 致谢
 
