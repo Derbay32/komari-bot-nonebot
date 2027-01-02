@@ -31,7 +31,7 @@ from komari_bot.management.management_audit import (
     management_audit_span,
 )
 from komari_bot.plugins.komari_management.config_schema import ManagementConfig
-from komari_bot.plugins.komari_roulette.observability import RouletteObservation
+from komari_bot.plugins.komari_roulette.runtime import RouletteObservation
 
 from .tsk279_management_support import (
     DISCREPANCY_CODES,
@@ -198,11 +198,11 @@ async def test_status_returns_every_lifecycle_state_through_the_real_getter(
 ) -> None:
     """控制面对 ready/disabled/failed 一律 200：业务状态不由 HTTP 层拒绝。
 
-    观测值由**真实**默认 getter（``get_roulette_observation``）读取一个结构性
-    owner 产生，因此运行时状态归一化与快照投影都是生产代码路径。
+    观测值由**真实**默认 getter（``get_roulette_observation``）读取一个由真实
+    运行时驱动出的 owner 产生，因此运行时状态归一化与快照投影都是生产代码路径。
     """
 
-    install_real_observation_owner(
+    await install_real_observation_owner(
         monkeypatch, status=runtime_status, reason=runtime_reason
     )
     plane = build_control_plane()
@@ -214,6 +214,13 @@ async def test_status_returns_every_lifecycle_state_through_the_real_getter(
             assert set(body) == STATUS_RESPONSE_FIELDS, body
             assert body["runtime_status"] == runtime_status, body
             assert body["runtime_reason"] == runtime_reason, body
+            if runtime_status == "failed":
+                # The owner's closed fault counters reach the control plane
+                # verbatim: a real startup recovery failure is one aggregated
+                # record, never a message or an identity.
+                assert body["fault_counts"] == [["recovery_failed", 1]], body
+            else:
+                assert body["fault_counts"] == [], body
         foreign = await client.get(STATUS_PATH, headers=auth_headers(FOREIGN_TOKEN))
         assert foreign.status_code == 403, foreign.text
     assert plane.audit.events == []

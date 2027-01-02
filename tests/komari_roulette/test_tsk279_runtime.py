@@ -1,20 +1,18 @@
-"""TSK-279 Stage-B RED: roulette runtime/lifecycle seam.
+"""TSK-279 Stage-B / TSK-261: the consolidated roulette runtime owner.
 
-This file pins the **lifecycle** business ACs from TSK-269 Resolution §2 and
-the per-call authority requirement: the runtime is a deep module with a small
-interface (``start`` / ``close`` / ``get_state`` / ``authorize`` /
-``run_recovery_tick``), and every admission/send decision is resolved **per
-call from an explicit context** — never from a process-global "current event".
+This file pins the **lifecycle** business ACs from TSK-269 Resolution §2 against
+the single deep ``RouletteRuntime`` owner introduced by TSK-261: the runtime is
+a deep module with a small interface (``start`` / ``close`` / ``get_state`` /
+``accepting`` / ``mark_unavailable`` / ``run_recovery_tick``) that drives the
+real maintenance worker directly.  Per-call admission authority lives in the
+installed gates (``lifecycle`` closures + ``qq/handler.py``), so this file no
+longer asserts a dead per-call authority helper: the runtime's own authority is its
+``accepting`` predicate, and every admission recheck is exercised at the gate
+seam it really belongs to.
 
-The production module ``komari_bot.plugins.komari_roulette.runtime`` does not
-exist yet, so the lifecycle cases fail with ``ModuleNotFoundError`` (the
-expected RED signal).  The two per-call gate cases run against the **real**
-handler/delivery today and fail on the missing per-call interface (an
-``AssertionError``), which is the separate "assertion" RED bucket.
-
-Production composition (which real config manager / admission resolver /
-scheduler is wired, and how a real token is verified) is **Stage-C**; the
-contract marks those chains as unverified here.
+The per-call gate cases (handler send gate, delivery runtime recheck) stay here
+because they are the "no process-global current event" contract at the seam that
+really decides, and they run against the **real** handler/delivery.
 """
 
 from __future__ import annotations
@@ -28,11 +26,6 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import text
 
-from komari_bot.plugins.group_admission import (
-    AdmissionIntent,
-    AdmissionQualification,
-    AdmissionResult,
-)
 from komari_bot.plugins.komari_roulette.maintenance import RecoveryTickResult
 
 from .command_support import (
@@ -51,27 +44,30 @@ from .command_support import (
 )
 from .tsk279_support import (
     RUNTIME_MODULE,
+    ScriptedConfig,
+    ScriptedMaintenance,
     Tsk279Harness,
+    build_runtime,
     cancel_and_join,
+    clean_scan_page,
     harness_fixture_body,
     load_module,
     load_symbol,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator
 
 pytestmark = [pytest.mark.asyncio]
 
 
 def _runtime_api() -> dict[str, Any]:
-    """Load the proposed runtime symbols lazily (missing module → clear RED)."""
+    """Load the consolidated runtime symbols lazily (missing module → clear RED)."""
 
     return {
         name: load_symbol(RUNTIME_MODULE, name)
         for name in (
             "RUNTIME_REASON_CODES",
-            "RouletteAuthority",
             "RouletteRuntime",
             "RouletteRuntimeState",
             "RouletteRuntimeStatus",
@@ -80,254 +76,23 @@ def _runtime_api() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Test ports (explicitly not production authority)
+# Test collaborators (explicitly not production authority)
 # ---------------------------------------------------------------------------
 
 
-class RecordingRecovery:
-    """Observe recovery ordering; never decides admission or send authority.
+def _runtime(
+    config: ScriptedConfig,
+    worker: ScriptedMaintenance,
+    *,
+    session_factory: object = None,
+) -> Any:
+    """Build the real runtime owner around the two doubles above."""
 
-    ``fail`` is a live switch: a test can force the *next* tick to fail without
-    rebuilding the runtime, which is how the "recover before ready" contract is
-    driven.
-    """
-
-    def __init__(self, *, fail_times: int = 0, failed_ticks: int = 0) -> None:
-        self.calls = 0
-        self.closed = False
-        self.fail = False
-        self._fail_times = fail_times
-        self._failed_ticks = failed_ticks
-
-    async def run_recovery_tick(self) -> RecoveryTickResult:
-        self.calls += 1
-        if self.fail or self.calls <= self._fail_times:
-            message = "recovery tick failed (transient, TSK-279 test port)"
-            raise RuntimeError(message)
-        # Return the real B1 tick result (not ``object``): ``failed`` is part of
-        # the port contract the runtime must honour, so a double must never hide
-        # a partial scan from it.
-        failed = 1 if self.calls <= self._failed_ticks else 0
-        return RecoveryTickResult(
-            scanned=1,
-            advanced=1 if failed == 0 else 0,
-            skipped_restricted=0,
-            failed=failed,
-        )
-
-    async def close(self) -> None:
-        self.closed = True
-
-
-class BlockingRecovery:
-    """A recovery port whose *later* ticks block until they are cancelled.
-
-    The first tick returns cleanly so a runtime whose ``start`` really awaits
-    the first recovery can still reach READY; every subsequent tick blocks so
-    the close path can prove it bounded-cancels an in-flight dispatch instead
-    of hanging the shutdown path, recording a *real* cancellation rather than
-    a boolean a test sets by hand.
-    """
-
-    def __init__(self) -> None:
-        self.calls = 0
-        self.started = asyncio.Event()
-        self.cancelled = 0
-        self.finished = 0
-        self.closed = False
-
-    async def run_recovery_tick(self) -> RecoveryTickResult:
-        self.calls += 1
-        if self.calls == 1:
-            return RecoveryTickResult(
-                scanned=1,
-                advanced=1,
-                skipped_restricted=0,
-                failed=0,
-            )
-        self.started.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            self.cancelled += 1
-            raise
-        self.finished += 1
-        return RecoveryTickResult(
-            scanned=1,
-            advanced=1,
-            skipped_restricted=0,
-            failed=0,
-        )
-
-    async def close(self) -> None:
-        self.closed = True
-
-
-class HandshakeRecovery:
-    """A recovery port whose tick really blocks until the test releases it.
-
-    ``started`` proves the startup recovery has begun; ``gate`` releases it.
-    The tick returns the real B1 result, so the runtime may not claim recovery
-    from a tick that was merely *dispatched*.
-    """
-
-    def __init__(self) -> None:
-        self.calls = 0
-        self.started = asyncio.Event()
-        self.gate = asyncio.Event()
-        self.closed = False
-
-    async def run_recovery_tick(self) -> RecoveryTickResult:
-        self.calls += 1
-        self.started.set()
-        await self.gate.wait()
-        return RecoveryTickResult(
-            scanned=1,
-            advanced=1,
-            skipped_restricted=0,
-            failed=0,
-        )
-
-    async def close(self) -> None:
-        self.closed = True
-        self.gate.set()
-
-
-class _MalformedRecovery:
-    """Return one injected malformed tick result (never the real B1 type).
-
-    ``RecordingRecovery`` keeps returning the real ``RecoveryTickResult``; the
-    malformed shapes are injected here so a runtime cannot silently coerce
-    them into a successful recovery.
-    """
-
-    def __init__(self, result: object) -> None:
-        self._result = result
-        self.calls = 0
-        self.closed = False
-
-    async def run_recovery_tick(self) -> object:
-        self.calls += 1
-        return self._result
-
-    async def close(self) -> None:
-        self.closed = True
-
-
-class StubbornRecovery:
-    """A tick that survives cancellation and reports a clean result late."""
-
-    def __init__(self) -> None:
-        self.calls = 0
-        self.started = asyncio.Event()
-        self.release_gate = asyncio.Event()
-        self.returned = asyncio.Event()
-        self.closed = False
-
-    async def run_recovery_tick(self) -> RecoveryTickResult:
-        self.calls += 1
-        self.started.set()
-        try:
-            await self.release_gate.wait()
-        except asyncio.CancelledError:
-            # A real worker may finish its DB transaction even after shutdown
-            # asked it to stop; the runtime must not apply that late result.
-            await self.release_gate.wait()
-        self.returned.set()
-        return RecoveryTickResult(
-            scanned=1,
-            advanced=1,
-            skipped_restricted=0,
-            failed=0,
-        )
-
-    async def close(self) -> None:
-        self.closed = True
-
-
-class HangingCloseRecovery:
-    """A recovery port whose ``close`` never returns without a release."""
-
-    def __init__(self) -> None:
-        self.tick_calls = 0
-        self.close_calls = 0
-        self.close_entered = asyncio.Event()
-        self.close_gate = asyncio.Event()
-
-    async def run_recovery_tick(self) -> RecoveryTickResult:
-        self.tick_calls += 1
-        return RecoveryTickResult(
-            scanned=1,
-            advanced=1,
-            skipped_restricted=0,
-            failed=0,
-        )
-
-    async def close(self) -> None:
-        self.close_calls += 1
-        self.close_entered.set()
-        await self.close_gate.wait()
-
-
-class RecordingConfig:
-    """Config port double mirroring the real ``ConfigManager`` read API.
-
-    ``initialize_async`` is the start snapshot; ``get`` / ``get_async`` are the
-    dynamic per-call re-reads.  A live flip only needs those reads, so the
-    double must expose them instead of forcing an implementation to cache the
-    initialization snapshot forever.
-    """
-
-    def __init__(self, *, roulette_enabled: bool = True, fails: bool = False) -> None:
-        self.roulette_enabled = roulette_enabled
-        self.fails = fails
-        self.calls = 0
-        self.read_calls = 0
-
-    def _snapshot(self) -> Any:
-        if self.fails:
-            message = "config storage unavailable (TSK-279 test port)"
-            raise RuntimeError(message)
-        return SimpleNamespace(roulette_enabled=self.roulette_enabled)
-
-    async def initialize_async(self) -> Any:
-        self.calls += 1
-        return self._snapshot()
-
-    def get(self) -> Any:
-        self.read_calls += 1
-        return self._snapshot()
-
-    async def get_async(self) -> Any:
-        self.read_calls += 1
-        return self._snapshot()
-
-
-def _admission_by_group(allowed: set[int]) -> Any:
-    """A per-call admission lookup returning real ``AdmissionResult`` values."""
-
-    def lookup(
-        associated_group_ids: Sequence[int],
-        *,
-        intent: AdmissionIntent,
-    ) -> AdmissionResult:
-        assert intent in {
-            AdmissionIntent.BUSINESS,
-            AdmissionIntent.FACT_FINALIZATION,
-        }
-        if any(group in allowed for group in associated_group_ids):
-            return AdmissionResult(
-                qualification=AdmissionQualification.BUSINESS,
-                effective_revision=1,
-                reason_code="policy_admitted",
-            )
-        return AdmissionResult(
-            qualification=AdmissionQualification.REJECTED,
-            effective_revision=1,
-            reason_code="policy_restricted",
-        )
-
-    return lookup
+    return build_runtime(
+        config_manager=config,
+        maintenance=worker,
+        session_factory=session_factory,
+    )
 
 
 def _allow_business(_bot: Any, _event: Any, _token: Any) -> bool:
@@ -387,17 +152,14 @@ class _PerRequestService:
 
 async def test_start_reaches_ready_only_after_recovery_tick() -> None:
     api = _runtime_api()
-    config = RecordingConfig()
-    recovery = RecordingRecovery()
-    runtime = api["RouletteRuntime"](
-        config_manager=config,
-        recovery=recovery,
-        admission=_admission_by_group({1}),
-    )
+    config = ScriptedConfig()
+    worker = ScriptedMaintenance()
+    runtime = _runtime(config, worker)
     await runtime.start()
     state = runtime.get_state()
-    assert config.calls == 1
-    assert recovery.calls == 1
+    assert config.initialize_calls == 1
+    # The owner drives the real worker page directly: no adapter layer.
+    assert worker.tick_calls == 1
     assert state.recovery_completed is True
     assert state.status is api["RouletteRuntimeStatus"].READY
     assert runtime.accepting is True
@@ -406,42 +168,41 @@ async def test_start_reaches_ready_only_after_recovery_tick() -> None:
 
 async def test_runtime_rejects_business_before_recovery_completes() -> None:
     api = _runtime_api()
-    recovery = HandshakeRecovery()
-    runtime = api["RouletteRuntime"](
-        config_manager=RecordingConfig(),
-        recovery=recovery,
-        admission=_admission_by_group({1}),
-    )
+    worker = ScriptedMaintenance()
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def hold(_calls: int) -> None:
+        started.set()
+        await gate.wait()
+
+    worker.on_tick = hold
+    runtime = _runtime(ScriptedConfig(), worker)
     # Never started: no recovery has completed, so no business authority at all.
-    denied = runtime.authorize(scope="business", group_ids=[1])
-    assert denied.allowed is False
-    assert denied.reason_code in api["RUNTIME_REASON_CODES"]
-    assert recovery.calls == 0
+    assert runtime.accepting is False
+    assert runtime.get_state().reason_code in api["RUNTIME_REASON_CODES"]
+    assert worker.tick_calls == 0
 
     start_task = asyncio.create_task(runtime.start())
     try:
-        # The startup recovery has really begun and is blocked inside the tick.
-        await asyncio.wait_for(recovery.started.wait(), timeout=2)
+        # The startup recovery has really begun and is blocked inside the page.
+        await asyncio.wait_for(started.wait(), timeout=2)
         state = runtime.get_state()
         assert state.recovery_completed is False
         assert runtime.accepting is False
-        assert runtime.authorize(scope="business", group_ids=[1]).allowed is False
-        assert runtime.authorize(scope="send", group_ids=[1]).allowed is False
         # ``await start()`` must not have completed while recovery is still in
         # flight: a merely *scheduled* tick is not a completed recovery.
         assert start_task.done() is False
-        recovery.gate.set()
+        gate.set()
         await asyncio.wait_for(start_task, timeout=2)
     finally:
-        recovery.gate.set()
+        gate.set()
         await cancel_and_join([start_task])
 
     state = runtime.get_state()
     assert state.recovery_completed is True
     assert state.status is api["RouletteRuntimeStatus"].READY
     assert runtime.accepting is True
-    allowed = runtime.authorize(scope="business", group_ids=[1])
-    assert allowed.allowed is True
     await runtime.close()
 
 
@@ -449,26 +210,30 @@ async def test_concurrent_starts_share_one_startup_and_recovery() -> None:
     """Two overlapping ``start`` calls must not queue a second recovery."""
 
     api = _runtime_api()
-    config = RecordingConfig()
-    recovery = HandshakeRecovery()
-    runtime = api["RouletteRuntime"](
-        config_manager=config,
-        recovery=recovery,
-        admission=_admission_by_group({1}),
-    )
+    config = ScriptedConfig()
+    worker = ScriptedMaintenance()
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def hold(_calls: int) -> None:
+        started.set()
+        await gate.wait()
+
+    worker.on_tick = hold
+    runtime = _runtime(config, worker)
     first = asyncio.create_task(runtime.start())
     second = asyncio.create_task(runtime.start())
     try:
-        await asyncio.wait_for(recovery.started.wait(), timeout=2)
-        recovery.gate.set()
+        await asyncio.wait_for(started.wait(), timeout=2)
+        gate.set()
         await asyncio.wait_for(asyncio.gather(first, second), timeout=2)
     finally:
-        recovery.gate.set()
+        gate.set()
         await cancel_and_join([first, second])
 
     # One config snapshot and exactly one recovery tick, not a serial repeat.
-    assert config.calls == 1
-    assert recovery.calls == 1
+    assert config.initialize_calls == 1
+    assert worker.tick_calls == 1
     assert runtime.get_state().status is api["RouletteRuntimeStatus"].READY
     assert runtime.accepting is True
     await runtime.close()
@@ -476,55 +241,47 @@ async def test_concurrent_starts_share_one_startup_and_recovery() -> None:
 
 async def test_config_unavailable_reports_failed_without_running_recovery() -> None:
     api = _runtime_api()
-    recovery = RecordingRecovery()
-    runtime = api["RouletteRuntime"](
-        config_manager=RecordingConfig(fails=True),
-        recovery=recovery,
-        admission=_admission_by_group({1}),
-    )
+    worker = ScriptedMaintenance()
+    runtime = _runtime(ScriptedConfig(fails=True), worker)
     await runtime.start()
     state = runtime.get_state()
     assert state.status is api["RouletteRuntimeStatus"].FAILED
     assert state.reason_code == "config_unavailable"
     assert state.recovery_completed is False
-    assert recovery.calls == 0
-    assert runtime.authorize(scope="business", group_ids=[1]).allowed is False
+    assert worker.tick_calls == 0
+    assert runtime.accepting is False
+    # A live read failure is classified once, not once per read.
+    assert dict(runtime.snapshot().fault_counts)["config_unavailable"] == 1
     await runtime.close()
 
 
 async def test_plugin_disabled_states_disabled_but_recovery_still_runs() -> None:
     api = _runtime_api()
-    recovery = RecordingRecovery()
-    runtime = api["RouletteRuntime"](
-        config_manager=RecordingConfig(roulette_enabled=False),
-        recovery=recovery,
-        admission=_admission_by_group({1}),
-    )
+    worker = ScriptedMaintenance()
+    runtime = _runtime(ScriptedConfig(roulette_enabled=False), worker)
     await runtime.start()
     state = runtime.get_state()
     assert state.status is api["RouletteRuntimeStatus"].DISABLED
     assert state.roulette_enabled is False
     # The switch pauses *business*, not the absolute deadlines: recovery ran.
-    assert recovery.calls == 1
+    assert worker.tick_calls == 1
     assert state.recovery_completed is True
-    denied = runtime.authorize(scope="business", group_ids=[1])
-    assert denied.allowed is False
-    assert denied.reason_code == "plugin_disabled"
+    assert runtime.accepting is False
+    assert state.reason_code == "plugin_disabled"
     await runtime.close()
 
 
 async def test_transient_recovery_failure_recovers_to_ready_next_tick() -> None:
     api = _runtime_api()
-    recovery = RecordingRecovery(fail_times=1)
-    runtime = api["RouletteRuntime"](
-        config_manager=RecordingConfig(),
-        recovery=recovery,
-        admission=_admission_by_group({1}),
-    )
+    worker = ScriptedMaintenance()
+    worker.tick_error = RuntimeError("recovery tick failed (transient, test port)")
+    runtime = _runtime(ScriptedConfig(), worker)
     await runtime.start()
     assert runtime.get_state().status is api["RouletteRuntimeStatus"].FAILED
     assert runtime.get_state().reason_code == "recovery_failed"
+    assert dict(runtime.snapshot().fault_counts)["recovery_failed"] == 1
     # Not permanently failed and no silent fallback: the next tick converges.
+    worker.tick_error = None
     await runtime.run_recovery_tick()
     assert runtime.get_state().status is api["RouletteRuntimeStatus"].READY
     assert runtime.accepting is True
@@ -534,24 +291,22 @@ async def test_transient_recovery_failure_recovers_to_ready_next_tick() -> None:
 async def test_recovery_tick_with_failures_does_not_report_ready() -> None:
     """A tick that counted per-group failures is not a clean recovery.
 
-    ``RecoveryTickResult.failed`` is part of the port contract: a scan that
-    walked groups but could not settle every one of them must not be reported
-    as READY.  Only a following failure-free tick may release business.
+    ``RecoveryTickResult.failed`` is part of the worker contract: a scan that
+    walked groups but could not settle every one of them must not be reported as
+    READY.  Only a following failure-free tick may release business.
     """
 
     api = _runtime_api()
-    recovery = RecordingRecovery(failed_ticks=1)
-    runtime = api["RouletteRuntime"](
-        config_manager=RecordingConfig(),
-        recovery=recovery,
-        admission=_admission_by_group({1}),
-    )
+    worker = ScriptedMaintenance()
+    worker.pages.append(clean_scan_page(advanced=0, failed=1))
+    runtime = _runtime(ScriptedConfig(), worker)
     await runtime.start()
     state = runtime.get_state()
     assert state.status is api["RouletteRuntimeStatus"].FAILED
     assert state.reason_code == "recovery_failed"
     assert state.recovery_completed is False
     assert runtime.accepting is False
+    assert dict(runtime.snapshot().fault_counts)["recovery_failed"] == 1
 
     # The next tick has no failures and converges to READY.
     await runtime.run_recovery_tick()
@@ -566,13 +321,9 @@ async def test_live_config_read_failure_never_keeps_stale_ready() -> None:
     not enough to hand authority back without a clean recovery tick."""
 
     api = _runtime_api()
-    config = RecordingConfig()
-    recovery = RecordingRecovery()
-    runtime = api["RouletteRuntime"](
-        config_manager=config,
-        recovery=recovery,
-        admission=_admission_by_group({1}),
-    )
+    config = ScriptedConfig()
+    worker = ScriptedMaintenance()
+    runtime = _runtime(config, worker)
     await runtime.start()
     assert runtime.get_state().status is api["RouletteRuntimeStatus"].READY
 
@@ -584,12 +335,10 @@ async def test_live_config_read_failure_never_keeps_stale_ready() -> None:
     assert state.reason_code == "config_unavailable"
     assert state.recovery_completed is False
     assert runtime.accepting is False
-    denied = runtime.authorize(scope="business", group_ids=[1])
-    assert denied.allowed is False
-    assert denied.reason_code == "config_unavailable"
+    assert dict(runtime.snapshot().fault_counts)["config_unavailable"] == 1
 
-    # A readable config alone must not flip back to READY: only a clean
-    # recovery tick may release business again.
+    # A readable config alone must not flip back to READY: only a clean recovery
+    # tick may release business again.
     config.fails = False
     assert runtime.get_state().status is api["RouletteRuntimeStatus"].FAILED
     assert runtime.accepting is False
@@ -614,26 +363,22 @@ async def test_malformed_recovery_result_is_failed_not_success(
 ) -> None:
     """A tick result without a usable non-negative ``failed`` is not success.
 
-    ``RecordingRecovery`` keeps returning the real ``RecoveryTickResult``; the
+    The worker keeps returning a real ``RecoveryTickResult`` by default; the
     malformed shapes are injected here so a runtime cannot ``getattr`` or clamp
     them into a clean recovery.
     """
 
     api = _runtime_api()
-    recovery = _MalformedRecovery(malformed)
-    runtime = api["RouletteRuntime"](
-        config_manager=RecordingConfig(),
-        recovery=recovery,
-        admission=_admission_by_group({1}),
-    )
+    worker = ScriptedMaintenance()
+    worker.pages.append(malformed)
+    runtime = _runtime(ScriptedConfig(), worker)
     await runtime.start()
     state = runtime.get_state()
     assert state.status is api["RouletteRuntimeStatus"].FAILED
     assert state.recovery_completed is False
     assert state.reason_code in api["RUNTIME_REASON_CODES"]
     assert runtime.accepting is False
-    assert runtime.authorize(scope="business", group_ids=[1]).allowed is False
-    assert runtime.authorize(scope="send", group_ids=[1]).allowed is False
+    assert dict(runtime.snapshot().fault_counts)["recovery_failed"] == 1
     await runtime.close()
 
 
@@ -641,41 +386,33 @@ async def test_dynamic_disable_flips_live_without_restart_or_tick() -> None:
     """The plugin switch is re-read per call, not frozen at ``start()``."""
 
     api = _runtime_api()
-    config = RecordingConfig(roulette_enabled=True)
-    recovery = RecordingRecovery()
-    runtime = api["RouletteRuntime"](
-        config_manager=config,
-        recovery=recovery,
-        admission=_admission_by_group({1}),
-    )
+    config = ScriptedConfig(roulette_enabled=True)
+    worker = ScriptedMaintenance()
+    runtime = _runtime(config, worker)
     await runtime.start()
-    assert runtime.authorize(scope="business", group_ids=[1]).allowed is True
-    assert runtime.authorize(scope="send", group_ids=[1]).allowed is True
+    assert runtime.accepting is True
 
     # Live flip down: the same runtime must reject business/send immediately,
     # without a restart and without waiting for the next 60s recovery sweep.
     config.roulette_enabled = False
     assert runtime.accepting is False
-    denied = runtime.authorize(scope="business", group_ids=[1])
-    assert denied.allowed is False
-    assert denied.reason_code == "plugin_disabled"
-    assert runtime.authorize(scope="send", group_ids=[1]).allowed is False
+    state = runtime.get_state()
+    assert state.status is api["RouletteRuntimeStatus"].DISABLED
+    assert state.reason_code == "plugin_disabled"
     # Reacting to the flip must not dispatch a recovery tick by itself.
-    assert recovery.calls == 1
+    assert worker.tick_calls == 1
 
     # Flipping back on while recovery is failing must not short-circuit READY:
     # only a successful recovery tick releases business again.
-    recovery.fail = True
+    worker.tick_error = RuntimeError("recovery tick failed (transient, test port)")
     with suppress(RuntimeError):
         await runtime.run_recovery_tick()
     config.roulette_enabled = True
     assert runtime.accepting is False
-    assert runtime.authorize(scope="business", group_ids=[1]).allowed is False
 
-    recovery.fail = False
+    worker.tick_error = None
     await runtime.run_recovery_tick()
     assert runtime.accepting is True
-    assert runtime.authorize(scope="business", group_ids=[1]).allowed is True
     await runtime.close()
 
 
@@ -699,12 +436,23 @@ async def test_close_blocks_new_dispatch_and_never_disposes_shared_engine() -> N
     shared_engine = await get_shared_orm_engine()
     assert isinstance(shared_engine, AsyncEngine)
 
-    recovery = BlockingRecovery()
-    runtime = api["RouletteRuntime"](
-        config_manager=RecordingConfig(),
-        recovery=recovery,
-        admission=_admission_by_group({1}),
-    )
+    worker = ScriptedMaintenance()
+    started = asyncio.Event()
+    cancelled = 0
+
+    async def block(calls: int) -> None:
+        nonlocal cancelled
+        if calls == 1:
+            return
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled += 1
+            raise
+
+    worker.on_tick = block
+    runtime = _runtime(ScriptedConfig(), worker)
     await runtime.start()
     assert runtime.accepting is True
 
@@ -719,24 +467,22 @@ async def test_close_blocks_new_dispatch_and_never_disposes_shared_engine() -> N
 
     blocked = asyncio.create_task(runtime.run_recovery_tick())
     try:
-        await asyncio.wait_for(recovery.started.wait(), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=2)
         with patch.object(AsyncEngine, "dispose", spy_dispose):
             # A real in-flight, never-finishing recovery tick must not hang the
             # shutdown: close cancels it with a bound.
             await asyncio.wait_for(runtime.close(), timeout=2)
             assert runtime.accepting is False
-            assert runtime.authorize(scope="business", group_ids=[1]).allowed is False
-            assert runtime.authorize(scope="send", group_ids=[1]).allowed is False
+            assert runtime.get_state().status is api["RouletteRuntimeStatus"].FAILED
             # Idempotent second close must still never dispose the shared engine.
             await asyncio.wait_for(runtime.close(), timeout=2)
         assert dispose_calls == []
-        # The blocked dispatch was really cancelled and nobody finished it.
-        assert recovery.cancelled == 1
-        assert recovery.finished == 0
-        # No new dispatch after close, even for the same recovery port.
-        calls_after_close = recovery.calls
+        # The blocked dispatch was really cancelled.
+        assert cancelled >= 1
+        # No new dispatch after close, even for the same worker.
+        calls_after_close = worker.tick_calls
         await runtime.run_recovery_tick()
-        assert recovery.calls == calls_after_close
+        assert worker.tick_calls == calls_after_close
     finally:
         blocked.cancel()
         with suppress(asyncio.CancelledError, Exception):
@@ -753,23 +499,34 @@ async def test_late_recovery_result_after_close_never_restores_ready() -> None:
 
     api = _runtime_api()
     runtime_module = load_module(RUNTIME_MODULE)
-    recovery = StubbornRecovery()
-    runtime = api["RouletteRuntime"](
-        config_manager=RecordingConfig(),
-        recovery=recovery,
-        admission=_admission_by_group({1}),
-    )
+    worker = ScriptedMaintenance()
+    started = asyncio.Event()
+    release_gate = asyncio.Event()
+    returned = asyncio.Event()
+
+    async def stubborn(_calls: int) -> None:
+        started.set()
+        try:
+            await release_gate.wait()
+        except asyncio.CancelledError:
+            # A real worker may finish its DB transaction even after shutdown
+            # asked it to stop; the runtime must not apply that late result.
+            await release_gate.wait()
+        returned.set()
+
+    worker.on_tick = stubborn
+    runtime = _runtime(ScriptedConfig(), worker)
     start_task = asyncio.create_task(runtime.start())
     try:
-        await asyncio.wait_for(recovery.started.wait(), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=2)
         # Inject a short bounded wait so the real close timeout is exercised fast.
         with patch.object(runtime_module, "CLOSE_CANCEL_TIMEOUT_SECONDS", 0.05):
             await asyncio.wait_for(runtime.close(), timeout=2)
         assert runtime.accepting is False
 
         # The stubborn tick now completes with a clean result after close().
-        recovery.release_gate.set()
-        await asyncio.wait_for(recovery.returned.wait(), timeout=2)
+        release_gate.set()
+        await asyncio.wait_for(returned.wait(), timeout=2)
         for _ in range(10):
             await asyncio.sleep(0)
 
@@ -777,99 +534,142 @@ async def test_late_recovery_result_after_close_never_restores_ready() -> None:
         assert state.status is not api["RouletteRuntimeStatus"].READY
         assert state.recovery_completed is False
         assert runtime.accepting is False
-        assert runtime.authorize(scope="business", group_ids=[1]).allowed is False
     finally:
-        recovery.release_gate.set()
+        release_gate.set()
         await cancel_and_join([start_task])
 
 
-async def test_close_is_bounded_when_recovery_close_hangs() -> None:
-    """``close`` must stay bounded even when the recovery port's close hangs."""
+async def test_close_bounded_drains_a_round_that_ignores_cancellation() -> None:
+    """``close`` must stay bounded even when a maintenance round never settles.
+
+    The single shared bounded-cancellation mechanism applies the maintenance
+    round budget (``CLOSE_ROUND_TIMEOUT_SECONDS``) to the worker's in-flight
+    rounds, so a round that swallows ``CancelledError`` cannot hang shutdown.
+    """
 
     api = _runtime_api()
-    runtime_module = load_module(RUNTIME_MODULE)
-    recovery = HangingCloseRecovery()
-    runtime = api["RouletteRuntime"](
-        config_manager=RecordingConfig(),
-        recovery=recovery,
-        admission=_admission_by_group({1}),
-    )
+    from komari_bot.plugins.komari_roulette import maintenance as maintenance_module
+
+    worker = ScriptedMaintenance()
+    runtime = _runtime(ScriptedConfig(), worker)
     await runtime.start()
     assert runtime.accepting is True
 
-    with patch.object(runtime_module, "CLOSE_CANCEL_TIMEOUT_SECONDS", 0.05):
+    round_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stubborn_round() -> None:
+        round_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release.wait()
+
+    round_task = asyncio.create_task(stubborn_round())
+    worker.rounds.add(round_task)
+    with patch.object(maintenance_module, "CLOSE_ROUND_TIMEOUT_SECONDS", 0.05):
         close_task = asyncio.create_task(runtime.close())
         try:
-            await asyncio.wait_for(recovery.close_entered.wait(), timeout=2)
-            # Bounded shutdown: a hanging port close must not hang the runtime.
+            await asyncio.wait_for(round_started.wait(), timeout=2)
+            # Bounded shutdown: a stubborn round must not hang the runtime.
             await asyncio.wait_for(asyncio.shield(close_task), timeout=2)
         finally:
-            recovery.close_gate.set()
-            await cancel_and_join([close_task])
+            release.set()
+            await cancel_and_join([close_task, round_task])
 
     assert close_task.done()
     assert close_task.exception() is None
-    assert recovery.close_calls == 1
+    assert worker.stopped is True
     assert runtime.accepting is False
+    assert runtime.get_state().status is api["RouletteRuntimeStatus"].FAILED
     await runtime.close()
 
 
 # ---------------------------------------------------------------------------
-# Per-call authority isolation (no process-global "current event")
+# Periodic entries: scan / cleanup fault classification (TSK-261)
 # ---------------------------------------------------------------------------
 
 
-async def test_authority_is_per_call_isolated_between_concurrent_groups() -> None:
-    """Two interleaved calls on one instance must not share authority state."""
+async def test_periodic_scan_failure_is_recorded_as_scan_failed() -> None:
+    """A periodic scan failure must be classified ``scan_failed``, not lost.
 
-    api = _runtime_api()
-    allowed_groups = {101}
-    barrier = asyncio.Barrier(2)
-    decisions: dict[str, Any] = {}
+    The startup/initial tick failure keeps the ``recovery_failed`` code; only
+    the periodic entry may report ``scan_failed``, and it must never raise out of
+    the scheduled callback.
+    """
 
-    def admission(associated_group_ids: Sequence[int], *, intent: AdmissionIntent) -> AdmissionResult:
-        assert intent is AdmissionIntent.BUSINESS
-        # The answer must be derived from *this* call's own group ids, never a
-        # process-global "current event" another task could have overwritten.
-        if any(group in allowed_groups for group in associated_group_ids):
-            return AdmissionResult(
-                qualification=AdmissionQualification.BUSINESS,
-                effective_revision=1,
-                reason_code="policy_admitted",
-            )
-        return AdmissionResult(
-            qualification=AdmissionQualification.REJECTED,
-            effective_revision=1,
-            reason_code="policy_restricted",
-        )
+    worker = ScriptedMaintenance()
+    runtime = _runtime(ScriptedConfig(), worker)
+    await runtime.start()
+    assert dict(runtime.snapshot().fault_counts).get("recovery_failed") is None
 
-    runtime = api["RouletteRuntime"](
-        config_manager=RecordingConfig(),
-        recovery=RecordingRecovery(),
-        admission=admission,
-    )
+    worker.tick_error = RuntimeError("scan page failed (test port)")
+    with patch.object(
+        load_module(RUNTIME_MODULE),
+        "_dependencies_ready",
+        _ready_dependencies,
+    ):
+        assert await runtime.run_scan_tick() is True
+
+    fault_counts = dict(runtime.snapshot().fault_counts)
+    assert fault_counts["scan_failed"] == 1
+    assert "runtime_failed" not in fault_counts
+    assert runtime.get_state().reason_code == "recovery_failed"
+    await runtime.close()
+
+
+async def test_periodic_scan_with_partial_page_is_recorded_as_scan_failed() -> None:
+    """``failed > 0`` and a malformed page are both periodic scan faults."""
+
+    worker = ScriptedMaintenance()
+    runtime = _runtime(ScriptedConfig(), worker)
     await runtime.start()
 
-    async def call(name: str, group: int) -> None:
-        await barrier.wait()
-        decisions[name] = runtime.authorize(scope="business", group_ids=[group])
+    worker.pages.append(clean_scan_page(advanced=0, failed=2))
+    with patch.object(
+        load_module(RUNTIME_MODULE),
+        "_dependencies_ready",
+        _ready_dependencies,
+    ):
+        await runtime.run_scan_tick()
+        worker.pages.append(SimpleNamespace(scanned="many"))
+        await runtime.run_scan_tick()
 
-    await asyncio.gather(call("allowed", 101), call("revoked", 202))
-    assert decisions["allowed"].allowed is True
-    assert decisions["allowed"].reason_code == "policy_admitted"
-    assert decisions["revoked"].allowed is False
-    assert decisions["revoked"].reason_code == "policy_restricted"
-
-    # Revoking one group later narrows only that group; it never widens another
-    # held decision and no cross-group authority was cached.
-    allowed_groups.discard(101)
-    revoked_after = runtime.authorize(scope="business", group_ids=[101])
-    assert revoked_after.allowed is False
+    assert dict(runtime.snapshot().fault_counts)["scan_failed"] == 2
     await runtime.close()
 
 
+async def test_periodic_cleanup_failure_is_recorded_as_cleanup_failed() -> None:
+    """A raising retention drain must be caught, logged safely and counted."""
+
+    worker = ScriptedMaintenance()
+    runtime = _runtime(ScriptedConfig(), worker)
+    await runtime.start()
+
+    worker.cleanup_error = RuntimeError("retention drain failed (test port)")
+    assert await runtime.run_cleanup() is None
+    assert dict(runtime.snapshot().fault_counts)["cleanup_failed"] == 1
+    # A failed run never fabricates a cleanup record.
+    assert runtime.snapshot().latest_cleanup is None
+
+    worker.cleanup_error = None
+    result = await runtime.run_cleanup()
+    assert result is not None
+    assert runtime.snapshot().latest_cleanup == {
+        "receipts_deleted": 0,
+        "games_deleted": 0,
+        "results_deleted": 0,
+        "more_pending": False,
+    }
+    await runtime.close()
+
+
+async def _ready_dependencies() -> bool:
+    return True
+
+
 # ---------------------------------------------------------------------------
-# Explicit per-call interface evolution for the existing callbacks
+# Explicit per-call interface for the existing callbacks
 # ---------------------------------------------------------------------------
 
 
@@ -1111,6 +911,7 @@ async def test_real_config_manager_live_flip_denies_business_and_keeps_maintenan
     api = _runtime_api()
     from komari_bot.plugins.config_manager.manager import ConfigManager
     from komari_bot.plugins.komari_roulette.config_schema import DynamicConfigSchema
+    from komari_bot.plugins.komari_roulette.maintenance import RouletteMaintenance
 
     await _delete_roulette_config(harness)
     manager = ConfigManager("komari_roulette", DynamicConfigSchema)
@@ -1125,8 +926,10 @@ async def test_real_config_manager_live_flip_denies_business_and_keeps_maintenan
             assert before is not None
             dispatched: list[str] = []
 
-            class RealRecovery:
-                async def run_recovery_tick(self) -> RecoveryTickResult:
+            class RealWorker(RouletteMaintenance):
+                """The real worker, with the page count observed by the case."""
+
+                async def advance_due(self) -> RecoveryTickResult:  # type: ignore[override]
                     dispatched.append("tick")
                     outcome = await service.advance_expired(current.group)
                     return RecoveryTickResult(
@@ -1136,27 +939,30 @@ async def test_real_config_manager_live_flip_denies_business_and_keeps_maintenan
                         failed=0,
                     )
 
-                async def close(self) -> None:
-                    return None
-
-            runtime = api["RouletteRuntime"](
+            maintenance = RealWorker(
+                session_factory=harness.session_factory,
+                service=service,
+                admission=lambda _app, _group: True,
+            )
+            runtime = build_runtime(
                 config_manager=manager,
-                recovery=RealRecovery(),
-                admission=_admission_by_group({1}),
+                maintenance=maintenance,
+                session_factory=harness.session_factory,
             )
             await runtime.start()
             # ``await start()`` means the first recovery tick really completed —
             # not merely that one was dispatched.
             assert dispatched == ["tick"]
-            assert runtime.authorize(scope="business", group_ids=[1]).allowed is True
+            assert runtime.get_state().status is api["RouletteRuntimeStatus"].READY
+            assert runtime.accepting is True
 
             # Flip the *persisted* config through the real manager: authority must
             # follow immediately, with no restart and no recovery tick needed.
             await manager.update_field_async("roulette_enabled", value=False)
-            denied = runtime.authorize(scope="business", group_ids=[1])
-            assert denied.allowed is False
-            assert denied.reason_code == "plugin_disabled"
-            assert runtime.authorize(scope="send", group_ids=[1]).allowed is False
+            assert runtime.accepting is False
+            disabled = runtime.get_state()
+            assert disabled.status is api["RouletteRuntimeStatus"].DISABLED
+            assert disabled.reason_code == "plugin_disabled"
 
             # Disabling business neither stops the absolute recovery sweep nor
             # extends an existing deadline: a fresh explicit tick still runs.

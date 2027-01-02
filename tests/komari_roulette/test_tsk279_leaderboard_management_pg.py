@@ -29,7 +29,7 @@ from komari_bot.plugins.komari_roulette import (
     LeaderboardEntry,
     PostgresRouletteStorage,
 )
-from komari_bot.plugins.komari_roulette.observability import RouletteObservation
+from komari_bot.plugins.komari_roulette.runtime import RouletteObservation
 from tests.pg_support import (
     POSTGRES_URL,
     require_postgres,

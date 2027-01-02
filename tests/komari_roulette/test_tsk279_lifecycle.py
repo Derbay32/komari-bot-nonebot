@@ -342,10 +342,10 @@ async def test_business_disabled_keeps_maintenance_and_never_allows(
             recovery_job = ctx.scheduler.get_job(RECOVERY_JOB_ID)
             await recovery_job["func"]()
 
-            authority = app.runtime.authorize(scope="business", group_ids=[1])
-            assert authority.allowed is False
-            assert authority.reason_code == "plugin_disabled"
+            disabled = app.runtime.get_state()
             assert app.runtime.accepting is False
+            assert disabled.status.value == "disabled"
+            assert disabled.reason_code == "plugin_disabled"
     finally:
         await delete_roulette_config(harness.engine)
 
@@ -390,6 +390,50 @@ async def test_stop_removes_owned_jobs_and_clears_qq_runtime(
             # Idempotent repeated shutdown: no exception, nothing left.
             await invoke_hook(shutdown)
             assert ctx.scheduler.jobs == []
+    finally:
+        await delete_roulette_config(harness.engine)
+
+
+@PG_REQUIRED
+async def test_owned_job_removal_failure_is_recorded_as_runtime_failed(
+    harness: Tsk279Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing owned-job removal is a classified runtime fault, not a log line.
+
+    The shutdown must still complete, and the owner keeps the closed
+    ``runtime_failed`` counter so an operator can see that the scheduler refused
+    the removal instead of the fact silently disappearing into a warning.
+    """
+
+    from komari_bot.plugins.komari_roulette.maintenance import (
+        CLEANUP_JOB_ID,
+        RECOVERY_JOB_ID,
+    )
+
+    await delete_roulette_config(harness.engine)
+    try:
+        async with lifecycle_context(monkeypatch) as ctx:
+            startup = require_single_startup_hook(ctx)
+            shutdown = require_single_shutdown_hook(ctx)
+            await invoke_hook(startup)
+            app = application_api()["get_roulette_application"]()
+            assert app is not None
+
+            def failing_remove_job(job_id: str, *args: Any, **kwargs: Any) -> None:
+                del args, kwargs
+                assert job_id in {RECOVERY_JOB_ID, CLEANUP_JOB_ID}
+                message = "job store unavailable (TSK-261 test)"
+                raise RuntimeError(message)
+
+            monkeypatch.setattr(ctx.scheduler, "remove_job", failing_remove_job)
+            await invoke_hook(shutdown)
+
+            # The owner's own snapshot keeps the counter even though the process
+            # slot is cleared by the shutdown that recorded it.
+            counts = dict(app.runtime.get_observation().fault_counts)
+            assert counts["runtime_failed"] == 2, counts
+            assert application_api()["get_roulette_application"]() is None
     finally:
         await delete_roulette_config(harness.engine)
 
@@ -600,10 +644,6 @@ async def test_start_config_acquisition_failure_is_safe_and_recovers(
             )
             assert app.runtime.get_state().status.value in {"failed", "disabled"}
             assert app.runtime.accepting is False
-            assert (
-                app.runtime.authorize(scope="business", group_ids=[1]).allowed
-                is False
-            )
 
             job = ctx.scheduler.get_job(RECOVERY_JOB_ID)
             assert job is not None, (
@@ -1020,10 +1060,6 @@ async def test_scheduled_recovery_tick_fails_closed_after_dependency_loss(
             )
             assert lost.recovery_completed is False
             assert app.runtime.accepting is False
-            assert (
-                app.runtime.authorize(scope="business", group_ids=[1]).allowed
-                is False
-            )
 
             # Restoring the dependency recovers through the same owned entry.
             toggles.binding.ready = True

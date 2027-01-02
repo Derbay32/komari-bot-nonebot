@@ -21,7 +21,8 @@ from collections import deque
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from sqlalchemy import text
@@ -39,18 +40,18 @@ from .command_support import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
 
 CONFIG_SCHEMA_MODULE = "komari_bot.plugins.komari_roulette.config_schema"
 COPY_POOL_MODULE = "komari_bot.plugins.komari_roulette.copy_pool"
 RENDERER_MODULE = "komari_bot.plugins.komari_roulette.qq.renderer"
 
-#: TSK-279 Stage-B proposed production seams (module paths are the proposal).
+#: TSK-261 consolidated production seams (module paths are frozen).
 RUNTIME_MODULE = "komari_bot.plugins.komari_roulette.runtime"
 MAINTENANCE_MODULE = "komari_bot.plugins.komari_roulette.maintenance"
-OBSERVABILITY_MODULE = "komari_bot.plugins.komari_roulette.observability"
 
 #: Real roulette tables keyed by app/group (cleanup + retention assertions).
 _SCOPE_TABLES: tuple[str, ...] = (
@@ -64,16 +65,20 @@ __all__ = [
     "CONFIG_SCHEMA_MODULE",
     "COPY_POOL_MODULE",
     "MAINTENANCE_MODULE",
-    "OBSERVABILITY_MODULE",
     "PG_REQUIRED",
     "RENDERER_MODULE",
     "RUNTIME_MODULE",
+    "ScriptedConfig",
     "ScriptedCopyRandom",
+    "ScriptedMaintenance",
     "Tsk279Harness",
     "age_game",
+    "build_runtime",
     "cancel_and_join",
+    "clean_scan_page",
     "delete_app",
     "delete_binding_scope",
+    "empty_cleanup_page",
     "harness_fixture_body",
     "insert_waiting_game",
     "load_module",
@@ -150,6 +155,145 @@ class ScriptedCopyRandom:
             raise AssertionError(message)
         self.returned.append(value)
         return value
+
+
+class ScriptedConfig:
+    """Minimal ``ConfigManager`` read API double (no database, no driver).
+
+    ``initialize_async`` is the startup snapshot; ``get`` / ``get_async`` are the
+    dynamic per-call re-reads, so a live switch flip only needs those reads.
+    """
+
+    def __init__(self, *, roulette_enabled: bool = True, fails: bool = False) -> None:
+        self.roulette_enabled = roulette_enabled
+        self.fails = fails
+        self.initialize_calls = 0
+        self.read_calls = 0
+
+    def _snapshot(self) -> Any:
+        if self.fails:
+            message = "config storage unavailable (TSK-279 test port)"
+            raise RuntimeError(message)
+        return SimpleNamespace(roulette_enabled=self.roulette_enabled)
+
+    async def initialize_async(self) -> Any:
+        self.initialize_calls += 1
+        return self._snapshot()
+
+    def get(self) -> Any:
+        self.read_calls += 1
+        return self._snapshot()
+
+    async def get_async(self) -> Any:
+        self.read_calls += 1
+        return self._snapshot()
+
+
+def clean_scan_page(
+    *,
+    scanned: int = 1,
+    advanced: int = 1,
+    skipped_restricted: int = 0,
+    failed: int = 0,
+) -> Any:
+    """Build one real ``RecoveryTickResult`` (imported lazily, no plugin import)."""
+
+    from komari_bot.plugins.komari_roulette.maintenance import RecoveryTickResult
+
+    return RecoveryTickResult(
+        scanned=scanned,
+        advanced=advanced,
+        skipped_restricted=skipped_restricted,
+        failed=failed,
+    )
+
+
+def empty_cleanup_page(*, more_pending: bool = False) -> Any:
+    """Build one real ``CleanupResult`` (imported lazily, no plugin import)."""
+
+    from komari_bot.plugins.komari_roulette.maintenance import CleanupResult
+
+    return CleanupResult(
+        receipts_deleted=0,
+        games_deleted=0,
+        results_deleted=0,
+        more_pending=more_pending,
+    )
+
+
+class ScriptedMaintenance:
+    """Maintenance-worker double: bounded pages, no database, no admission.
+
+    It implements exactly the collaborator surface the runtime owner drives -
+    ``advance_due``, ``drain_cleanup``, ``mark_stopped``, ``stopped`` and
+    ``in_flight_rounds`` - so a runtime case never reaches into the real
+    page-oriented SQL worker.  ``on_tick`` is a live hook: a case can block
+    inside a page (handshake / cancellation / late-result coverage) without
+    rebuilding the double, and queued ``pages`` inject partial or malformed
+    results.
+    """
+
+    def __init__(self) -> None:
+        self.tick_calls = 0
+        self.cleanup_calls = 0
+        self.stopped = False
+        self.pages: deque[object] = deque()
+        self.cleanups: deque[object] = deque()
+        self.tick_error: BaseException | None = None
+        self.cleanup_error: BaseException | None = None
+        self.on_tick: Callable[[int], Awaitable[None]] | None = None
+        #: Tasks a case wants the owner's bounded drain to observe.
+        self.rounds: set[asyncio.Task[Any]] = set()
+
+    async def advance_due(self) -> Any:
+        """Return the next scripted page (or one clean page)."""
+
+        self.tick_calls += 1
+        if self.on_tick is not None:
+            await self.on_tick(self.tick_calls)
+        if self.tick_error is not None:
+            raise self.tick_error
+        if self.pages:
+            return self.pages.popleft()
+        return clean_scan_page()
+
+    async def drain_cleanup(self) -> Any:
+        """Return the next scripted cleanup result (or one empty page)."""
+
+        self.cleanup_calls += 1
+        if self.cleanup_error is not None:
+            raise self.cleanup_error
+        if self.cleanups:
+            return self.cleanups.popleft()
+        return empty_cleanup_page()
+
+    def mark_stopped(self) -> None:
+        self.stopped = True
+
+    def in_flight_rounds(self) -> set[asyncio.Task[Any]]:
+        return {task for task in self.rounds if not task.done()}
+
+
+def build_runtime(
+    *,
+    config_manager: object,
+    maintenance: object,
+    session_factory: object = None,
+) -> Any:
+    """Build the real runtime owner around explicit structural doubles.
+
+    The runtime's collaborators are typed as the real production classes, so a
+    test double is cast at this single seam instead of at every call site; the
+    runtime under test is always the production implementation.
+    """
+
+    from komari_bot.plugins.komari_roulette.runtime import RouletteRuntime
+
+    return RouletteRuntime(
+        config_manager=cast("Any", config_manager),
+        maintenance=cast("Any", maintenance),
+        session_factory=cast("Any", session_factory),
+    )
 
 
 async def cancel_and_join(

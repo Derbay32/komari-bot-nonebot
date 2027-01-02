@@ -1,31 +1,36 @@
-"""Roulette lifecycle / per-call authority runtime (TSK-279 Stage-B2).
+"""Consolidated roulette runtime owner (TSK-261).
 
-The runtime is a deep module with a deliberately small interface:
+One deep module owns everything the roulette background side needs:
 
-* :meth:`RouletteRuntime.start` reads the persisted config once, awaits the
-  first recovery tick to settle, and only then publishes the lifecycle, so
-  authority is never released on a merely *scheduled* recovery.  Concurrent
-  callers share that single startup pass and later calls are idempotent;
-* :meth:`RouletteRuntime.close` blocks every new dispatch *first*, then
-  bounded-cancels the in-flight recovery tick and the recovery port's own
-  ``close`` (which may swallow a cancellation), and never disposes the shared
-  ``nonebot_plugin_orm`` engine (it does not own it);
-* :meth:`RouletteRuntime.authorize` resolves admission from the *arguments of
-  that call* (scope + group ids), never from a process-global "current event";
-* the ``roulette_enabled`` switch is re-read live on every authoritative read, so a
-  persisted flip stops new business/send immediately without a restart, while a
-  live read failure is recorded as ``config_unavailable`` instead of keeping a
-  stale ``READY``.
+* the **closed** status / reason / fault-code sets, so a foreign string can
+  never drift into an operator-facing projection;
+* the **assembly** of the real graph in dependency order (shared ORM read ->
+  config acquisition + ``initialize_async`` -> binding/admission readiness ->
+  command service + maintenance worker -> first recovery tick), including the
+  fail-closed bootstrap / degraded variants the periodic scan recovers;
+* the **single-flight recovery tick** that drives
+  :meth:`RouletteMaintenance.advance_due` directly (no adapter layer);
+* the periodic **scan** and **retention cleanup** drivers, which record the
+  safe counters and refresh the read-only pending count;
+* the **single bounded-cancellation** shutdown mechanism reused for the
+  in-flight tick and the maintenance rounds (and, from the framework adapter,
+  the startup task);
+* the **observation snapshot** computed from this owner's own live state,
+  counters and results - there is no process-global state holder.
 
-Recovery is single-flight: the startup tick, the scheduled tick and any caller
-of :meth:`run_recovery_tick` all share **one** in-flight task, so two callers
-can never advance the same deadline twice.  A tick that reports per-group
-failures, raises, or returns a malformed result downgrades the runtime to
-``failed`` and withholds business authority until a later clean tick.
+Design rules pinned here:
 
-No always-true authority is fabricated here: ``admission`` is injected by the
-composition root and an unknown scope is always denied.  Real token / binding /
-``user_ban`` translation and the driver assembly are Stage-C.
+* every failure site is classified into exactly one member of
+  :data:`FAULT_REASON_CODES`; an unclassified exception collapses to
+  ``unexpected_fault`` through :func:`safe_fault_projection`;
+* a fault is aggregated **per fixed reason**, so a multi-line malicious
+  exception collapses into one record; only ``type(error).__name__`` may appear
+  in a log line and never the message, ``repr``, traceback, group/member ids or
+  any other dynamic identifier;
+* the maintenance worker's retention pass is ``TECHNICAL_CLEANUP``: it takes the
+  group scope lock and performs **no** group-admission recheck;
+* the shared ``nonebot_plugin_orm`` engine is owned by that plugin and is never
+  disposed here.
 """
 
 # This module deliberately keeps its operator-facing errors short.
@@ -33,37 +38,130 @@ composition root and an unknown scope is always denied.  Real token / binding /
 from __future__ import annotations
 
 import asyncio
+import random
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar
 
-from komari_bot.plugins.group_admission import (
-    AdmissionIntent,
-    AdmissionQualification,
-    AdmissionResult,
-)
+from nonebot import logger
+from sqlalchemy import text
 
-from .maintenance import RecoveryTickResult
-from .reasons import RUNTIME_REASON_CODES
+from komari_bot.plugins import character_binding, group_admission
+from komari_bot.plugins.character_binding import BindingTransaction
+from komari_bot.plugins.group_admission import AdmissionIntent, AdmissionQualification
+
+from . import maintenance as maintenance_module
+from .command_service import RouletteCommandService
+from .config_schema import DynamicConfigSchema
+from .copy_pool import compile_copy_pool
+from .maintenance import RecoveryTickResult, RouletteMaintenance
+from .qq.renderer import build_live_reply_projector
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import (
+        Callable,
+        Iterable,
+        Mapping,
+        Sequence,
+    )
 
-#: Bounded wait for an in-flight dispatch / recovery ``close`` to honour it.
-CLOSE_CANCEL_TIMEOUT_SECONDS = 1.0
+    from komari_bot.plugins.config_manager import ConfigManager
 
-#: Scopes this runtime knows how to adjudicate.  Anything else is denied.
-_KNOWN_SCOPES: frozenset[str] = frozenset({"business", "send"})
+    from .command_service import SessionFactory
+    from .copy_pool import CopyPoolSnapshot
+    from .domain import ItemType
+    from .maintenance import CleanupResult
+
+# ---------------------------------------------------------------------------
+# Closed sets: the single authority for every operator-facing code
+# ---------------------------------------------------------------------------
+
+#: The three lifecycle statuses the runtime can publish.
+RUNTIME_STATUS_VALUES: frozenset[str] = frozenset({"ready", "disabled", "failed"})
+
+#: Legal runtime lifecycle reason codes.
+RUNTIME_REASON_CODES: frozenset[str] = frozenset(
+    {
+        "config_unavailable",
+        "admission_unavailable",
+        "storage_unavailable",
+        "recovery_failed",
+        "plugin_disabled",
+        "policy_restricted",
+        "policy_admitted",
+        "not_ready",
+    }
+)
+
+#: Legal observation fault reason codes (TSK-261 wires every one of them into a
+#: real production failure site).
+FAULT_REASON_CODES: frozenset[str] = frozenset(
+    {
+        "storage_unavailable",
+        "recovery_failed",
+        "scan_failed",
+        "cleanup_failed",
+        "pending_unavailable",
+        "config_unavailable",
+        "admission_unavailable",
+        "runtime_failed",
+        "unexpected_fault",
+    }
+)
+
+#: The one shared closed set both the runtime reasons and the fault reasons map
+#: into; a second drifting definition is exactly what TSK-279 F4 forbids.
+OBSERVATION_REASON_CODES: frozenset[str] = RUNTIME_REASON_CODES | FAULT_REASON_CODES
+
+#: Fixed member an unrecognized runtime reason is normalized to.
+UNKNOWN_RUNTIME_REASON = "not_ready"
+
+#: Fixed member an unrecognized fault is normalized to.
+UNEXPECTED_FAULT_REASON = "unexpected_fault"
+
+#: Fixed member a failed pending read is aggregated under.  It must never fall
+#: back to the generic ``RuntimeError -> recovery_failed`` mapping.
+PENDING_UNAVAILABLE = "pending_unavailable"
 
 #: Process-wide recovery tick failures map to one fixed reason.
 RECOVERY_FAILED_REASON = "recovery_failed"
 CONFIG_UNAVAILABLE_REASON = "config_unavailable"
+STORAGE_UNAVAILABLE_REASON = "storage_unavailable"
+ADMISSION_UNAVAILABLE_REASON = "admission_unavailable"
 NOT_READY_REASON = "not_ready"
 PLUGIN_DISABLED_REASON = "plugin_disabled"
-POLICY_ADMITTED_REASON = "policy_admitted"
-POLICY_RESTRICTED_REASON = "policy_restricted"
-ADMISSION_UNAVAILABLE_REASON = "admission_unavailable"
+SCAN_FAILED_REASON = "scan_failed"
+CLEANUP_FAILED_REASON = "cleanup_failed"
+RUNTIME_FAILED_REASON = "runtime_failed"
+
+#: Bounded wait for an in-flight recovery tick to honour a cancellation.
+CLOSE_CANCEL_TIMEOUT_SECONDS = 1.0
+
+#: Exact exception type names mapped to a fixed reason.  Matching is by class
+#: name (not by rendered message), so no exception body can influence the code.
+_KNOWN_FAULT_REASONS: dict[str, str] = {
+    "StorageUnavailableError": STORAGE_UNAVAILABLE_REASON,
+    "DBAPIError": STORAGE_UNAVAILABLE_REASON,
+    "SQLAlchemyError": STORAGE_UNAVAILABLE_REASON,
+    "ConnectionError": STORAGE_UNAVAILABLE_REASON,
+    "OSError": STORAGE_UNAVAILABLE_REASON,
+    "TimeoutError": STORAGE_UNAVAILABLE_REASON,
+    "RevisionConflictError": RECOVERY_FAILED_REASON,
+    "TerminalProjectionRejectedError": RECOVERY_FAILED_REASON,
+    "AggregateCorruptError": RECOVERY_FAILED_REASON,
+    "RuntimeError": RECOVERY_FAILED_REASON,
+}
+
+#: Receipts still awaiting a platform confirmation; a read-only ground truth.
+_PENDING_RECEIPTS_SQL = (
+    "SELECT count(*) FROM komari_roulette_fulfillments "
+    "WHERE state IN ('NOT_STARTED', 'PENDING_CONFIRMATION')"
+)
+
+
+class PendingRefreshUnavailableError(RuntimeError):
+    """The pending count has no session factory to be read from."""
 
 
 class RouletteRuntimeStatus(StrEnum):
@@ -74,33 +172,22 @@ class RouletteRuntimeStatus(StrEnum):
     FAILED = "failed"
 
 
-class ConfigPort(Protocol):
-    """Narrow view of the real ``ConfigManager`` read API."""
+class RouletteApplicationState(StrEnum):
+    """How far the assembly of one process really got."""
 
-    async def initialize_async(self) -> object: ...
-
-    def get(self) -> object: ...
-
-    async def get_async(self) -> object: ...
-
-
-class RecoveryPort(Protocol):
-    """Narrow view of the maintenance recovery worker."""
-
-    async def run_recovery_tick(self) -> object: ...
-
-    async def close(self) -> None: ...
+    #: Fully assembled; the first recovery tick ran and the QQ runtime may be
+    #: installed and the owned jobs registered.
+    STARTED = "started"
+    #: Real config, but a binding/admission dependency was not ready: no first
+    #: tick, no business authority, no QQ dispatch.
+    DEGRADED = "degraded"
+    #: The config dependency itself was unavailable: every read fails closed
+    #: until the periodic scan acquires it.
+    BOOTSTRAP = "bootstrap"
 
 
-class AdmissionPort(Protocol):
-    """Group-level admission lookup; carries no member identity."""
-
-    def __call__(
-        self,
-        associated_group_ids: Sequence[int],
-        *,
-        intent: AdmissionIntent,
-    ) -> AdmissionResult: ...
+class RouletteStartupAbortedError(RuntimeError):
+    """A shutdown raced the in-flight assembly; nothing may be installed."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,25 +201,121 @@ class RouletteRuntimeState:
 
 
 @dataclass(frozen=True, slots=True)
-class RouletteAuthority:
-    """One per-call authority decision; never cached across calls."""
+class RouletteObservation:
+    """Fixed-key, low-cardinality snapshot of the roulette workers.
 
-    allowed: bool
-    reason_code: str
-    scope: str
-
-
-def _retrieve_background_error(task: asyncio.Task[Any]) -> None:
-    """Mark a fire-and-forget task's exception as retrieved.
-
-    Background dispatches and the recovery ``close`` task are not awaited by
-    their creator in every path; without this the event loop would log "Task
-    exception was never retrieved" while the state transition (if any) was
-    already recorded.
+    ``pending_receipts`` is ``None`` (not ``0``) while the count is unknown, so
+    a failed pending query can never masquerade as "nothing is waiting".
     """
 
-    with suppress(asyncio.CancelledError, Exception):
-        task.exception()
+    #: Fixed key set; ``as_dict()`` yields exactly these keys one for one.
+    FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "runtime_status",
+            "runtime_reason",
+            "latest_scan",
+            "latest_cleanup",
+            "pending_receipts",
+            "fault_counts",
+        }
+    )
+
+    runtime_status: str | None = None
+    runtime_reason: str | None = None
+    latest_scan: dict[str, int] | None = None
+    latest_cleanup: dict[str, int | bool] | None = None
+    pending_receipts: int | None = None
+    fault_counts: tuple[tuple[str, int], ...] = ()
+
+    def as_dict(self) -> dict[str, object]:
+        """Return the snapshot as a JSON-safe dict with a fixed key set.
+
+        Nested counter dicts are copied so mutating the returned projection can
+        never rewrite the snapshot's own state.  Tuple counters
+        (``fault_counts``) are rendered as JSON arrays so the REST status body
+        is byte-identical to a round-tripped JSON payload instead of ``tuple``
+        vs ``list``.
+        """
+
+        projected: dict[str, object] = {}
+        for name in sorted(self.FIELDS):
+            value = getattr(self, name)
+            if isinstance(value, dict):
+                projected[name] = dict(value)
+            elif isinstance(value, tuple):
+                projected[name] = [
+                    list(item) if isinstance(item, tuple) else item for item in value
+                ]
+            else:
+                projected[name] = value
+        return projected
+
+
+@dataclass(frozen=True, slots=True)
+class RouletteApplication:
+    """The assembled roulette graph plus how far assembly really got.
+
+    ``config_manager`` is the real ``ConfigManager`` from the config_manager
+    top-level registry on the healthy path; on the fail-closed bootstrap path it
+    is the narrow lazy port that delegates to that same registry, so the
+    runtime/service still read genuine configuration.
+    """
+
+    runtime: RouletteRuntime
+    service: RouletteCommandService
+    maintenance: RouletteMaintenance
+    config_manager: ConfigManager | _DeferredConfigResource
+    state: RouletteApplicationState
+
+
+# ---------------------------------------------------------------------------
+# Safe projections
+# ---------------------------------------------------------------------------
+
+
+def _normalize_runtime_status(status: object) -> str | None:
+    """Reduce a published status to a fixed lifecycle value (or ``None``)."""
+
+    if status is None:
+        return None
+    code = str(getattr(status, "value", status))
+    return code if code in RUNTIME_STATUS_VALUES else None
+
+
+def _normalize_runtime_reason(reason: object) -> str | None:
+    """Normalize a published reason into the shared closed set.
+
+    A foreign or identity-bearing reason is never copied through: it collapses
+    to :data:`UNKNOWN_RUNTIME_REASON`, which is itself a member of the shared
+    closed set.
+    """
+
+    if reason is None:
+        return None
+    code = str(getattr(reason, "value", reason))
+    if code in OBSERVATION_REASON_CODES:
+        return code
+    return UNKNOWN_RUNTIME_REASON
+
+
+def safe_fault_projection(error: BaseException) -> dict[str, str]:
+    """Project a fault onto fixed ``error_type`` / ``reason_code`` strings only.
+
+    The exception's message, arguments, notes and chained causes are never
+    rendered: only the type name is used, and even that is reduced to the plain
+    class name so a crafted message cannot smuggle identity, bodies, secrets,
+    hidden chambers or future rewards into the observation.
+    """
+
+    error_type = type(error).__name__ or UNEXPECTED_FAULT_REASON
+    reason_code = _KNOWN_FAULT_REASONS.get(error_type, UNEXPECTED_FAULT_REASON)
+    return {"error_type": error_type, "reason_code": reason_code}
+
+
+def _safe_count(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(value, 0)
 
 
 def _snapshot_roulette_enabled(snapshot: object) -> bool | None:
@@ -152,7 +335,7 @@ def _snapshot_roulette_enabled(snapshot: object) -> bool | None:
 def _validated_failure_count(result: object) -> int | None:
     """Return ``result.failed`` only for a contract-valid recovery tick.
 
-    The port must yield the real :class:`RecoveryTickResult`; a foreign object
+    The worker must yield the real :class:`RecoveryTickResult`; a foreign object
     (``object`` / ``SimpleNamespace`` / text) and a missing / ``None`` / text /
     negative / bool ``failed`` are never coerced to ``0`` and must not be read
     as a clean recovery.
@@ -166,38 +349,316 @@ def _validated_failure_count(result: object) -> int | None:
     return failed
 
 
-async def _bounded_cancel(task: asyncio.Task[Any]) -> None:
-    """Wait for a task, then cancel and bounded-wait again if it is stubborn.
+def _retrieve_background_error(task: asyncio.Task[Any]) -> None:
+    """Mark a fire-and-forget task's exception as retrieved.
 
-    ``asyncio.wait`` (not ``asyncio.timeout`` around ``await task``) is used so
-    a dependency that swallows ``CancelledError`` can never drag shutdown past
-    the bound.  The task keeps its owning reference for error retrieval.
+    The in-flight tick and the shared close task are not awaited by their
+    creator in every path; without this the event loop would log "Task
+    exception was never retrieved" while the state transition (if any) was
+    already recorded.
     """
 
-    if task.done():
+    with suppress(asyncio.CancelledError, Exception):
+        task.exception()
+
+
+async def bounded_cancel_tasks(
+    tasks: Iterable[asyncio.Task[Any]],
+    *,
+    budget_seconds: float,
+) -> None:
+    """Wait for the given tasks, then cancel and bounded-wait again.
+
+    This is the *single* bounded-cancellation mechanism: the in-flight recovery
+    tick, the maintenance rounds and (from the framework adapter) the startup
+    task all settle through it.  ``asyncio.wait`` (never ``asyncio.timeout``
+    around ``await task``) keeps the bound authoritative even when a dependency
+    swallows ``CancelledError``.  The caller's own task is never awaited or
+    cancelled, and each timeout budget stays the caller's own constant.
+    """
+
+    current = asyncio.current_task()
+    pending = {task for task in tasks if task is not current and not task.done()}
+    if not pending:
         return
     with suppress(asyncio.CancelledError, Exception):
-        await asyncio.wait({task}, timeout=CLOSE_CANCEL_TIMEOUT_SECONDS)
-    if task.done():
+        _done, pending = await asyncio.wait(pending, timeout=budget_seconds)
+    pending = {task for task in pending if not task.done()}
+    if not pending:
         return
-    task.cancel()
+    for task in pending:
+        task.cancel()
     with suppress(asyncio.CancelledError, Exception):
-        await asyncio.wait({task}, timeout=CLOSE_CANCEL_TIMEOUT_SECONDS)
+        await asyncio.wait(pending, timeout=budget_seconds)
+
+
+# ---------------------------------------------------------------------------
+# Process-level dependency adapters (resolved at call time, never at import)
+# ---------------------------------------------------------------------------
+
+
+class _DeferredConfigResource:
+    """Deferred roulette config resource for the fail-closed bootstrap path.
+
+    Every read fails closed until the periodic scan acquires the real manager; a
+    successful acquisition is cached and later reads delegate to the real
+    manager, so the runtime's live ``roulette_enabled`` read stays authoritative
+    (this port never fabricates a switch value).
+    """
+
+    __slots__ = ("_lock", "_manager")
+
+    def __init__(self) -> None:
+        self._manager: ConfigManager | None = None
+        self._lock = asyncio.Lock()
+
+    async def initialize_async(self) -> object:
+        """Acquire (once) and initialize the real config resource."""
+
+        manager = self._manager
+        if manager is None:
+            async with self._lock:
+                if self._manager is None:
+                    self._manager = acquire_roulette_config_manager()
+                manager = self._manager
+        return await manager.initialize_async()
+
+    def get(self) -> object:
+        """Fail closed until the dependency has really been acquired."""
+
+        manager = self._manager
+        if manager is None:
+            message = "komari_roulette 配置依赖尚未就绪"
+            raise RuntimeError(message)
+        return manager.get()
+
+    async def get_async(self) -> object:
+        """Fail closed until the dependency has really been acquired."""
+
+        manager = self._manager
+        if manager is None:
+            message = "komari_roulette 配置依赖尚未就绪"
+            raise RuntimeError(message)
+        return await manager.get_async()
+
+
+def acquire_roulette_config_manager() -> ConfigManager:
+    """Obtain the roulette config resource from the top-level registry.
+
+    Never constructs ``ConfigManager`` directly (ADR-0006 boundary): the
+    registry is the single owner of the config resource.
+    """
+
+    from komari_bot.plugins import config_manager as config_manager_plugin
+
+    return config_manager_plugin.get_config_manager(
+        "komari_roulette", DynamicConfigSchema
+    )
+
+
+def shared_session_factory() -> SessionFactory:
+    """Resolve the shared ORM session factory at call time.
+
+    ``nonebot_plugin_orm`` must not be imported at module import: its plugin
+    entry reads the driver / plugin config, which raises before ``nonebot.init``.
+    """
+
+    from nonebot_plugin_orm import get_session
+
+    return get_session
+
+
+async def _orm_reachable() -> bool:
+    """Execute one real read on the shared ORM so "importable" is not readiness."""
+
+    try:
+        async with shared_session_factory()() as session:
+            value = await session.scalar(text("SELECT 1"))
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return False
+    return value == 1
+
+
+async def _dependencies_ready() -> bool:
+    """Recheck the real dependency barrier (ORM + binding + admission).
+
+    ``character_binding`` / ``group_admission`` are resolved as *module*
+    attributes at call time (never bound at import), so the live public
+    ``is_ready`` seams are observed.  Any failure is fail-closed.
+    """
+
+    if not await _orm_reachable():
+        return False
+    try:
+        binding = character_binding.get_binding_manager()
+        if not bool(getattr(binding, "is_ready", False)):
+            return False
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return False
+    try:
+        state = group_admission.get_runtime_state()
+        if not bool(getattr(state, "is_ready", False)):
+            return False
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return False
+    return True
+
+
+def _dynamic_config(
+    config_port: ConfigManager | _DeferredConfigResource,
+) -> DynamicConfigSchema:
+    """Read the current validated snapshot, failing closed on any other shape."""
+
+    snapshot = config_port.get()
+    if not isinstance(snapshot, DynamicConfigSchema):
+        message = "komari_roulette 配置快照不可用"
+        raise TypeError(message)
+    return snapshot
+
+
+def _snapshot_provider(
+    config_port: ConfigManager | _DeferredConfigResource,
+) -> CopyPoolSnapshot:
+    """Compile the *live* copy pool snapshot on every projection."""
+
+    config = _dynamic_config(config_port)
+    return compile_copy_pool(config.action_copy_pool, config.final_copy_pool)
+
+
+def _item_weights_provider(
+    config_port: ConfigManager | _DeferredConfigResource,
+) -> Mapping[ItemType, int]:
+    """Read the *live* item weights (frozen by the domain on ``waiting -> active``)."""
+
+    return _dynamic_config(config_port).item_weights()
+
+
+class _CopyPoolRandom:
+    """Isolated random source for copy-pool choices.
+
+    Copy randomness must never consume (or be consumed by) the domain random
+    source, so the projector owns its own ``random.Random`` instance.
+    """
+
+    __slots__ = ("_random",)
+
+    def __init__(self) -> None:
+        self._random = random.Random()
+
+    def choice(self, options: Sequence[str]) -> str:
+        return self._random.choice(options)
+
+
+async def _canonical_group_admission(app_id: str, group_openid: str) -> bool:
+    """Resolve the canonical numeric group, then consult the real admission.
+
+    Maintenance never gates on the business ``roulette_enabled`` switch: it must
+    keep advancing while business is disabled.  An unresolvable / malformed
+    canonical group fails closed.
+    """
+
+    numeric_group = await _resolve_canonical_group(app_id, group_openid)
+    if numeric_group is None:
+        return False
+    outcome = group_admission.adjudicate(
+        [numeric_group], intent=AdmissionIntent.BUSINESS
+    )
+    return outcome.qualification is AdmissionQualification.BUSINESS
+
+
+async def _resolve_canonical_group(app_id: str, group_openid: str) -> int | None:
+    """Read the canonical numeric group from the real binding transaction."""
+
+    async with shared_session_factory()() as session:
+        group = await BindingTransaction(session).resolve_group(
+            app_id=app_id,
+            group_openid=group_openid,
+            lock=False,
+        )
+    if group is None:
+        return None
+    try:
+        value = int(group.group_id)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+class _MaintenanceAdmission:
+    """The maintenance worker's admission gate, attribute-fault aware.
+
+    It resolves the canonical numeric group and consults the real admission; an
+    unreadable admission dependency is fail-closed *and* recorded, so the owner
+    snapshot shows ``admission_unavailable`` instead of a silent skip.  The
+    owning runtime is late-bound because the worker and its owner reference each
+    other in a single construction step.
+    """
+
+    __slots__ = ("_owner",)
+
+    def __init__(self) -> None:
+        self._owner: RouletteRuntime | None = None
+
+    def bind(self, owner: RouletteRuntime) -> None:
+        self._owner = owner
+
+    async def __call__(self, app_id: str, group_openid: str) -> bool:
+        try:
+            return await _canonical_group_admission(app_id, group_openid)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            owner = self._owner
+            if owner is not None:
+                owner.note_fault(ADMISSION_UNAVAILABLE_REASON)
+            logger.warning(
+                "[Roulette] 维护扫描的群准入不可用，故障关闭: error_type={}",
+                type(error).__name__,
+            )
+            return False
+
+
+def _always_current() -> bool:
+    """Default assembly guard: no shutdown has raced this assembly."""
+
+    return True
+
+
+def _abort_if_stale(still_current: Callable[[], bool]) -> None:
+    if not still_current():
+        raise RouletteStartupAbortedError
+
+
+# ---------------------------------------------------------------------------
+# The runtime owner
+# ---------------------------------------------------------------------------
 
 
 class RouletteRuntime:
-    """Own the roulette lifecycle and per-call admission authority."""
+    """Own the roulette lifecycle, workers, health counters and observation.
+
+    The interface stays deliberately small: :meth:`create`/:meth:`start` own the
+    assembly, :meth:`accepting` / :meth:`get_state` / :meth:`get_observation`
+    are the read side, :meth:`run_scan_tick` / :meth:`run_cleanup` are the only
+    worker drivers, and :meth:`close` is the bounded shutdown.
+    """
 
     def __init__(
         self,
         *,
-        config_manager: ConfigPort,
-        recovery: RecoveryPort,
-        admission: AdmissionPort,
+        config_manager: ConfigManager | _DeferredConfigResource,
+        maintenance: RouletteMaintenance,
+        session_factory: SessionFactory | None,
     ) -> None:
         self._config_manager = config_manager
-        self._recovery = recovery
-        self._admission = admission
+        self._maintenance = maintenance
+        self._session_factory = session_factory
         self._status = RouletteRuntimeStatus.FAILED
         self._reason_code: str | None = NOT_READY_REASON
         self._recovery_completed = False
@@ -206,26 +667,163 @@ class RouletteRuntime:
         self._start_done = False
         self._tick_task: asyncio.Task[Any] | None = None
         self._close_task: asyncio.Task[None] | None = None
-        self._recovery_close_task: asyncio.Task[None] | None = None
         self._start_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
+        # --- observation state (owned here; there is no process-global holder)
+        self._pending_receipts: int | None = None
+        self._latest_scan: dict[str, int] | None = None
+        self._latest_cleanup: dict[str, int | bool] | None = None
+        self._fault_counts: dict[str, int] = {}
+
+    # ------------------------------------------------------------------
+    # Assembly
+    # ------------------------------------------------------------------
+
+    @classmethod
+    async def create(
+        cls,
+        *,
+        still_current: Callable[[], bool] = _always_current,
+    ) -> RouletteApplication:
+        """Assemble the real graph in dependency order.
+
+        The barrier is pinned to shared ORM read -> config acquisition +
+        ``initialize_async`` -> binding/admission readiness -> service +
+        maintenance worker -> one successful recovery tick.  An unavailable
+        shared ORM or config dependency installs the fail-closed bootstrap graph
+        (every read fails closed until the periodic scan acquires the real
+        manager); a not-ready binding/admission dependency installs the degraded
+        graph (real config, no first tick, no business authority).  Neither
+        variant installs QQ dispatch or claims success.
+
+        ``still_current`` is the framework adapter's race guard: a shutdown that
+        completed while this assembly was awaiting must never let a late graph
+        be installed, so the abort is raised *before* anything is handed back.
+        """
+
+        session_factory = shared_session_factory()
+        if not await _orm_reachable():
+            logger.error("[Roulette] 共享 ORM 尚不可读，故障关闭并等待周期恢复")
+            return cls._bootstrap_application(
+                session_factory, STORAGE_UNAVAILABLE_REASON, still_current
+            )
+        try:
+            config_port = acquire_roulette_config_manager()
+            await config_port.initialize_async()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.error(
+                "[Roulette] 配置依赖获取失败，故障关闭并等待周期恢复: error_type={}",
+                type(error).__name__,
+            )
+            return cls._bootstrap_application(
+                session_factory, CONFIG_UNAVAILABLE_REASON, still_current
+            )
+        _abort_if_stale(still_current)
+        if not await _dependencies_ready():
+            logger.error("[Roulette] 依赖尚未就绪，故障关闭并等待周期恢复")
+            return cls._degraded_application(
+                config_port, session_factory, still_current
+            )
+        _abort_if_stale(still_current)
+        app = cls._build_application(
+            config_port,
+            session_factory,
+            state=RouletteApplicationState.STARTED,
+        )
+        await app.runtime.start()
+        if still_current():
+            return app
+        with suppress(Exception):
+            await app.runtime.close()
+        raise RouletteStartupAbortedError
+
+    @classmethod
+    def _build_application(
+        cls,
+        config_port: ConfigManager | _DeferredConfigResource,
+        session_factory: SessionFactory,
+        *,
+        state: RouletteApplicationState,
+    ) -> RouletteApplication:
+        """Build one graph around an already-resolved config resource."""
+
+        admission = _MaintenanceAdmission()
+        service = RouletteCommandService(
+            session_factory=session_factory,
+            reply_projector=build_live_reply_projector(
+                snapshot_provider=lambda: _snapshot_provider(config_port),
+                random_source=_CopyPoolRandom(),
+            ),
+            item_weights_provider=lambda: _item_weights_provider(config_port),
+        )
+        maintenance = RouletteMaintenance(
+            session_factory=session_factory,
+            service=service,
+            admission=admission,
+        )
+        runtime = cls(
+            config_manager=config_port,
+            maintenance=maintenance,
+            session_factory=session_factory,
+        )
+        admission.bind(runtime)
+        return RouletteApplication(
+            runtime=runtime,
+            service=service,
+            maintenance=maintenance,
+            config_manager=config_port,
+            state=state,
+        )
+
+    @classmethod
+    def _bootstrap_application(
+        cls,
+        session_factory: SessionFactory,
+        reason_code: str,
+        still_current: Callable[[], bool],
+    ) -> RouletteApplication:
+        lazy = _DeferredConfigResource()
+        app = cls._build_application(
+            lazy, session_factory, state=RouletteApplicationState.BOOTSTRAP
+        )
+        _abort_if_stale(still_current)
+        app.runtime._record_dependency_fault(reason_code)
+        return app
+
+    @classmethod
+    def _degraded_application(
+        cls,
+        config_port: ConfigManager | _DeferredConfigResource,
+        session_factory: SessionFactory,
+        still_current: Callable[[], bool],
+    ) -> RouletteApplication:
+        app = cls._build_application(
+            config_port,
+            session_factory,
+            state=RouletteApplicationState.DEGRADED,
+        )
+        _abort_if_stale(still_current)
+        app.runtime._record_dependency_fault(ADMISSION_UNAVAILABLE_REASON)
+        return app
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
-        """Read config once, await one recovery tick, publish the lifecycle.
+        """Read config once, await the first recovery tick, publish the lifecycle.
 
         A config read that is unavailable or malformed is recorded as
-        ``FAILED`` / ``config_unavailable`` (never a silent fallback) and no
-        tick is dispatched.  A valid config releases the startup barrier and
+        ``FAILED`` / ``config_unavailable`` (never a silent fallback) and no tick
+        is dispatched.  A valid config releases the startup barrier and
         dispatches the single-flight recovery tick; ``start`` does not return
-        until that tick has settled, so ``await start()`` means "startup
-        recovery has really run", not "a tick was scheduled".  A failing tick
-        is recorded as ``failed`` without raising, and ``CancelledError`` is a
-        real cancellation and propagates.  Overlapping calls share this one
-        pass; a later call is idempotent.
+        until that tick has settled, so ``await start()`` means "startup recovery
+        has really run", not "a tick was scheduled".  A failing tick is recorded
+        as ``failed`` without raising, and ``CancelledError`` is a real
+        cancellation and propagates.  Overlapping calls share this one pass; a
+        later call is idempotent.
         """
 
         async with self._start_lock:
@@ -237,6 +835,7 @@ class RouletteRuntime:
                 raise
             except Exception:
                 self._set_failed(CONFIG_UNAVAILABLE_REASON)
+                self._note_fault_reason(CONFIG_UNAVAILABLE_REASON)
                 self._start_done = True
                 return
             if self._closed:
@@ -245,10 +844,11 @@ class RouletteRuntime:
             enabled = _snapshot_roulette_enabled(snapshot)
             if enabled is None:
                 self._set_failed(CONFIG_UNAVAILABLE_REASON)
+                self._note_fault_reason(CONFIG_UNAVAILABLE_REASON)
                 self._start_done = True
                 return
             self._roulette_enabled = enabled
-            task = self._ensure_tick_task()
+            task = self._ensure_tick_task(fault_reason=RECOVERY_FAILED_REASON)
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
@@ -264,7 +864,7 @@ class RouletteRuntime:
         """Revoke authority *synchronously* at the very start of a shutdown.
 
         A shutdown must reject an already-installed gate immediately, not only
-        after the slower maintenance drain releases the lock.  Setting the
+        after the slower maintenance drain releases the group lock.  Setting the
         closed flag here (before any ``await``) makes ``accepting`` false for
         every holder of the old gate; :meth:`close` still performs the bounded
         drain afterwards.  This is deliberately irreversible: only a real
@@ -281,7 +881,7 @@ class RouletteRuntime:
 
         Unlike :meth:`freeze`, this is reversible: the runtime stays failed for
         business but a later clean recovery tick may publish ``READY`` again.
-        It exists for the scheduled-recovery path, where a dependency
+        It exists for the periodic-scan path, where a dependency
         (ORM/config/binding/admission) that was healthy at startup turns
         unavailable later; merely returning would leave a stale ``READY``
         published and keep the gates accepting.  An unknown reason collapses to
@@ -295,7 +895,7 @@ class RouletteRuntime:
         )
 
     async def close(self) -> None:
-        """Block new dispatch immediately, then bounded-cancel the in-flight work.
+        """Block new dispatch immediately, then bounded-drain the in-flight work.
 
         The closed flag is set *before* any wait, so a task holding the runtime
         lock can never deadlock shutdown and a late tick result can no longer
@@ -349,6 +949,10 @@ class RouletteRuntime:
             roulette_enabled=self._roulette_enabled,
         )
 
+    # ------------------------------------------------------------------
+    # Worker drivers
+    # ------------------------------------------------------------------
+
     async def run_recovery_tick(self) -> RouletteRuntimeState:
         """Join (or start) the single-flight recovery tick and report state.
 
@@ -363,60 +967,132 @@ class RouletteRuntime:
             return self.get_state()
         if self._refresh_safe_state() is None:
             return self.get_state()
-        task = self._ensure_tick_task()
-        await asyncio.shield(task)
+        await self._dispatch_tick(fault_reason=RECOVERY_FAILED_REASON)
         return self.get_state()
 
-    def authorize(  # noqa: PLR0911 - one guard per closed-set decision
-        self,
-        *,
-        scope: str,
-        group_ids: Sequence[int],
-    ) -> RouletteAuthority:
-        """Adjudicate *this* call's scope/group ids; never a global event.
+    async def run_scan_tick(self) -> bool:
+        """Periodic entry: re-acquire dependencies, then one bounded scan.
 
-        The admission port is queried with the group ids of this call only, so
-        two concurrent groups can never borrow each other's decision.
+        Returns whether the dependency barrier was ready (so the framework
+        adapter may install the QQ runtime).  The dependency probe order is
+        pinned to shared ORM -> config -> binding/admission, and every not-ready
+        branch *revokes* business authority (recoverably) instead of returning
+        with a stale ``READY``; the runtime is published ``READY`` again only by
+        a real successful tick.
+
+        A scan failure is aggregated under ``scan_failed`` and never escapes to
+        APScheduler unseen - which is exactly the difference between a periodic
+        scan failure and the startup/initial recovery failure.
         """
 
         if self._closed:
-            return RouletteAuthority(
-                allowed=False, reason_code=NOT_READY_REASON, scope=scope
-            )
-        if scope not in _KNOWN_SCOPES:
-            return RouletteAuthority(
-                allowed=False, reason_code=POLICY_RESTRICTED_REASON, scope=scope
-            )
-        enabled = self._refresh_safe_state()
-        if enabled is None:
-            return RouletteAuthority(
-                allowed=False, reason_code=CONFIG_UNAVAILABLE_REASON, scope=scope
-            )
-        if self._status is RouletteRuntimeStatus.FAILED or not self._recovery_completed:
-            return RouletteAuthority(
-                allowed=False, reason_code=NOT_READY_REASON, scope=scope
-            )
-        if not enabled:
-            return RouletteAuthority(
-                allowed=False, reason_code=PLUGIN_DISABLED_REASON, scope=scope
-            )
+            return False
+        if not await self._ensure_dependencies():
+            return False
         try:
-            outcome = self._admission(
-                list(group_ids),
-                intent=AdmissionIntent.BUSINESS,
+            await self._dispatch_tick(fault_reason=SCAN_FAILED_REASON)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            # The guarded tick already recorded ``recovery_failed`` (runtime
+            # reason) and ``scan_failed`` (fault); this boundary only keeps the
+            # exception out of the scheduler.
+            logger.warning(
+                "[Roulette] 周期恢复扫描失败，故障已记录: error_type={}",
+                type(error).__name__,
             )
+        return not self._closed
+
+    async def run_cleanup(self) -> CleanupResult | None:
+        """Periodic entry: drain the retention backlog and record safe counters.
+
+        A cleanup failure is aggregated under ``cleanup_failed`` instead of
+        propagating out of the cron callback, and the recorded counters stay
+        from the last successful run.
+        """
+
+        if self._closed:
+            return None
+        try:
+            result = await self._maintenance.drain_cleanup()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self._note_fault_reason(CLEANUP_FAILED_REASON)
+            logger.warning(
+                "[Roulette] 周期保留清理失败，故障已记录: error_type={}",
+                type(error).__name__,
+            )
+            return None
+        self._note_cleanup(result)
+        await self._refresh_pending_safely()
+        return result
+
+    async def refresh_pending(self) -> int:
+        """Count receipts still awaiting confirmation; never claims or retries.
+
+        A store failure keeps ``pending_receipts`` at ``None`` (unknown) and
+        aggregates the fault under :data:`PENDING_UNAVAILABLE` before re-raising.
+        It is deliberately *not* routed through the generic
+        ``RuntimeError -> recovery_failed`` map, so a failed observation read can
+        never masquerade as a recovery failure.
+        """
+
+        if self._session_factory is None:
+            self._pending_receipts = None
+            self._note_fault_reason(PENDING_UNAVAILABLE)
+            raise PendingRefreshUnavailableError
+        try:
+            async with self._session_factory() as session:
+                value = await session.scalar(text(_PENDING_RECEIPTS_SQL))
         except Exception:
-            return RouletteAuthority(
-                allowed=False,
-                reason_code=ADMISSION_UNAVAILABLE_REASON,
-                scope=scope,
-            )
-        if _qualifies_for_business(outcome):
-            return RouletteAuthority(
-                allowed=True, reason_code=POLICY_ADMITTED_REASON, scope=scope
-            )
-        return RouletteAuthority(
-            allowed=False, reason_code=POLICY_RESTRICTED_REASON, scope=scope
+            self._pending_receipts = None
+            self._note_fault_reason(PENDING_UNAVAILABLE)
+            raise
+        self._pending_receipts = _safe_count(value)
+        return self._pending_receipts
+
+    # ------------------------------------------------------------------
+    # Observation
+    # ------------------------------------------------------------------
+
+    def note_fault(self, fault: str | BaseException) -> None:
+        """Aggregate one fault under its fixed closed reason code.
+
+        A ``str`` is treated as an already classified reason code; a
+        ``BaseException`` is reduced through :func:`safe_fault_projection`, so
+        its message, arguments and traceback can never reach the observation.
+        """
+
+        if isinstance(fault, BaseException):
+            self._note_fault_reason(safe_fault_projection(fault)["reason_code"])
+            return
+        self._note_fault_reason(fault)
+
+    def get_observation(self) -> RouletteObservation:
+        """Refresh the live state, then return the fixed-key observation."""
+
+        self._refresh_safe_state()
+        return self.snapshot()
+
+    def snapshot(self) -> RouletteObservation:
+        """Freeze the current counters into an immutable observation.
+
+        The nested counter dicts are copied so mutating a snapshot can never
+        rewrite the accumulated state.
+        """
+
+        return RouletteObservation(
+            runtime_status=_normalize_runtime_status(self._status),
+            runtime_reason=_normalize_runtime_reason(self._reason_code),
+            latest_scan=(
+                None if self._latest_scan is None else dict(self._latest_scan)
+            ),
+            latest_cleanup=(
+                None if self._latest_cleanup is None else dict(self._latest_cleanup)
+            ),
+            pending_receipts=self._pending_receipts,
+            fault_counts=tuple(sorted(self._fault_counts.items())),
         )
 
     # ------------------------------------------------------------------
@@ -424,45 +1100,115 @@ class RouletteRuntime:
     # ------------------------------------------------------------------
 
     async def _close_impl(self) -> None:
-        """Cancel the in-flight tick, then bounded-close the recovery port."""
+        """Mark the worker stopped, then bounded-drain rounds and the in-flight tick.
 
-        task = self._tick_task
-        self._tick_task = None
-        if task is not None:
-            await _bounded_cancel(task)
-        await self._close_recovery_bounded()
-
-    async def _close_recovery_bounded(self) -> None:
-        """Bound the recovery port's ``close`` even if it swallows cancellation."""
+        The maintenance rounds are drained *before* the tick so a round blocked
+        on the group advisory lock observes the stop flag when the lock is handed
+        over, and a round that cannot settle inside its own budget is cancelled
+        instead of deleting after shutdown returned.
+        """
 
         try:
-            close_coro = self._recovery.close()
-        except Exception:
-            return
-        task = asyncio.ensure_future(close_coro)
-        task.add_done_callback(_retrieve_background_error)
-        self._recovery_close_task = task
-        await _bounded_cancel(task)
+            self._maintenance.mark_stopped()
+            await bounded_cancel_tasks(
+                self._maintenance.in_flight_rounds(),
+                budget_seconds=maintenance_module.CLOSE_ROUND_TIMEOUT_SECONDS,
+            )
+            task = self._tick_task
+            self._tick_task = None
+            if task is not None:
+                await bounded_cancel_tasks(
+                    {task}, budget_seconds=CLOSE_CANCEL_TIMEOUT_SECONDS
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self._note_fault_reason(RUNTIME_FAILED_REASON)
+            logger.warning(
+                "[Roulette] 运行时关闭失败: error_type={}",
+                type(error).__name__,
+            )
 
-    def _ensure_tick_task(self) -> asyncio.Task[Any]:
-        """Return the in-flight tick, or dispatch exactly one new tick."""
+    async def _ensure_dependencies(self) -> bool:
+        """Recheck the interval-path dependency barrier; revoke on not-ready."""
+
+        if self._closed:
+            return False
+        config_port = self._config_manager
+        if isinstance(config_port, _DeferredConfigResource):
+            if not await _orm_reachable():
+                logger.warning("[Roulette] 共享 ORM 尚不可读，故障关闭")
+                self._record_dependency_fault(STORAGE_UNAVAILABLE_REASON)
+                return False
+            try:
+                await config_port.initialize_async()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.warning(
+                    "[Roulette] 配置依赖仍未恢复，保持故障关闭: error_type={}",
+                    type(error).__name__,
+                )
+                self._record_dependency_fault(CONFIG_UNAVAILABLE_REASON)
+                return False
+        if not await _dependencies_ready():
+            # A not-ready binding/admission dependency must never be mistaken for
+            # a clean empty scan: revoke business authority instead of leaving a
+            # stale ``READY`` published.  This is not gated by the business
+            # ``roulette_enabled`` switch.
+            logger.warning("[Roulette] 依赖尚未就绪，故障关闭")
+            self._record_dependency_fault(ADMISSION_UNAVAILABLE_REASON)
+            return False
+        return not self._closed
+
+    def _record_dependency_fault(self, reason_code: str) -> None:
+        """Revoke business authority *and* aggregate the dependency fault."""
+
+        self.mark_unavailable(reason_code)
+        self._note_fault_reason(reason_code)
+
+    def _ensure_tick_task(self, *, fault_reason: str) -> asyncio.Task[Any]:
+        """Return the in-flight tick, or dispatch exactly one new tick.
+
+        ``fault_reason`` is the caller's classification of a failing tick
+        (``recovery_failed`` for startup / an explicit tick, ``scan_failed`` for
+        the periodic scan); it is attached to the single task so a joined caller
+        can never re-label one failure with two codes.
+        """
 
         task = self._tick_task
         if task is None or task.done():
-            task = asyncio.ensure_future(self._run_tick_guarded())
+            task = asyncio.ensure_future(self._run_tick_guarded(fault_reason))
             self._tick_task = task
             task.add_done_callback(_retrieve_background_error)
         return task
 
-    async def _run_tick_guarded(self) -> object:
+    async def _dispatch_tick(self, *, fault_reason: str) -> object:
+        """Await the single-flight tick, shielding it from caller cancellation."""
+
+        task = self._ensure_tick_task(fault_reason=fault_reason)
+        return await asyncio.shield(task)
+
+    async def _run_tick_guarded(self, fault_reason: str) -> object:
+        """Run one recovery page, record its safe counters, classify failures."""
+
         try:
-            result = await self._recovery.run_recovery_tick()
+            result = await self._maintenance.advance_due()
         except asyncio.CancelledError:
             raise
         except Exception:
             if not self._closed:
                 self._set_failed(RECOVERY_FAILED_REASON)
+                self._note_fault_reason(fault_reason)
             raise
+        self._note_scan(result)
+        if not self._closed:
+            # Read-only ground truth *after* the real scan ran; never a
+            # claim/resend.
+            await self._refresh_pending_safely()
+        if not self._closed and _validated_failure_count(result) != 0:
+            # ``failed > 0`` and a malformed result are both "not a clean scan".
+            self._note_fault_reason(fault_reason)
         self._apply_tick_result(result)
         return result
 
@@ -478,11 +1224,30 @@ class RouletteRuntime:
         enabled = self._try_read_roulette_enabled()
         if enabled is None:
             self._roulette_enabled = False
-            self._set_failed(CONFIG_UNAVAILABLE_REASON)
+            self._record_live_config_failure()
             return
         self._roulette_enabled = enabled
         self._recovery_completed = True
         self._publish_lifecycle()
+
+    async def _refresh_pending_safely(self) -> None:
+        """Refresh the read-only pending count without failing the whole tick.
+
+        ``refresh_pending`` already keeps ``pending_receipts`` at ``None`` and
+        aggregates ``pending_unavailable`` before raising; this boundary only
+        stops that observation fault from being mistaken for a recovery failure.
+        A cancellation is a cancellation.
+        """
+
+        try:
+            await self.refresh_pending()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning(
+                "[Roulette] 待确认观测读取失败，保持未知: error_type={}",
+                type(error).__name__,
+            )
 
     def _publish_lifecycle(self) -> None:
         if self._closed:
@@ -495,11 +1260,12 @@ class RouletteRuntime:
             self._reason_code = PLUGIN_DISABLED_REASON
 
     def _refresh_safe_state(self) -> bool | None:
-        """Apply a live read, downgrading on failure and **never** upgrading.
+        """Apply a live read without ever clearing a recorded failure.
 
-        A readable config alone never clears a recorded failure: only a clean
-        recovery tick does that.  Returns the live ``roulette_enabled`` or ``None``
-        when the config cannot be trusted.
+        A live ``roulette_enabled`` flip re-publishes ``READY`` <-> ``DISABLED``
+        immediately, but a readable config alone never clears a recorded failure:
+        only a clean recovery tick does that.  Returns the live
+        ``roulette_enabled`` or ``None`` when the config cannot be trusted.
         """
 
         if self._closed:
@@ -507,10 +1273,30 @@ class RouletteRuntime:
         enabled = self._try_read_roulette_enabled()
         if enabled is None:
             self._roulette_enabled = False
-            self._set_failed(CONFIG_UNAVAILABLE_REASON)
+            self._record_live_config_failure()
             return None
         self._roulette_enabled = enabled
+        if self._status is not RouletteRuntimeStatus.FAILED:
+            # A live switch flip downgrades READY <-> DISABLED immediately; a
+            # recorded failure is still only cleared by a clean recovery tick.
+            self._publish_lifecycle()
         return enabled
+
+    def _record_live_config_failure(self) -> None:
+        """Downgrade to ``config_unavailable`` *and* aggregate the fault once.
+
+        The aggregation is edge-triggered, so an outage that spans many live
+        reads is one record instead of one record per message.  An earlier cause
+        (bootstrap storage/config, a failed recovery) stays the published reason:
+        a later unreadable read must not mask the failure that actually happened
+        first.
+        """
+
+        if self._status is RouletteRuntimeStatus.FAILED:
+            self._recovery_completed = False
+            return
+        self._set_failed(CONFIG_UNAVAILABLE_REASON)
+        self._note_fault_reason(CONFIG_UNAVAILABLE_REASON)
 
     def _set_failed(self, reason: str) -> None:
         self._status = RouletteRuntimeStatus.FAILED
@@ -520,7 +1306,7 @@ class RouletteRuntime:
     def _try_read_roulette_enabled(self) -> bool | None:
         """Read the live ``roulette_enabled`` flag; ``None`` means untrustworthy.
 
-        The real ``ConfigManager.get`` and the test double both expose this
+        The real ``ConfigManager`` and the test double both expose this
         synchronous read.  Only an actual ``bool`` is accepted; a missing or
         malformed field fails closed rather than being coerced.
         """
@@ -531,16 +1317,57 @@ class RouletteRuntime:
             return None
         return _snapshot_roulette_enabled(snapshot)
 
+    def _note_scan(self, result: object) -> None:
+        """Record the *safe* counters of one recovery scan.
 
-def _qualifies_for_business(outcome: object) -> bool:
-    qualification = getattr(outcome, "qualification", None)
-    return qualification is AdmissionQualification.BUSINESS
+        The scan cursor deliberately does not appear here: it is an internal
+        pagination token and must never flow into a log line or the observation.
+        """
+
+        self._latest_scan = {
+            "scanned": _safe_count(getattr(result, "scanned", None)),
+            "advanced": _safe_count(getattr(result, "advanced", None)),
+            "skipped_restricted": _safe_count(
+                getattr(result, "skipped_restricted", None)
+            ),
+            "failed": _safe_count(getattr(result, "failed", None)),
+        }
+
+    def _note_cleanup(self, result: CleanupResult) -> None:
+        """Record the *safe* counters of one retention cleanup."""
+
+        self._latest_cleanup = {
+            "receipts_deleted": _safe_count(getattr(result, "receipts_deleted", None)),
+            "games_deleted": _safe_count(getattr(result, "games_deleted", None)),
+            "results_deleted": _safe_count(
+                getattr(result, "results_deleted", None)
+            ),
+            "more_pending": bool(getattr(result, "more_pending", False)),
+        }
+
+    def _note_fault_reason(self, reason: str) -> None:
+        """Aggregate one fault under an explicit, already-closed reason code."""
+
+        code = reason if reason in FAULT_REASON_CODES else UNEXPECTED_FAULT_REASON
+        self._fault_counts[code] = self._fault_counts.get(code, 0) + 1
 
 
 __all__ = [
+    "FAULT_REASON_CODES",
+    "OBSERVATION_REASON_CODES",
+    "PENDING_UNAVAILABLE",
     "RUNTIME_REASON_CODES",
-    "RouletteAuthority",
+    "RUNTIME_STATUS_VALUES",
+    "UNEXPECTED_FAULT_REASON",
+    "UNKNOWN_RUNTIME_REASON",
+    "PendingRefreshUnavailableError",
+    "RouletteApplication",
+    "RouletteApplicationState",
+    "RouletteObservation",
     "RouletteRuntime",
     "RouletteRuntimeState",
     "RouletteRuntimeStatus",
+    "RouletteStartupAbortedError",
+    "bounded_cancel_tasks",
+    "safe_fault_projection",
 ]
