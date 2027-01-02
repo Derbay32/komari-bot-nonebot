@@ -40,9 +40,21 @@ assert get_plugin("group_history_summary") is not None
 assert get_plugin("character_binding") is not None
 assert {p.name for p in get_loaded_plugins()} >= {"group_history_summary", "character_binding"}
 
-from komari_bot.plugins.group_history_summary import history_tools
+import inspect
 
-assert history_tools.character_binding.__name__ == "komari_bot.plugins.character_binding"
+import komari_bot.plugins.group_history_summary as summary_pkg
+from komari_bot.plugins.group_history_summary import execution_service, history_tools
+
+# TSK-257: the history tools no longer import the binding plugin at module import
+# time; the group-scoped resolver is injected by the executor instead.
+assert not hasattr(history_tools, "character_binding")
+window_params = inspect.signature(history_tools.fetch_history_window).parameters
+assert "name_resolver" in window_params
+assert window_params["name_resolver"].default is inspect.Parameter.empty
+
+# The plugin's formal top-level surface exposes the deep executor module identity.
+assert {"GroupSummaryExecutor", "execute_group_summary"} <= set(summary_pkg.__all__)
+assert summary_pkg.GroupSummaryExecutor is execution_service.GroupSummaryExecutor
 print("summary-plugin-load-order-ok")
 """
 

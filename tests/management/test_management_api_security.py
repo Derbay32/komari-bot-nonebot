@@ -217,6 +217,34 @@ def test_permission_implication_uses_explicit_table_only() -> None:
     ).has_permission("unknown:read")
 
 
+def test_retired_memory_permission_implication_is_gone() -> None:
+    """已退役的记忆库读写蕴含项不得残留（TSK-264）。
+
+    ``memory:read`` 曾蕴含 ``memory:write``，但记忆管理路由早已退役；保留该
+    映射会让权限白名单保留已失效的能力。现存八条蕴含关系仍逐条成立。
+    """
+    assert not ManagementPrincipal(
+        operator_id="legacy-memory-writer",
+        permissions=frozenset({"memory:write"}),
+    ).has_permission("memory:read")
+
+    live_implications = {
+        "announce:read": "announce:send",
+        "character_binding:read": "character_binding:manage",
+        "config:read": "config:write",
+        "help:read": "help:write",
+        "knowledge:read": "knowledge:write",
+        "prompt:read": "prompt:write",
+        "roulette:read": "roulette:manage",
+        "user_ban:read": "user_ban:write",
+    }
+    for read_permission, write_permission in live_implications.items():
+        assert ManagementPrincipal(
+            operator_id="implication-holder",
+            permissions=frozenset({write_permission}),
+        ).has_permission(read_permission), read_permission
+
+
 @pytest.mark.asyncio
 async def test_weak_management_token_is_rejected(app: App) -> None:
     async with app.test_server(

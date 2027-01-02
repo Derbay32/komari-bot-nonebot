@@ -137,6 +137,7 @@ async def test_debug_reply_command_owns_request_id_and_surfaces_safe_image_summa
             favorability_reason="安全",
             request_id=trace_id,
             image_failure_summary=summary,
+            admission_denied=False,
         )
 
     async def _fake_deliver(**kwargs: Any) -> None:

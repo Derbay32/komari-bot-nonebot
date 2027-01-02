@@ -33,6 +33,18 @@ def get_context_config() -> KomariContextConfigSchema:
     return cast("KomariContextConfigSchema", config_manager.get())
 
 
+async def set_error_notify_enabled(*, enabled: bool) -> bool:
+    """Persist the reply-failure SUPERUSER notification switch.
+
+    This is the context plugin's only write surface: callers outside this
+    plugin must not build their own ``config_manager`` registration for
+    ``komari_context`` (ADR-0006). Returns the stored value so callers never
+    have to guess what was actually persisted.
+    """
+    updated = await config_manager.update_field_async("error_notify_enabled", enabled)
+    return bool(getattr(updated, "error_notify_enabled", enabled))
+
+
 class PluginState:
     """Owned references for the single context Redis resource."""
 
@@ -121,4 +133,5 @@ __all__ = [
     "RecentContextStore",
     "get_context_config",
     "get_context_store",
+    "set_error_notify_enabled",
 ]

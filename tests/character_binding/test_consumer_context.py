@@ -167,17 +167,27 @@ def test_prompt_builder_passes_canonical_context_to_binding_lookup(
 async def test_summary_history_resolves_each_name_with_group_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    history_tools = importlib.import_module(
-        "komari_bot.plugins.group_history_summary.history_tools"
+    """总结执行器注入的群作用域名字解析器按群隔离身份。"""
+    from komari_bot.plugins.group_history_summary import GroupSummaryExecutor
+    from tests.group_admission.chat_admission_support import (
+        ScriptedAdjudicate,
+        install_scripted_adjudicate,
     )
+    from tests.group_history_summary.summary_executor_support import (
+        FakeSummaryLockManager,
+        ScriptedSummaryHost,
+        StubImageRenderer,
+        build_summary_config,
+    )
+
     binding = _StrictScopedBinding(
         {
             ("114514", "1047195267"): "群一角色",
             ("200000", "1047195267"): "群二角色",
         }
     )
-    monkeypatch.setattr(history_tools, "character_binding", binding)
-    monkeypatch.setattr(history_tools, "ensure_effect_admitted", lambda **_kwargs: None)
+    # 逐效果准入：按 ADR-0012 替换顶层 adjudicate，不新增私有 Fake 协议。
+    install_scripted_adjudicate(monkeypatch, ScriptedAdjudicate("admitted"))
 
     class _HistoryBot:
         async def call_api(self, _api: str, **_kwargs: object) -> object:
@@ -202,22 +212,27 @@ async def test_summary_history_resolves_each_name_with_group_scope(
                 ]
             }
 
-    bot = _HistoryBot()
-    first = await history_tools.fetch_history_window(
-        bot=cast("Any", bot),
-        group_id="114514",
-        count=2,
-        batch_size=2,
-    )
-    second = await history_tools.fetch_history_window(
-        bot=cast("Any", bot),
-        group_id="200000",
-        count=2,
-        batch_size=2,
-    )
+    resolved: list[set[str]] = []
+    for group_id in ("114514", "200000"):
+        executor = GroupSummaryExecutor(
+            host_getter=lambda: cast("Any", ScriptedSummaryHost(summary_text="总结正文")),
+            lock_manager=FakeSummaryLockManager(),
+            name_resolver=binding.get_character_name,
+            image_renderer=StubImageRenderer(),
+        )
+        result = await executor.execute(
+            bot=cast("Any", _HistoryBot()),
+            group_id=group_id,
+            bot_self_id="999",
+            user_request="总结最近消息",
+            config=build_summary_config(),
+            request_trace_id=f"binding-scope-{group_id}",
+            history_capability_confirmed=True,
+        )
+        assert result.selection is not None
+        resolved.append({message.nickname for message in result.selection.messages})
 
-    assert {message.nickname for message in first.messages} == {"群一角色"}
-    assert {message.nickname for message in second.messages} == {"群二角色"}
+    assert resolved == [{"群一角色"}, {"群二角色"}]
     assert ("114514", "1047195267", "平台昵称") in binding.lookup_calls
     assert ("200000", "1047195267", "平台昵称") in binding.lookup_calls
 

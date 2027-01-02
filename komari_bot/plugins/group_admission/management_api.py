@@ -43,15 +43,14 @@ from komari_bot.management.management_api import (
     ManagementPrincipal,
     ManagementTokenSource,
     create_bearer_auth_dependency,
-    ensure_management_cors,
 )
 from komari_bot.management.management_audit import (
-    ManagementAuditEvent,
     ManagementAuditRecorder,
     management_audit_span,
     require_management_change_reason,
     resolve_management_request_id,
 )
+from komari_bot.management.management_mounting import mount_management_router
 
 from . import runtime as _runtime_module
 from .policy import PolicyCompilationError, compile_policy
@@ -63,7 +62,7 @@ from .runtime import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
 
 _POLICY_PATH = "/api/v2/group-admission/policy"
@@ -97,12 +96,7 @@ _ERROR_STATUS: dict[str, tuple[int, bool]] = {
     "internal_error": (status.HTTP_500_INTERNAL_SERVER_ERROR, False),
 }
 
-_REGISTRATION_FLAG = "_komari_group_admission_api_registered"
-
-
-async def _noop_recorder(event: ManagementAuditEvent) -> None:
-    """审计 recorder 为 None 时使用的无操作 recorder。"""
-    del event
+_REGISTRATION_ID = "group-admission"
 
 
 def _policy_fingerprint(policy: Mapping[str, object]) -> str:
@@ -182,29 +176,13 @@ def _serialize_status(state: dict[str, object]) -> dict[str, object]:
     return result
 
 
-def register_group_admission_api(
-    app: FastAPI,
+def _create_group_admission_router(
     *,
-    api_token: ManagementTokenSource,
-    allowed_origins: Sequence[str],
-    audit_recorder: ManagementAuditRecorder | None = None,
-) -> None:
-    """装配群聊准入专属管理控制面（幂等）。
-
-    签名冻结为 ``(app, *, api_token, allowed_origins, audit_recorder=None)``。
-    重复调用只幂等挂载，不重复路由、不重复 CORS 中间件；``api_token`` 为凭据
-    源（凭据 dict 序列或工厂），``allowed_origins`` 为 CORS 白名单序列。
-    """
-    if getattr(app.state, _REGISTRATION_FLAG, False):
-        return
-
-    ensure_management_cors(app, list(allowed_origins))
-
-    read_auth = create_bearer_auth_dependency(api_token, required_permission="config:read")
-    write_auth = create_bearer_auth_dependency(
-        api_token, required_permission="config:write"
-    )
-
+    read_auth: Callable[..., Awaitable[ManagementPrincipal]],
+    write_auth: Callable[..., Awaitable[ManagementPrincipal]],
+    recorder: ManagementAuditRecorder,
+) -> APIRouter:
+    """构造群聊准入专属路由；审计记录器由挂载接缝解析后注入。"""
     router = APIRouter()
 
     @router.get(_POLICY_PATH, dependencies=[Depends(read_auth)])
@@ -285,7 +263,6 @@ def register_group_admission_api(
                 # 仍进入审计 span 交由控制面固定错误处理，绝不在此泄露非白名单 500。
                 pass
 
-        recorder = audit_recorder if audit_recorder is not None else _noop_recorder
         try:
             async with management_audit_span(
                 principal=principal,
@@ -365,5 +342,42 @@ def register_group_admission_api(
         rt = _runtime()
         return JSONResponse(content=_serialize_status(rt._project_status()))
 
-    app.include_router(router)
-    setattr(app.state, _REGISTRATION_FLAG, True)
+    return router
+
+
+def register_group_admission_api(
+    app: FastAPI,
+    *,
+    api_token: ManagementTokenSource,
+    allowed_origins: Sequence[str],
+    audit_recorder: ManagementAuditRecorder | None = None,
+) -> None:
+    """装配群聊准入专属管理控制面（幂等，经共享挂载接缝）。
+
+    签名冻结为 ``(app, *, api_token, allowed_origins, audit_recorder=None)``。
+    重复调用只幂等挂载，不重复路由、不重复 CORS 中间件；``api_token`` 为凭据
+    源（凭据 dict 序列或工厂），``allowed_origins`` 为 CORS 白名单序列。
+
+    ``audit_recorder`` 缺省时由 :func:`mount_management_router` 注入共享持久
+    化落盘记录器：策略变更审计绝不静默丢失（ADR-0012）。两个鉴权依赖与路由
+    器只在首次挂载时构造：重复注册零装配工作、零依赖创建。
+    """
+
+    def _factory(recorder: ManagementAuditRecorder) -> APIRouter:
+        return _create_group_admission_router(
+            read_auth=create_bearer_auth_dependency(
+                api_token, required_permission="config:read"
+            ),
+            write_auth=create_bearer_auth_dependency(
+                api_token, required_permission="config:write"
+            ),
+            recorder=recorder,
+        )
+
+    mount_management_router(
+        app,
+        registration_id=_REGISTRATION_ID,
+        allowed_origins=allowed_origins,
+        audit_recorder=audit_recorder,
+        router_factory=_factory,
+    )

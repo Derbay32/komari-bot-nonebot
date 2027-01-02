@@ -15,31 +15,39 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import pytest
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
+from komari_bot.management import management_audit as management_audit_module
+from komari_bot.management.management_audit import JsonlManagementAuditRecorder
 from komari_bot.plugins.config_manager import manager as manager_module
+from komari_bot.plugins.config_manager.manager import ConfigManager
 from tests.group_admission.management_support import (
     ADMIN_TOKEN,
     POLICY_PATH,
     READER_TOKEN,
     STATUS_PATH,
+    WRITER_TOKEN,
     asgi_client,
     assert_whitelist_detail,
     atomic_policy,
     auth_headers,
     management_credentials,
     prepare_control_plane,
+    put_headers,
 )
 from tests.group_admission.observability_support import (
     assert_status_exact_shape,
     assert_telemetry_closed_maps,
 )
 from tests.group_admission.runtime_support import (
+    PLUGIN_NAME,
     AdmissionStorageFake,
+    AdmissionValueSchema,
     import_admission_package,
     import_runtime_module,
     install_singleton,
@@ -48,6 +56,7 @@ from tests.group_admission.runtime_support import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     import pytest as pytest_types
 
@@ -114,6 +123,58 @@ async def test_registration_is_idempotent_with_exactly_three_routes(
         lowered = path.lower()
         for forbidden in ("reload", "force", "bypass", "field"):
             assert forbidden not in lowered, f"路由面出现禁止入口: {path}"
+
+
+async def test_registration_without_recorder_persists_policy_audit_jsonl(
+    monkeypatch: pytest_types.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """未传 audit_recorder 时必须真实落盘审计（TSK-264 生产缺陷回归）。
+
+    生产装配从不传 ``audit_recorder``：缺省回退若为无操作记录器，每一次群聊
+    准入策略变更的审计都会静默丢失。本用例把共享默认记录器指向临时目录，按
+    生产装配形状（完全不传 ``audit_recorder``）注册并执行一次真实 PUT，再从
+    磁盘读回 JSONL 审计记录。
+    """
+    audit_dir = tmp_path / "management_audit"
+    monkeypatch.setattr(
+        management_audit_module,
+        "default_management_audit_recorder",
+        JsonlManagementAuditRecorder(audit_dir),
+    )
+    storage = AdmissionStorageFake(stored_policy(1, atomic_policy("blacklist", [])))
+    monkeypatch.setattr(manager_module, "get_config_storage", lambda: storage)
+
+    manager = ConfigManager(PLUGIN_NAME, AdmissionValueSchema)
+    runtime = import_runtime_module()._AdmissionRuntime()
+    await runtime.start(manager)
+    install_singleton(monkeypatch, runtime)
+
+    app = FastAPI()
+    import_admission_package().register_group_admission_api(
+        app,
+        api_token=management_credentials(),
+        allowed_origins=[],
+    )
+
+    async with asgi_client(app) as client:
+        response = await client.put(
+            POLICY_PATH,
+            headers=put_headers(WRITER_TOKEN, if_match='"1"'),
+            json=atomic_policy("whitelist", [700]),
+        )
+
+    assert response.status_code == 200, response.text
+    events = [
+        json.loads(line)
+        for audit_file in sorted(audit_dir.glob("audit-*.jsonl"))
+        for line in audit_file.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [event["outcome"] for event in events] == ["started", "succeeded"]
+    assert {event["action"] for event in events} == {"group_admission.update_policy"}
+    assert {event["resource"] for event in events} == {"group_admission"}
+    assert {event["operator_id"] for event in events} == {"writer"}
+    assert {event["request_id"] for event in events} == {"ga-put-0001"}
 
 
 async def test_registration_reuses_shared_management_cors(

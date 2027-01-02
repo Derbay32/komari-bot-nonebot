@@ -23,18 +23,23 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from PIL import Image
 
-from komari_bot.agent import AgentHostUnavailableError, AgentTaskError, HostState
+from komari_bot.agent import AgentHostUnavailableError, HostState
 from komari_bot.context.redis_store import MessageSchema
-from komari_bot.plugins.group_history_summary.dsh_summary_service import (
-    DshSummaryService,
+from komari_bot.plugins.group_admission import (
+    AdmissionQualification,
+    AdmissionResult,
+)
+from komari_bot.plugins.group_history_summary import (
+    GroupSummaryExecutor,
     SummaryGenerationError,
 )
-from tests.group_history_summary.test_dsh_summary_service import (
-    _frozen,
-    _selection,
-)
-from tests.group_history_summary.test_dsh_summary_service import (
-    _message as history_message,
+from tests.group_history_summary.summary_executor_support import (
+    FakeSummaryLockManager,
+    StubImageRenderer,
+    build_summary_config,
+    history_message,
+    history_result,
+    resolve_group_name,
 )
 from tests.komari_agent.dsh_test_support import (
     MAIN_HOST_SCRIPT,
@@ -72,11 +77,12 @@ from tests.komari_management.test_dsh_management_real_runtime import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator
 
 pytestmark = pytest.mark.asyncio
 
 _SOURCE = "https://example.invalid/combined-image"
+_SUMMARY_GROUP_ID = "208"
 _CASES = ("text", "image", "summary", "fresh-chat", "fresh-summary")
 _CONTEXT = {name: f"CONTEXT-{name}-208" for name in _CASES}
 _QUERY = {name: f"BUSINESS-{name}-208" for name in _CASES}
@@ -127,22 +133,21 @@ class _Barrier:
 
 
 class _History:
+    """Platform history fetch stand-in for one summary task."""
+
     def __init__(self, barrier: _Barrier, name: str) -> None:
         self.barrier = barrier
         self.name = name
+        self.calls: list[dict[str, Any]] = []
 
-    async def fetch_recent(self, arguments: Mapping[str, object]) -> Any:
-        assert arguments == {"count": 10}
+    async def __call__(self, **kwargs: Any) -> Any:
+        self.calls.append(dict(kwargs))
+        assert kwargs["count"] == 10
         await self.barrier.wait()
-        return _selection([history_message(1, content=_QUERY[self.name])])
-
-    async def fetch_user(self, arguments: Mapping[str, object]) -> Any:
-        del arguments
-        pytest.fail("unexpected user-history effect")
-
-    async def fetch_topic(self, arguments: Mapping[str, object]) -> Any:
-        del arguments
-        pytest.fail("unexpected topic-history effect")
+        return history_result(
+            [history_message(1, content=_QUERY[self.name])],
+            requested_count=10,
+        )
 
 
 def _owner(request: ModelRequest) -> str:
@@ -179,6 +184,32 @@ class _Lane:
             "effect_business_admitted",
             lambda *, group_id: group_id not in self.revoked,
         )
+        # ADR-0012: the summary executor's only admission seam is the top-level
+        # ``adjudicate``; patch that instead of adding a private fake protocol.
+        import komari_bot.plugins.group_admission as admission_pkg
+
+        monkeypatch.setattr(admission_pkg, "adjudicate", self._adjudicate)
+
+    def _adjudicate(
+        self,
+        associated_group_ids: Any,
+        *,
+        intent: Any = None,
+    ) -> AdmissionResult:
+        del intent
+        groups = {str(group) for group in associated_group_ids}
+        rejected = bool(groups & self.revoked)
+        return AdmissionResult(
+            qualification=(
+                AdmissionQualification.REJECTED
+                if rejected
+                else AdmissionQualification.BUSINESS
+            ),
+            effective_revision=1,
+            reason_code=(
+                "policy_restricted" if rejected else "policy_admitted"
+            ),
+        )
 
     def respond(self, request: ModelRequest) -> ToolCallResponse:
         name = _owner(request)
@@ -201,19 +232,22 @@ class _Lane:
 
     async def generate(self, name: str) -> Any:
         if name.endswith("summary"):
-            provider = _History(self.barriers[name], name)
-            service = DshSummaryService(
-                host_getter=lambda: self.host,
-                history_provider_factory=lambda *_args: provider,
-                admission_checker=lambda group_id: group_id not in self.revoked,
+            fetcher = _History(self.barriers[name], name)
+            executor = GroupSummaryExecutor(
+                host_getter=lambda: cast("Any", self.host),
+                lock_manager=FakeSummaryLockManager(),
+                name_resolver=resolve_group_name,
+                history_fetcher=fetcher,
+                image_renderer=StubImageRenderer(),
             )
-            return await service.generate(
-                bot=object(),
-                group_id=f"group-{name}",
+            return await executor.execute(
+                bot=cast("Any", object()),
+                group_id=_SUMMARY_GROUP_ID,
                 bot_self_id="999",
                 user_request=_CONTEXT[name],
                 request_trace_id=name,
-                config=_frozen(),
+                config=build_summary_config(),
+                history_capability_confirmed=True,
             )
 
         async def search(query: str, *, request_trace_id: str | None = None) -> str:
@@ -269,6 +303,7 @@ class _Lane:
         if name.endswith("summary"):
             assert result.summary_text == _RESULTS[name]
             assert result.selection is not None
+            assert result.admission_denied is False
         else:
             assert (
                 result.content,
@@ -526,10 +561,11 @@ async def test_real_child_death_drains_all_presets_without_replay_and_allows_exp
         )
         assert isinstance(results[0], AgentHostUnavailableError)
         assert isinstance(results[1], AgentHostUnavailableError)
-        assert isinstance(results[2], SummaryGenerationError)
+        summary_failure = cast("SummaryGenerationError", results[2])
+        assert isinstance(summary_failure, SummaryGenerationError)
         assert results[0].code == "process_exited"
         assert results[1].code == "process_exited"
-        assert results[2].code == "process_exited"
+        assert summary_failure.code == "process_exited"
         await asyncio.wait_for(
             asyncio.gather(*(lane.barriers[name].cancelled.wait() for name in tasks)), 5
         )
@@ -613,9 +649,11 @@ async def test_group_revocation_stops_only_image_chat_while_summary_completes(
         lane.revoked.add("group-image")
         for name in tasks:
             lane.barriers[name].release.set()
-        with pytest.raises(AgentTaskError) as denied:
-            await asyncio.wait_for(tasks["image"], 20)
-        assert denied.value.code == "agent_error"
+        image_result = await asyncio.wait_for(tasks["image"], 20)
+        # ADR-0012：聊天任务进行中撤销是正常静默控制流（准入拒绝终态），
+        # 不再以 DSH 任务错误上抛；同一宿主上的总结任务照常完成。
+        assert image_result.admission_denied is True
+        assert image_result.content == ""
         summary = await asyncio.wait_for(tasks["summary"], 20)
         assert submissions == []
         lane.assert_result("summary", summary)

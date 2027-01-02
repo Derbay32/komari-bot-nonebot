@@ -605,7 +605,24 @@ async def test_debug_public_restricted_blocks_group_public_output(
     )
     assert s.calls != [], "chat.debug_public 群公开输出前未调用 adjudicate"
     assert result.reply == "", "受限准入下 debug 群公开输出应被安静丢弃"
+    assert result.admission_denied is True
     assert result.request_id == "debug-1"
+
+
+def test_chat_top_level_surface_owns_debug_reply_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TSK-265：聊天顶层调试入口只接收原始事件，不再收预解析图片/引用。"""
+    import inspect
+
+    mod = _fresh_chat_module(monkeypatch)
+
+    assert set(mod.__all__) == {"DebugReplyResult", "generate_debug_reply"}
+    assert mod.DebugReplyResult.__name__ == "DebugReplyResult"
+    parameters = inspect.signature(mod.generate_debug_reply).parameters
+    assert "event" in parameters
+    assert "image_urls" not in parameters
+    assert "reply_context" not in parameters
 
 
 def _fresh_chat_module(monkeypatch: pytest.MonkeyPatch) -> Any:

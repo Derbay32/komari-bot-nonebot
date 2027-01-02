@@ -12,14 +12,16 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 from komari_bot.management.management_api import (
     ManagementPrincipal,
     create_bearer_auth_dependency,
-    ensure_management_cors,
 )
 from komari_bot.management.management_audit import (
     hash_management_target,
     management_audit_span,
-    record_management_audit_event,
     require_management_change_reason,
     resolve_management_request_id,
+)
+from komari_bot.management.management_mounting import (
+    mount_management_router,
+    resolve_management_audit_recorder,
 )
 
 from .event_support import is_configured_superuser_id
@@ -213,14 +215,16 @@ def create_user_ban_router(
         detail="没有修改用户封禁的权限",
         required_permission="user_ban:write",
     )
-    recorder = audit_recorder or record_management_audit_event
-    router = APIRouter(
-        prefix=API_PREFIX,
-        dependencies=[Depends(read_auth_dependency)],
-        tags=["komari-user-bans"],
-    )
+    recorder = resolve_management_audit_recorder(audit_recorder)
+    # 读鉴权逐端点声明：写端点只执行一次写鉴权（不再叠加路由级读鉴权）。
+    router = APIRouter(prefix=API_PREFIX, tags=["komari-user-bans"])
+    read_dependencies = [Depends(read_auth_dependency)]
 
-    @router.get("/bans", response_model=BanListResponse)
+    @router.get(
+        "/bans",
+        response_model=BanListResponse,
+        dependencies=read_dependencies,
+    )
     async def list_bans(
         scope: Annotated[BanTargetScope, Query()] = "all",
         page: Annotated[int, Query(ge=1)] = 1,
@@ -243,7 +247,11 @@ def create_user_ban_router(
             page_size=page_size,
         )
 
-    @router.get("/bans/{user_id}", response_model=UserBanStatusResponse)
+    @router.get(
+        "/bans/{user_id}",
+        response_model=UserBanStatusResponse,
+        dependencies=read_dependencies,
+    )
     async def get_ban_status(
         user_id: Annotated[str, Path()],
     ) -> UserBanStatusResponse:
@@ -368,16 +376,15 @@ def register_user_ban_api(
     service_getter: Callable[[], UserBanService] = get_service,
     audit_recorder: ManagementAuditRecorder | None = None,
 ) -> None:
-    """在统一管理应用上注册用户封禁 API。"""
-    if getattr(app.state, "komari_user_ban_api_registered", False):
-        return
-
-    ensure_management_cors(app, allowed_origins)
-    app.include_router(
-        create_user_ban_router(
+    """在统一管理应用上注册用户封禁 API（幂等，经共享挂载接缝）。"""
+    mount_management_router(
+        app,
+        registration_id="komari-user-bans",
+        allowed_origins=allowed_origins,
+        audit_recorder=audit_recorder,
+        router_factory=lambda recorder: create_user_ban_router(
             api_token=api_token,
             service_getter=service_getter,
-            audit_recorder=audit_recorder,
-        )
+            audit_recorder=recorder,
+        ),
     )
-    app.state.komari_user_ban_api_registered = True
