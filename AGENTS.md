@@ -447,7 +447,7 @@ TSK-197 已物理删除旧四层运行代码、专用配置列与记忆总结 Pr
 #### 请求与输入
 
 判定直接使用官方 TypeSafe SDK，不经过 `llm_provider`。
-`services/jev_request.py` 管理单次请求的客户端与总截止。
+`services/jev_request.py` 是单次 System One 交互的唯一深模块：配置校验、SDK 日志关闭、请求总截止、ADR-0022 载荷组装与脱敏、答案校验与上游失败映射都在其中，调用方只消费交换结果。
 默认模型为 `jev-1.14.0`。
 连接参数读取统一的 `komari_decision` 强类型配置。
 `jev_base_url` 与 `jev_api_key` 默认为空，配置后才允许调用。
