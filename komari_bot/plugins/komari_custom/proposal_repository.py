@@ -1,5 +1,9 @@
 """komari_custom 提案 PostgreSQL 访问层（SQLModel + nonebot-plugin-orm AsyncSession）。
 
+本模块是**策略无关**的持久化 Adapter（ADR-0004 / ADR-0012）：不读取群归属
+策略、不做任何准入裁决、不持有就绪状态或初始化锁。是否开展业务由业务编排
+层（``workflow.ProposalWorkflow``）在效果前同步裁决。
+
 连接池与 engine 生命周期由 nonebot-plugin-orm 托管（本模块不再依赖
 自研 asyncpg 池）；表结构由 Alembic 迁移统一管理，
 启动期与懒路径均无任何 DDL。
@@ -12,7 +16,6 @@ RETURNING 无顺序保证，需要顺序契约的查询由调用方客户端稳�
 
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
@@ -37,6 +40,8 @@ from .models import Proposal, ProposalStatus
 from .orm_models import ProposalRow
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sqlalchemy.engine import CursorResult
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -62,6 +67,39 @@ def _active_status_condition() -> ColumnElement[bool]:
     )
 
 
+def _approval_candidate_condition(lease_seconds: int) -> ColumnElement[bool]:
+    """待采纳活跃性谓词：新近达标 ``voting`` 或租约已过期的 ``approving``。
+
+    ``claim_for_approval``（单个认领）与 ``list_approval_candidates``（周期
+    恢复批次）必须使用**同一份**谓词：否则候选里的行不可认领、或可认领的行
+    永不进入批次。``approval_started_at IS NULL`` 的陈旧认领属可接管状态：
+    裸 ``<`` 比较遇 NULL 为 unknown，会永久堵住该行的接管。
+    """
+    return and_(
+        _P.c.vote_count >= _P.c.required_votes,
+        # TSK-232 联动：DEFERRED 与运维 hold 行不得被普通认领或批次取走
+        _P.c.admission_state == "ACTIVE",
+        _P.c.execution_hold_code.is_(None),
+        or_(
+            and_(
+                _P.c.status == "voting",
+                or_(
+                    _P.c.expired_at.is_(None),
+                    _P.c.expired_at > func.now(),
+                ),
+            ),
+            and_(
+                _P.c.status == "approving",
+                or_(
+                    _P.c.approval_started_at.is_(None),
+                    _P.c.approval_started_at
+                    < func.now() - _interval(lease_seconds),
+                ),
+            ),
+        ),
+    )
+
+
 def _open_session() -> "AsyncSession":
     """打开绑定 nonebot-plugin-orm 共享引擎的会话。"""
     from nonebot_plugin_orm import get_session
@@ -70,33 +108,26 @@ def _open_session() -> "AsyncSession":
 
 
 class ProposalRepository:
-    """知识库提案 DAO。"""
+    """知识库提案 DAO（策略无关、无状态就绪门）。"""
 
-    def __init__(self) -> None:
-        self._initialize_lock = asyncio.Lock()
-        self._ready = False
+    def __init__(
+        self,
+        session_factory: "Callable[[], AsyncSession] | None" = None,
+    ) -> None:
+        self._session_factory: Callable[[], AsyncSession] = (
+            session_factory or _open_session
+        )
 
-    async def initialize(self) -> None:
-        """单飞确认 ORM 存储可连接；表结构由 Alembic 迁移统一管理。"""
-        async with self._initialize_lock:
-            if self._ready:
-                return
-            session = _open_session()
-            try:
-                await session.execute(select(1))
-            finally:
-                await session.close()
-            self._ready = True
+    async def check_connection(self) -> None:
+        """可选启动连通性探针：执行 ``SELECT 1`` 后立即归还会话。
 
-    async def close(self) -> None:
-        """重置就绪状态；engine 生命周期由 nonebot-plugin-orm 托管。"""
-        async with self._initialize_lock:
-            self._ready = False
-
-    def _require_ready(self) -> None:
-        if not self._ready:
-            msg = "komari_custom 数据库尚未初始化"
-            raise RuntimeError(msg)
+        不改写任何就绪状态；连接或 schema 故障原样上抛给启动调用方。
+        """
+        session = self._session_factory()
+        try:
+            await session.execute(select(1))
+        finally:
+            await session.close()
 
     @staticmethod
     def _row_to_proposal(row: Any) -> Proposal:
@@ -139,7 +170,6 @@ class ProposalRepository:
 
     async def cleanup_expired(self) -> int:
         """删除过期投票和超过会话恢复窗口的遗留发布记录。"""
-        self._require_ready()
         statement = delete(_P).where(
             or_(
                 and_(
@@ -153,7 +183,7 @@ class ProposalRepository:
                 ),
             )
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 result = cast(
@@ -166,7 +196,6 @@ class ProposalRepository:
 
     async def count_active_by_user(self, group_id: int, proposer_id: int) -> int:
         """统计用户在本群仍在投票期内的提案数量。"""
-        self._require_ready()
         statement = (
             select(func.count())
             .select_from(_P)
@@ -180,7 +209,7 @@ class ProposalRepository:
                 ),
             )
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             value = (await session.execute(statement)).scalar_one()
         finally:
@@ -199,11 +228,8 @@ class ProposalRepository:
         content: str,
         required_votes: int,
         expire_hours: int,
-        lease_seconds: int,
     ) -> Proposal | None:
         """按幂等键创建或认领待发布提案，并拒绝活跃的并发发布。"""
-        del lease_seconds  # 租约语义由发布服务层与数据库事务共同保证
-        self._require_ready()
         expired_at = datetime.now().astimezone() + timedelta(hours=expire_hours)
         statement = (
             postgres_insert(ProposalRow)
@@ -248,7 +274,7 @@ class ProposalRepository:
             )
             .returning(ProposalRow)
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 row = (await session.execute(statement)).scalars().one_or_none()
@@ -258,8 +284,7 @@ class ProposalRepository:
 
     async def get_by_publication_key(self, publication_key: str) -> Proposal | None:
         """按发布幂等键读取提案。"""
-        self._require_ready()
-        session = _open_session()
+        session = self._session_factory()
         try:
             row = (
                 await session.execute(
@@ -279,7 +304,6 @@ class ProposalRepository:
         publication_token: str,
     ) -> Proposal | None:
         """由当前发布认领者原子回填消息 ID 并进入投票态。"""
-        self._require_ready()
         statement = (
             update(ProposalRow)
             .where(
@@ -300,7 +324,7 @@ class ProposalRepository:
             )
             .returning(ProposalRow)
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 row = (await session.execute(statement)).scalars().one_or_none()
@@ -314,7 +338,6 @@ class ProposalRepository:
         message_id: int,
     ) -> Proposal | None:
         """用编辑会话已记录的消息 ID 恢复中断的发布提交。"""
-        self._require_ready()
         statement = (
             update(ProposalRow)
             .where(
@@ -337,7 +360,7 @@ class ProposalRepository:
             )
             .returning(ProposalRow)
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 row = (await session.execute(statement)).scalars().one_or_none()
@@ -352,7 +375,6 @@ class ProposalRepository:
         error_code: str,
     ) -> Proposal | None:
         """由当前认领者把发送失败记录为可重试状态。"""
-        self._require_ready()
         statement = (
             update(ProposalRow)
             .where(
@@ -368,7 +390,7 @@ class ProposalRepository:
             )
             .returning(ProposalRow)
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 row = (await session.execute(statement)).scalars().one_or_none()
@@ -378,8 +400,7 @@ class ProposalRepository:
 
     async def find_by_vote_message_id(self, message_id: int) -> Proposal | None:
         """通过投票消息 ID 查找提案。"""
-        self._require_ready()
-        session = _open_session()
+        session = self._session_factory()
         try:
             row = (
                 await session.execute(
@@ -396,11 +417,10 @@ class ProposalRepository:
         self, proposal_id: int, group_id: int | None = None
     ) -> Proposal | None:
         """按 ID 获取提案。"""
-        self._require_ready()
         statement = select(ProposalRow).where(_P.c.id == proposal_id)
         if group_id is not None:
             statement = statement.where(_P.c.group_id == group_id)
-        session = _open_session()
+        session = self._session_factory()
         try:
             row = (await session.execute(statement)).scalars().one_or_none()
         finally:
@@ -415,9 +435,8 @@ class ProposalRepository:
         offset: int,
     ) -> tuple[list[Proposal], int]:
         """分页列出本群有效提案。"""
-        self._require_ready()
         where = and_(_P.c.group_id == group_id, _active_status_condition())
-        session = _open_session()
+        session = self._session_factory()
         try:
             rows = (
                 await session.execute(
@@ -461,9 +480,8 @@ class ProposalRepository:
                 return proposals[index - 1]
             return None
 
-        self._require_ready()
         keyword_pattern = f"%{escape_like_pattern(selector)}%"
-        session = _open_session()
+        session = self._session_factory()
         try:
             row = (
                 await session.execute(
@@ -483,7 +501,6 @@ class ProposalRepository:
 
     async def add_vote(self, proposal_id: int, user_id: str) -> Proposal | None:
         """为提案添加一个去重后的有效投票。"""
-        self._require_ready()
         statement = (
             update(ProposalRow)
             .where(
@@ -503,7 +520,7 @@ class ProposalRepository:
             )
             .returning(ProposalRow)
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 row = (await session.execute(statement)).scalars().one_or_none()
@@ -515,7 +532,6 @@ class ProposalRepository:
         self, proposal_id: int, voted_users: list[str]
     ) -> Proposal | None:
         """用主动拉取结果覆盖投票用户集合。"""
-        self._require_ready()
         statement = (
             update(ProposalRow)
             .where(
@@ -533,7 +549,7 @@ class ProposalRepository:
             )
             .returning(ProposalRow)
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 row = (await session.execute(statement)).scalars().one_or_none()
@@ -543,13 +559,12 @@ class ProposalRepository:
 
     async def mark_dormant(self, proposal_id: int) -> None:
         """受限（休眠）期内记下休眠标记，供恢复获准后识别换届轮换。"""
-        self._require_ready()
         statement = (
             update(ProposalRow)
             .where(_P.c.id == proposal_id)
             .values(dormant_seen=True, updated_at=func.now())
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 await session.execute(statement)
@@ -564,7 +579,6 @@ class ProposalRepository:
         """恢复轮换：把沉睡期平台累积票整批记录为旧轮 baseline，轮次 +1。
 
         轮次 +1 后新轮有效票 = 当前投票者 - baseline；并清除休眠标记。"""
-        self._require_ready()
         statement = (
             update(ProposalRow)
             .where(_P.c.id == proposal_id)
@@ -576,7 +590,7 @@ class ProposalRepository:
             )
             .returning(ProposalRow)
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 row = (await session.execute(statement)).scalars().one_or_none()
@@ -591,30 +605,17 @@ class ProposalRepository:
         *,
         lease_seconds: int,
     ) -> Proposal | None:
-        """原子认领达到票数的提案，并允许接管已过期的认领。"""
-        self._require_ready()
+        """原子认领达到票数的提案，并允许接管已过期的认领。
+
+        唯一权威租约门：active 未过期的 ``approving`` 不可重入，租约已过期
+        （含 ``approval_started_at IS NULL`` 的陈旧认领）与新近达标 ``voting``
+        在此原子接管，保证同一时刻至多一个执行者。
+        """
         statement = (
             update(ProposalRow)
             .where(
                 _P.c.id == proposal_id,
-                _P.c.vote_count >= _P.c.required_votes,
-                # TSK-232 联动：DEFERRED 与运维 hold 行不得被普通认领取走
-                _P.c.admission_state == "ACTIVE",
-                _P.c.execution_hold_code.is_(None),
-                or_(
-                    and_(
-                        _P.c.status == "voting",
-                        or_(
-                            _P.c.expired_at.is_(None),
-                            _P.c.expired_at > func.now(),
-                        ),
-                    ),
-                    and_(
-                        _P.c.status == "approving",
-                        _P.c.approval_started_at
-                        < func.now() - _interval(lease_seconds),
-                    ),
-                ),
+                _approval_candidate_condition(lease_seconds),
             )
             .values(
                 status="approving",
@@ -624,7 +625,7 @@ class ProposalRepository:
             )
             .returning(ProposalRow)
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 row = (await session.execute(statement)).scalars().one_or_none()
@@ -644,7 +645,6 @@ class ProposalRepository:
         翻转一次）；已 ACTIVE 的重复唤醒幂等返回现值，不重置 revision。
         翻转后普通认领路径即可正常取走该提案。
         """
-        self._require_ready()
         statement = (
             update(ProposalRow)
             .where(
@@ -658,7 +658,7 @@ class ProposalRepository:
             )
             .returning(ProposalRow)
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 row = (await session.execute(statement)).scalars().one_or_none()
@@ -675,34 +675,19 @@ class ProposalRepository:
         lease_seconds: int,
         limit: int,
     ) -> list[int]:
-        """列出待采纳或认领租约已过期的提案，供周期恢复任务处理。"""
-        self._require_ready()
+        """列出待采纳或认领租约已过期的提案，供周期恢复任务处理。
+
+        与 :meth:`claim_for_approval` 保持同一活跃性谓词（含
+        ``approval_started_at IS NULL`` 的陈旧认领）：DEFERRED 与运维 hold 行
+        在候选阶段就被排除，不占用批次容量。
+        """
         statement = (
             select(_P.c.id)
-            .where(
-                _P.c.vote_count >= _P.c.required_votes,
-                or_(
-                    and_(
-                        _P.c.status == "voting",
-                        or_(
-                            _P.c.expired_at.is_(None),
-                            _P.c.expired_at > func.now(),
-                        ),
-                    ),
-                    and_(
-                        _P.c.status == "approving",
-                        or_(
-                            _P.c.approval_started_at.is_(None),
-                            _P.c.approval_started_at
-                            < func.now() - _interval(lease_seconds),
-                        ),
-                    ),
-                ),
-            )
+            .where(_approval_candidate_condition(lease_seconds))
             .order_by(_P.c.updated_at, _P.c.id)
             .limit(limit)
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             rows = (await session.execute(statement)).scalars().all()
         finally:
@@ -713,7 +698,6 @@ class ProposalRepository:
         self, proposal_id: int, approval_token: str
     ) -> None:
         """采纳失败时释放当前认领，让后续通知可以重试。"""
-        self._require_ready()
         statement = (
             update(ProposalRow)
             .where(
@@ -728,7 +712,7 @@ class ProposalRepository:
                 updated_at=func.now(),
             )
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 await session.execute(statement)
@@ -745,7 +729,6 @@ class ProposalRepository:
 
         知识写入 / 发布等出现不可自动恢复的冲突时，把提案移出可重试的投票 / 认
         领流程并终止，阻断后续认领与采纳通知，等待另行鉴权的数据修复。"""
-        self._require_ready()
         statement = (
             update(ProposalRow)
             .where(
@@ -762,7 +745,7 @@ class ProposalRepository:
             )
             .returning(ProposalRow)
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 row = (await session.execute(statement)).scalars().one_or_none()
@@ -777,7 +760,6 @@ class ProposalRepository:
         approval_token: str,
     ) -> Proposal | None:
         """标记提案已通过并回填知识 ID。"""
-        self._require_ready()
         statement = (
             update(ProposalRow)
             .where(
@@ -795,7 +777,7 @@ class ProposalRepository:
             )
             .returning(ProposalRow)
         )
-        session = _open_session()
+        session = self._session_factory()
         try:
             async with session.begin():
                 row = (await session.execute(statement)).scalars().one_or_none()
