@@ -6,6 +6,7 @@ import asyncio
 import base64
 import dataclasses
 import importlib.util
+import io
 import os
 import sys
 import types
@@ -17,6 +18,7 @@ from typing import Any
 import pytest
 from nonebot.adapters.onebot.v11 import Message, MessageSegment
 from nonebot.adapters.onebot.v11.event import Reply, Sender
+from PIL import Image, PngImagePlugin
 
 from komari_bot.agent import AgentTaskError
 from komari_bot.plugins.komari_chat.services.reply_context import ReplyContext
@@ -33,10 +35,9 @@ from tests.komari_chat.test_native_image_transport import (
     _config,
     _context_config,
     _FakeDownloader,
+    _image,
     _ImageHost,
-    _png,
     _service,
-    _wire_downloader,
 )
 
 failure_module = import_module(
@@ -48,7 +49,20 @@ message_handler_module = import_module(
 
 _URL = "https://evil.example.native/private/photo.png?token=supersecret#frag"
 _URL_B = "https://evil2.example.native/private/second.png?token=anothersecret"
-_SOURCE = _png()
+_RAW_BYTE_CANARY = "private-native-raw-bytes-canary-7e1c"
+
+
+def _source_with_raw_byte_canary() -> bytes:
+    """A real PNG carrying the raw-byte canary verbatim in its payload."""
+    info = PngImagePlugin.PngInfo()
+    info.add_text("canary", _RAW_BYTE_CANARY)
+    buffer = io.BytesIO()
+    Image.new("RGB", (2, 2), (10, 20, 30)).save(buffer, format="PNG", pnginfo=info)
+    return buffer.getvalue()
+
+
+_SOURCE = _source_with_raw_byte_canary()
+_SOURCE_REPR = repr(_SOURCE)
 _BASE64 = base64.b64encode(_SOURCE).decode("ascii")
 _DATA_URI = f"data:image/png;base64,{_BASE64}"
 _BODY = "private-native-body-canary-9d6a"
@@ -148,7 +162,16 @@ def _assert_frames_safe(exc: BaseException) -> list[types.FrameType]:
     assert frames
     for frame in frames:
         rendered = _render_frame_locals(frame)
-        for canary in (_URL, _URL_B, _BASE64, _DATA_URI, _BODY, _VISION):
+        for canary in (
+            _URL,
+            _URL_B,
+            _BASE64,
+            _DATA_URI,
+            _SOURCE_REPR,
+            _RAW_BYTE_CANARY,
+            _BODY,
+            _VISION,
+        ):
             assert canary not in rendered, (
                 f"frame {frame.f_code.co_name} retained canary {canary[:24]!r}"
             )
@@ -162,11 +185,11 @@ def _patch_no_store_recall(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(FakeRecallSession, "recall", _recall)
 
 
-def _debug_handler(host: _ImageHost) -> Any:
+def _debug_handler(host: _ImageHost, downloader: Any) -> Any:
     return build_handler(
         redis=NullRecentContext(),
         hindsight_memory=FakeHindsightMemory(response=recall_response()),
-        dsh_chat=_service(host),
+        dsh_chat=_service(host, downloader),
     )
 
 
@@ -210,9 +233,8 @@ def test_all_download_failure_and_debug_frames_have_no_canaries(
     )
     _patch_no_store_recall(monkeypatch)
     downloader = _FakeDownloader({_URL: None, _URL_B: None})
-    _wire_downloader(monkeypatch, downloader)
     host = _ImageHost()
-    handler = _debug_handler(host)
+    handler = _debug_handler(host, downloader)
 
     with pytest.raises(failure_module.ImageUnderstandingFailureError) as excinfo:
         asyncio.run(_debug_call(handler))
@@ -328,13 +350,14 @@ def test_debug_event_entry_scrubs_resolved_and_top_level_event(
         expected: type[BaseException] = failure_module.ImageUnderstandingFailureError
         host = _ImageHost()
     else:
-        downloader = _FakeDownloader({_URL: _DATA_URI, _URL_B: _DATA_URI})
+        downloader = _FakeDownloader(
+            {_URL: _image(_SOURCE), _URL_B: _image(_SOURCE)}
+        )
         expected = service_module.ImageTransportTaskError
         host = _ImageHost(
             error=AgentTaskError("invalid_image_input", "unsafe transport body")
         )
-    _wire_downloader(monkeypatch, downloader)
-    handler = _debug_handler(host)
+    handler = _debug_handler(host, downloader)
     entry = _load_chat_entry_module()
     monkeypatch.setattr(entry, "_get_or_build_handler", lambda: handler)
 
@@ -392,8 +415,9 @@ def test_terminal_provider_failure_and_projection_failure_frames_are_safe(
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("debug must not notify")),
     )
     _patch_no_store_recall(monkeypatch)
-    downloader = _FakeDownloader({_URL: _DATA_URI, _URL_B: _DATA_URI})
-    _wire_downloader(monkeypatch, downloader)
+    downloader = _FakeDownloader(
+        {_URL: _image(_SOURCE), _URL_B: _image(_SOURCE)}
+    )
     service_module = import_module(
         "komari_bot.plugins.komari_chat.services.dsh_chat_service"
     )
@@ -407,7 +431,7 @@ def test_terminal_provider_failure_and_projection_failure_frames_are_safe(
         error=AgentTaskError("image_model_failed", "unsafe provider body")
     )
     with pytest.raises(failure_module.ImageUnderstandingFailureError) as excinfo:
-        asyncio.run(_debug_call(_debug_handler(provider_host)))
+        asyncio.run(_debug_call(_debug_handler(provider_host, downloader)))
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__context__ is None
     _assert_frames_safe(excinfo.value)
@@ -416,7 +440,7 @@ def test_terminal_provider_failure_and_projection_failure_frames_are_safe(
         error=AgentTaskError("invalid_image_input", "unsafe transport body")
     )
     with pytest.raises(service_module.ImageTransportTaskError) as excinfo:
-        asyncio.run(_debug_call(_debug_handler(transport_host)))
+        asyncio.run(_debug_call(_debug_handler(transport_host, downloader)))
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__context__ is None
     _assert_frames_safe(excinfo.value)
@@ -425,7 +449,27 @@ def test_terminal_provider_failure_and_projection_failure_frames_are_safe(
         error=AgentTaskError("image_input_failed", f"unsafe projection body {_VISION}")
     )
     with pytest.raises(failure_module.ImageUnderstandingFailureError) as projection:
-        asyncio.run(_debug_call(_debug_handler(projection_host)))
+        asyncio.run(_debug_call(_debug_handler(projection_host, downloader)))
     assert projection.value.__cause__ is None
     assert projection.value.__context__ is None
     _assert_frames_safe(projection.value)
+
+
+def test_raw_byte_canaries_would_detect_a_leaked_payload_local() -> None:
+    """Guard: a raw-byte local must be visible to the payload canaries."""
+
+    def _leak(payload: bytes) -> None:
+        _leaked = payload
+        raise RuntimeError("leak")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        _leak(_SOURCE)
+    frames: list[types.FrameType] = []
+    tb = excinfo.tb
+    while tb is not None:
+        frames.append(tb.tb_frame)
+        tb = tb.tb_next
+    leak_frame = next(frame for frame in frames if frame.f_code.co_name == "_leak")
+    rendered = _render_frame_locals(leak_frame)
+    assert _RAW_BYTE_CANARY in rendered
+    assert _SOURCE_REPR in rendered

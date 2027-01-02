@@ -35,7 +35,14 @@ import {
 } from '@deepseek-ai/dsh-attachment-local'
 import z from '@deepseek-ai/schemastery'
 import { LlmError, type ImageBlock } from '@deepseek-ai/dsh-llm'
-import { MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGE_TOTAL_BYTES, type ChatImageDescriptor } from './chat-input.js'
+import {
+  CHAT_IMAGE_MEDIA_TYPES,
+  MAX_CHAT_IMAGES,
+  MAX_CHAT_IMAGE_BYTES,
+  MAX_CHAT_IMAGE_TOTAL_BYTES,
+  type ChatImageDescriptor,
+  type ValidatedChatImageDescriptors,
+} from './chat-input.js'
 import { isPlainObject, type JsonValue } from './protocol.js'
 
 export const MAX_TASK_IMAGE_OPERATIONS = 2
@@ -49,8 +56,6 @@ const IMAGE_NAME_EXTENSION: Readonly<Record<ChatImageDescriptor['media_type'], s
   'image/gif': '.gif',
   'image/webp': '.webp',
 })
-const IMAGE_MEDIA_TYPES = Object.freeze(['image/jpeg', 'image/png', 'image/gif', 'image/webp'] as const)
-const IMAGE_KEYS = Object.freeze(['index', 'origin', 'media_type', 'byte_count', 'sha256'] as const)
 
 export type AttachmentPreparationCode = 'invalid_image_input' | 'image_input_failed' | 'admission_denied'
 
@@ -136,47 +141,6 @@ function integer(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value, -0) ? value : undefined
 }
 
-function validateDescriptors(value: unknown): readonly ChatImageDescriptor[] {
-  if (!Array.isArray(value) || value.length > 8) throw new AttachmentPreparationError('invalid_image_input')
-  const result: ChatImageDescriptor[] = []
-  let previousIndex = -1
-  let previousOrigin: ChatImageDescriptor['origin'] | undefined
-  let aggregate = 0
-  for (const item of value) {
-    if (!isPlainObject(item)) throw new AttachmentPreparationError('invalid_image_input')
-    exactKeys(item, IMAGE_KEYS, 'invalid_image_input')
-    const index = integer(item.index)
-    if (index === undefined || index < 0 || index <= previousIndex) throw new AttachmentPreparationError('invalid_image_input')
-    const origin = item.origin
-    if (origin !== 'quoted' && origin !== 'current') throw new AttachmentPreparationError('invalid_image_input')
-    if (previousOrigin === 'current' && origin === 'quoted') throw new AttachmentPreparationError('invalid_image_input')
-    const mediaType = item.media_type
-    if (typeof mediaType !== 'string' || !(IMAGE_MEDIA_TYPES as readonly string[]).includes(mediaType)) {
-      throw new AttachmentPreparationError('invalid_image_input')
-    }
-    const byteCount = integer(item.byte_count)
-    if (byteCount === undefined || byteCount <= 0 || byteCount > MAX_CHAT_IMAGE_BYTES) {
-      throw new AttachmentPreparationError('invalid_image_input')
-    }
-    const sha256 = item.sha256
-    if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) {
-      throw new AttachmentPreparationError('invalid_image_input')
-    }
-    aggregate += byteCount
-    if (aggregate > MAX_CHAT_IMAGE_TOTAL_BYTES) throw new AttachmentPreparationError('invalid_image_input')
-    result.push({
-      index,
-      origin,
-      media_type: mediaType as ChatImageDescriptor['media_type'],
-      byte_count: byteCount,
-      sha256,
-    })
-    previousIndex = index
-    previousOrigin = origin
-  }
-  return result
-}
-
 function canonicalBase64(value: string): Uint8Array | undefined {
   if (value.length === 0 || value.length % 4 !== 0) return undefined
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(value)) return undefined
@@ -218,16 +182,20 @@ export class TaskAttachmentSession {
     readonly ownerId: string,
   ) {}
 
+  /**
+   * Prepare the task's image blocks from descriptors already accepted by the
+   * single chat task-data decoder. Descriptor validation is deliberately not
+   * repeated here; only the untrusted chunk callback echo is validated.
+   */
   async prepare(
-    descriptors: readonly ChatImageDescriptor[],
+    descriptors: ValidatedChatImageDescriptors,
     readChunk: ReadImageChunk,
     signal: AbortSignal,
   ): Promise<readonly ImageBlock[]> {
     if (this.released) throw new AttachmentPreparationError('invalid_image_input')
-    const validated = validateDescriptors(descriptors)
     const blocks: ImageBlock[] = []
     let retained = 0
-    for (const descriptor of validated) {
+    for (const descriptor of descriptors) {
       signal.throwIfAborted()
       const source = await this.readSource(descriptor, readChunk, signal)
       signal.throwIfAborted()
@@ -313,13 +281,13 @@ export class TaskAttachmentStore extends AttachmentStore {
 
   readonly imageLimits: ImageAttachmentLimits = Object.freeze({
     maxImageBytes: MAX_CHAT_IMAGE_BYTES,
-    maxImagesPerMessage: 8,
+    maxImagesPerMessage: MAX_CHAT_IMAGES,
     maxMessageImageBytes: MAX_CHAT_IMAGE_TOTAL_BYTES,
     maxImagePixels: MAX_SOURCE_IMAGE_PIXELS,
     // The accepted chat downloader has no independent source-side dimension
     // cap; do not introduce rc.2's 8192px default as a new business rule.
     maxImageDimension: MAX_SOURCE_IMAGE_DIMENSION,
-    mediaTypes: IMAGE_MEDIA_TYPES,
+    mediaTypes: CHAT_IMAGE_MEDIA_TYPES,
   })
 
   readonly normalizationPolicy: Readonly<NormalizationPolicy> = Object.freeze({

@@ -7,7 +7,8 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { startHost } from '../dist/host.js'
 import { AttachmentPreparationError, type TaskAttachmentStore } from '../dist/attachments.js'
-import type { ChatImageDescriptor } from '../dist/chat-input.js'
+import { validateChatImageDescriptors } from '../dist/chat-input.js'
+import type { ChatImageDescriptor, ValidatedChatImageDescriptors } from '../dist/chat-input.js'
 import type { JsonValue } from '../dist/protocol.js'
 
 const DSH_PACKAGE = fileURLToPath(new URL('../../package.json', import.meta.url))
@@ -54,6 +55,11 @@ function descriptor(data: Buffer, overrides: Partial<ChatImageDescriptor> = {}):
   }
 }
 
+/** Production always hands this module descriptors accepted by the decoder. */
+function validated(...items: ChatImageDescriptor[]): ValidatedChatImageDescriptors {
+  return validateChatImageDescriptors(items)
+}
+
 function chunksFor(data: Buffer, options: { readonly offsetShift?: number; readonly digestOverride?: string } = {}) {
   return async (imageIndex: number, offset: number): Promise<JsonValue> => {
     const start = offset
@@ -73,12 +79,12 @@ test('task attachment store prepares, projects, and isolates equal-content owner
     const first = store.createSession()
     const second = store.createSession()
     const blocksA = await first.prepare(
-      [descriptor(PNG_1X1)],
+      validated(descriptor(PNG_1X1)),
       chunksFor(PNG_1X1),
       new AbortController().signal,
     )
     const blocksB = await second.prepare(
-      [descriptor(PNG_1X1)],
+      validated(descriptor(PNG_1X1)),
       chunksFor(PNG_1X1),
       new AbortController().signal,
     )
@@ -112,24 +118,24 @@ test('malformed chunk echo, base64, EOF, and digest fail closed', async () => {
     const session = store.createSession()
     const signal = new AbortController().signal
     await assert.rejects(
-      session.prepare([descriptor(PNG_1X1)], chunksFor(PNG_1X1, { offsetShift: 1 }), signal),
+      session.prepare(validated(descriptor(PNG_1X1)), chunksFor(PNG_1X1, { offsetShift: 1 }), signal),
       (error: unknown) => error instanceof AttachmentPreparationError && error.code === 'invalid_image_input',
     )
     const badDigest = descriptor(PNG_1X1, { sha256: '0'.repeat(64) })
     await assert.rejects(
-      session.prepare([badDigest], chunksFor(PNG_1X1), signal),
+      session.prepare(validated(badDigest), chunksFor(PNG_1X1), signal),
       (error: unknown) => error instanceof AttachmentPreparationError && error.code === 'invalid_image_input',
     )
     await assert.rejects(
       session.prepare(
-        [descriptor(PNG_1X1, { media_type: 'image/jpeg' })],
+        validated(descriptor(PNG_1X1, { media_type: 'image/jpeg' })),
         chunksFor(PNG_1X1),
         signal,
       ),
       (error: unknown) => error instanceof AttachmentPreparationError && error.code === 'invalid_image_input',
     )
     await assert.rejects(
-      session.prepare([descriptor(PNG_1X1)], async (imageIndex, offset) => ({
+      session.prepare(validated(descriptor(PNG_1X1)), async (imageIndex, offset) => ({
         image_index: imageIndex,
         offset,
         data: '!!!not-base64!!!',
@@ -138,7 +144,7 @@ test('malformed chunk echo, base64, EOF, and digest fail closed', async () => {
       (error: unknown) => error instanceof AttachmentPreparationError && error.code === 'invalid_image_input',
     )
     await assert.rejects(
-      session.prepare([descriptor(PNG_1X1)], async (imageIndex, offset) => {
+      session.prepare(validated(descriptor(PNG_1X1)), async (imageIndex, offset) => {
         const value = {
           image_index: imageIndex,
           offset,
@@ -153,26 +159,35 @@ test('malformed chunk echo, base64, EOF, and digest fail closed', async () => {
   })
 })
 
-test('closed decoder shape rejects duplicate and misordered descriptors', async () => {
+test('untrusted chunk echoes keep their closed shape and strict integer rule', async () => {
   await withStore(async (store) => {
     const session = store.createSession()
     const signal = new AbortController().signal
-    const duplicate = [
-      descriptor(PNG_1X1, { index: 0 }),
-      descriptor(PNG_1X1, { index: 0 }),
+    const failed = (error: unknown): boolean =>
+      error instanceof AttachmentPreparationError && error.code === 'invalid_image_input'
+    const echo = (overrides: Record<string, unknown>): JsonValue => ({
+      image_index: 0,
+      offset: 0,
+      data: PNG_1X1.toString('base64'),
+      eof: true,
+      ...overrides,
+    })
+    const cases: Array<[string, JsonValue]> = [
+      ['extra echo key', echo({ extra: true })],
+      ['negative zero offset', echo({ offset: -0 })],
+      ['negative zero index', echo({ image_index: -0 })],
+      ['fractional index', echo({ image_index: 1.5 })],
+      ['string offset', echo({ offset: '0' })],
+      ['string eof', echo({ eof: 'true' })],
+      ['null data', echo({ data: null })],
     ]
-    await assert.rejects(
-      session.prepare(duplicate, chunksFor(PNG_1X1), signal),
-      (error: unknown) => error instanceof AttachmentPreparationError && error.code === 'invalid_image_input',
-    )
-    const misordered = [
-      descriptor(PNG_1X1, { index: 0, origin: 'current' }),
-      descriptor(PNG_1X1, { index: 1, origin: 'quoted' }),
-    ]
-    await assert.rejects(
-      session.prepare(misordered, chunksFor(PNG_1X1), signal),
-      (error: unknown) => error instanceof AttachmentPreparationError && error.code === 'invalid_image_input',
-    )
+    for (const [label, frame] of cases) {
+      await assert.rejects(
+        session.prepare(validated(descriptor(PNG_1X1)), async () => frame, signal),
+        failed,
+        `${label} must fail closed`,
+      )
+    }
     await session.release()
   })
 })
@@ -187,7 +202,7 @@ test('cancelled chunk transfer releases the owner without leaving a late cache',
       markStarted = resolve
     })
     const preparation = session.prepare(
-      [descriptor(PNG_1X1)],
+      validated(descriptor(PNG_1X1)),
       async (_imageIndex, _offset, signal) => {
         markStarted?.()
         await new Promise<never>((_resolve, reject) => {
@@ -217,7 +232,7 @@ test('owner release waits for an in-flight projection before deleting its cache'
   await withStore(async (store, root) => {
     const session = store.createSession()
     const blocks = await session.prepare(
-      [descriptor(PNG_1X1)],
+      validated(descriptor(PNG_1X1)),
       chunksFor(PNG_1X1),
       new AbortController().signal,
     )
@@ -235,7 +250,7 @@ test('aborted projection cannot write a cache after successful owner cleanup', a
   await withStore(async (store, root) => {
     const session = store.createSession()
     const blocks = await session.prepare(
-      [descriptor(PNG_1X1)],
+      validated(descriptor(PNG_1X1)),
       chunksFor(PNG_1X1),
       new AbortController().signal,
     )

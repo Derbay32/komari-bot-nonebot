@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import ipaddress
 import re
 import socket
@@ -11,7 +10,7 @@ import time
 import warnings
 from dataclasses import dataclass
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args, runtime_checkable
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
@@ -39,7 +38,14 @@ _MAX_ANIMATION_FRAMES = 100
 _ALLOWED_PORTS = frozenset({80, 443})
 _RETRYABLE_STATUS_CODES = frozenset({404, 408, 425, 429, 500, 502, 503, 504})
 _DIRECT_IMAGE_SOURCE_RE = re.compile(r"^https?://", re.IGNORECASE)
-_FORMAT_MIME_TYPES = {
+
+#: 全仓唯一的原生图片媒体类型定义；其它模块必须复用本别名或其派生集合。
+ImageMediaType = Literal["image/jpeg", "image/png", "image/gif", "image/webp"]
+
+#: 由 ``ImageMediaType`` 派生的运行时成员集合，禁止另立副本。
+IMAGE_MEDIA_TYPES: frozenset[str] = frozenset(get_args(ImageMediaType))
+
+_FORMAT_MIME_TYPES: dict[str, ImageMediaType] = {
     "GIF": "image/gif",
     "JPEG": "image/jpeg",
     "PNG": "image/png",
@@ -146,7 +152,7 @@ class ImageDownloadPolicy:
 
 @dataclass(frozen=True)
 class _DownloadOutcome:
-    data_uri: str | None = None
+    image: tuple[ImageMediaType, bytes] | None = None
     retry_reason: str | None = None
     redirect_url: str | None = None
     should_abort: bool = False
@@ -404,7 +410,7 @@ def _get_retry_delay(attempt: int) -> float:
     )
 
 
-def _detect_image_mime_type(data: bytes, max_pixels: int) -> str | None:
+def _detect_image_mime_type(data: bytes, max_pixels: int) -> ImageMediaType | None:
     """按真实文件内容验图并解码全部帧，返回可信 MIME 类型。"""
     try:
         with warnings.catch_warnings():
@@ -515,8 +521,7 @@ async def _handle_download_response(
         )
         return _DownloadOutcome(should_abort=True)
 
-    encoded = base64.b64encode(data).decode("ascii")
-    return _DownloadOutcome(data_uri=f"data:{mime_type};base64,{encoded}")
+    return _DownloadOutcome(image=(mime_type, data))
 
 
 def _handle_non_success_response(
@@ -550,8 +555,8 @@ async def _download_single_image(
     url: str,
     policy: ImageDownloadPolicy | None = None,
     budget: _DownloadBudget | None = None,
-) -> str | None:
-    """下载单张图片并返回经过内容校验的 base64 data URI。"""
+) -> tuple[ImageMediaType, bytes] | None:
+    """下载单张图片并返回经过真实格式与像素校验的规范媒体类型与原始字节。"""
     active_policy = policy or ImageDownloadPolicy()
     active_budget = budget or _DownloadBudget(active_policy.max_total_bytes)
     current_url = url
@@ -594,8 +599,8 @@ async def _download_single_image(
             )
             outcome = _DownloadOutcome(should_abort=True)
 
-        if outcome.data_uri is not None:
-            return outcome.data_uri
+        if outcome.image is not None:
+            return outcome.image
         if outcome.should_abort:
             return None
 
@@ -637,8 +642,8 @@ class ImageDownloadSession:
       并发在途下载共享同一 deadline（重叠墙钟只计一次），全部在途下载结束
       后冻结剩余值，下一批从剩余值继续；无下载活动的等待（例如 LLM 轮次
       之间）不消耗也不重置预算；
-    - ``download()`` 与 ``download_many()`` 走同一会话账本/时限路径，不存在
-      能绕开累计时限的第二套批量实现；
+    - ``download()`` 在同一会话账本/时限路径上重复调用，不存在能绕开累计
+      时限的第二套批量实现；
     - 每个会话实例相互隔离，任务结束调用 ``close()`` 释放连接后丢弃。
     """
 
@@ -691,11 +696,14 @@ class ImageDownloadSession:
         if session is not None:
             await session.close()
 
-    async def _download_attempt(self, url: str) -> str | None:
-        """一次下载尝试：加入共享累计总时限并执行单图下载。
+    async def download(self, url: str) -> tuple[ImageMediaType, bytes] | None:
+        """按需下载单张图片，与其他并发下载共享字节账本与累计总时限。
 
-        信号量等待与下载本体一起落在该批共享 deadline 内；总时限耗尽时
-        返回 ``None``，超时由 ``asyncio.timeout_at`` 取消底层下载协程。
+        返回经 SSRF/重定向/真实 MIME/完整性/像素校验后的规范媒体类型与原始
+        字节；任一环节失败返回 ``None``。同一会话内的多次调用共享同一份字节
+        账本与“下载活动区间并集耗时”累计总时限：并发重叠只计一次、空闲等待
+        不重置预算。信号量等待与下载本体一起落在该批共享 deadline 内；总时限
+        耗尽时返回 ``None``，超时由 ``asyncio.timeout_at`` 取消底层下载协程。
         """
         deadline = await self._time_budget.acquire()
         if deadline is None:
@@ -724,82 +732,3 @@ class ImageDownloadSession:
             return None
         finally:
             await self._time_budget.release()
-
-    async def download(self, url: str) -> str | None:
-        """按需下载单张图片，与其他并发下载共享字节账本与累计总时限。
-
-        返回经 SSRF/重定向/真实 MIME/完整性/像素校验后的 base64 data URI；
-        任一环节失败返回 ``None``。同一会话内的多次调用共享同一份字节账本
-        与“下载活动区间并集耗时”累计总时限：并发重叠只计一次、空闲等待
-        不重置预算。
-        """
-        return await self._download_attempt(url)
-
-    async def download_many(self, urls: list[str]) -> list[str | None]:
-        """并发批量下载并按输入位置返回结果；与 ``download`` 共享同一账本。
-
-        每个索引的下载走与 ``download()`` 相同的 ``_download_attempt``
-        路径（同一字节账本、并发信号量与累计总时限），不存在能绕开累计
-        时限的第二套批量实现。超过 ``max_images`` 的输入位置保持 ``None``
-        并记录警告。
-        """
-        if not urls:
-            return []
-
-        selected_urls = urls[: self.policy.max_images]
-        results: list[str | None] = [None] * len(urls)
-        tasks: list[asyncio.Task[str | None]] = [
-            asyncio.create_task(self._download_attempt(url))
-            for url in selected_urls
-        ]
-        try:
-            selected_results = await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
-        results[: len(selected_results)] = selected_results
-        succeeded = sum(result is not None for result in results)
-        if len(urls) > self.policy.max_images:
-            logger.warning(
-                "[ImageDownloader] 图片数量超过单条消息上限: total={} limit={}",
-                len(urls),
-                self.policy.max_images,
-            )
-        if succeeded < len(urls):
-            logger.warning(
-                "[ImageDownloader] {} / {} 张图片下载成功，响应体累计 {} bytes",
-                succeeded,
-                len(urls),
-                self._budget.consumed_bytes,
-            )
-        return results
-
-
-async def download_images_as_base64_aligned(
-    urls: list[str],
-    policy: ImageDownloadPolicy | None = None,
-) -> list[str | None]:
-    """按输入位置返回下载结果，并对整批图片应用共享资源预算。
-
-    保留给原生批量路径与独立调用方的兼容入口：内部新建一个任务级
-    ``ImageDownloadSession`` 并执行一次性批量下载；无论成功与否都会关闭
-    会话持有的连接（可靠 close，不泄漏 aiohttp 会话）。
-    """
-    active_policy = policy or ImageDownloadPolicy()
-    session_obj = ImageDownloadSession(active_policy)
-    try:
-        return await session_obj.download_many(urls)
-    finally:
-        await session_obj.close()
-
-
-async def download_images_as_base64(
-    urls: list[str],
-    policy: ImageDownloadPolicy | None = None,
-) -> list[str]:
-    """下载图片列表，过滤失败结果；保留给独立调用方的兼容入口。"""
-    aligned_results = await download_images_as_base64_aligned(urls, policy)
-    return [result for result in aligned_results if result is not None]

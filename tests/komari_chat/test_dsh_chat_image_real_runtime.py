@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 from komari_bot.context.redis_store import MessageSchema
 from komari_bot.plugins.komari_chat.config_schema import KomariChatConfigSchema
@@ -34,9 +34,6 @@ from tests.komari_chat.test_native_traceback_safety import (
 service_module = import_module(
     "komari_bot.plugins.komari_chat.services.dsh_chat_service"
 )
-native_module = import_module(
-    "komari_bot.plugins.komari_chat.services.native_image"
-)
 failure_module = import_module(
     "komari_bot.plugins.komari_chat.services.image_failure"
 )
@@ -44,10 +41,15 @@ failure_module = import_module(
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from komari_bot.plugins.komari_chat.services.image_downloader import (
+        ImageMediaType,
+    )
+
 pytestmark = pytest.mark.asyncio
 
 _QUOTED_URL = "https://example.invalid/private/quoted-source?token=quoted-secret"
 _CURRENT_URL = "https://example.invalid/private/current-source?token=current-secret"
+_RAW_BYTE_CANARY = "private-native-real-raw-bytes-canary-2f5b"
 
 
 def _config() -> KomariChatConfigSchema:
@@ -106,6 +108,7 @@ def _source_image(
     size: tuple[int, int],
     color: tuple[int, int, int],
     noise: bool = False,
+    text_canary: str | None = None,
 ) -> bytes:
     buffer = io.BytesIO()
     if noise:
@@ -113,21 +116,34 @@ def _source_image(
         image = Image.frombytes("RGB", size, os.urandom(width * height * 3))
     else:
         image = Image.new("RGB", size, color)
-    image.save(buffer, format=fmt)
+    save_options: dict[str, object] = {}
+    if text_canary is not None:
+        info = PngImagePlugin.PngInfo()
+        info.add_text("canary", text_canary)
+        save_options["pnginfo"] = info
+    image.save(buffer, format=fmt, **save_options)
     return buffer.getvalue()
 
 
-def _data_uri(data: bytes, fmt: str) -> str:
-    media = {"PNG": "image/png", "JPEG": "image/jpeg", "GIF": "image/gif", "WEBP": "image/webp"}[fmt]
-    return f"data:{media};base64,{base64.b64encode(data).decode('ascii')}"
+_MEDIA_BY_FORMAT: dict[str, ImageMediaType] = {
+    "PNG": "image/png",
+    "JPEG": "image/jpeg",
+    "GIF": "image/gif",
+    "WEBP": "image/webp",
+}
+
+
+def _image(data: bytes, fmt: str) -> tuple[ImageMediaType, bytes]:
+    """Trusted raw-byte pair the production downloader yields after validation."""
+    return _MEDIA_BY_FORMAT[fmt], data
 
 
 class _StaticDownloader:
-    def __init__(self, responses: dict[str, str]) -> None:
+    def __init__(self, responses: dict[str, tuple[ImageMediaType, bytes]]) -> None:
         self.responses = responses
         self.calls: list[str] = []
 
-    async def download(self, url: str) -> str | None:
+    async def download(self, url: str) -> tuple[ImageMediaType, bytes] | None:
         self.calls.append(url)
         return self.responses.get(url)
 
@@ -161,14 +177,9 @@ async def test_real_dsh_native_images_use_bounded_chunks_and_source_order(
     assert len(current) > 0
     downloader = _StaticDownloader(
         {
-            _QUOTED_URL: _data_uri(quoted, "PNG"),
-            _CURRENT_URL: _data_uri(current, "JPEG"),
+            _QUOTED_URL: _image(quoted, "PNG"),
+            _CURRENT_URL: _image(current, "JPEG"),
         }
-    )
-    monkeypatch.setattr(
-        native_module,
-        "ImageDownloadSession",
-        lambda _policy: downloader,
     )
     monkeypatch.setattr(
         service_module,
@@ -196,6 +207,7 @@ async def test_real_dsh_native_images_use_bounded_chunks_and_source_order(
             uid_search=_empty_uid,
             favorability_getter=_favorability,
             group_bindings_getter=_group_bindings,
+            image_downloader_factory=lambda _policy: downloader,
         )
         quote = ReplyContext(
             source_side="user",
@@ -273,24 +285,19 @@ async def test_real_dsh_all_four_supported_rasters_are_officially_normalized(
         "image/webp": _source_image("WEBP", size=(24, 24), color=(255, 255, 0)),
     }
     urls: dict[str, str] = {}
-    responses: dict[str, str] = {}
+    responses: dict[str, tuple[ImageMediaType, bytes]] = {}
     for index, (media_type, data) in enumerate(sources.items()):
         url = f"https://example.invalid/image/{index}"
         urls[media_type] = url
-        responses[url] = _data_uri(data, media_type.rsplit("/", 1)[1].upper())
+        responses[url] = _image(data, media_type.rsplit("/", 1)[1].upper())
     downloader = _StaticDownloader(responses)
-    monkeypatch.setattr(
-        native_module,
-        "ImageDownloadSession",
-        lambda _policy: downloader,
-    )
     monkeypatch.setattr(
         service_module,
         "_user_data_config",
         lambda: SimpleNamespace(max_favorability_delta_per_reply=3),
     )
     # Use WebP because the fixture encoder supports every listed source.
-    responses[urls["image/webp"]] = _data_uri(sources["image/webp"], "WEBP")
+    responses[urls["image/webp"]] = _image(sources["image/webp"], "WEBP")
 
     async with running_dsh(
         tmp_path,
@@ -311,6 +318,7 @@ async def test_real_dsh_all_four_supported_rasters_are_officially_normalized(
             uid_search=_empty_uid,
             favorability_getter=_favorability,
             group_bindings_getter=_group_bindings,
+            image_downloader_factory=lambda _policy: downloader,
         )
         result = await service.generate(
             message=_message(0, "四种图片"),
@@ -339,12 +347,7 @@ async def test_text_only_route_receives_official_placeholder_without_a_probe(
 ) -> None:
     """A configured text-only model gets the official placeholder, not probing."""
     source = _source_image("PNG", size=(64, 32), color=(20, 40, 60))
-    downloader = _StaticDownloader({_CURRENT_URL: _data_uri(source, "PNG")})
-    monkeypatch.setattr(
-        native_module,
-        "ImageDownloadSession",
-        lambda _policy: downloader,
-    )
+    downloader = _StaticDownloader({_CURRENT_URL: _image(source, "PNG")})
     monkeypatch.setattr(
         service_module,
         "_user_data_config",
@@ -370,6 +373,7 @@ async def test_text_only_route_receives_official_placeholder_without_a_probe(
             uid_search=_empty_uid,
             favorability_getter=_favorability,
             group_bindings_getter=_group_bindings,
+            image_downloader_factory=lambda _policy: downloader,
         )
         result = await service.generate(
             message=_message(0, "文字模型看图片"),
@@ -408,13 +412,14 @@ async def test_terminal_image_model_failure_maps_to_safe_summary(
     """A terminal image-bearing provider failure is safe and never a text success."""
     from tests.komari_agent.dsh_test_support import HttpErrorResponse
 
-    source = _source_image("PNG", size=(32, 32), color=(1, 2, 3))
-    downloader = _StaticDownloader({_CURRENT_URL: _data_uri(source, "PNG")})
-    monkeypatch.setattr(
-        native_module,
-        "ImageDownloadSession",
-        lambda _policy: downloader,
+    source = _source_image(
+        "PNG",
+        size=(32, 32),
+        color=(1, 2, 3),
+        text_canary=_RAW_BYTE_CANARY,
     )
+    assert _RAW_BYTE_CANARY.encode("ascii") in source
+    downloader = _StaticDownloader({_CURRENT_URL: _image(source, "PNG")})
     monkeypatch.setattr(
         service_module,
         "_user_data_config",
@@ -441,6 +446,7 @@ async def test_terminal_image_model_failure_maps_to_safe_summary(
             uid_search=_empty_uid,
             favorability_getter=_favorability,
             group_bindings_getter=_group_bindings,
+            image_downloader_factory=lambda _policy: downloader,
         )
         with pytest.raises(failure_module.ImageUnderstandingFailureError) as excinfo:
             await service.generate(
@@ -468,12 +474,15 @@ async def test_terminal_image_model_failure_maps_to_safe_summary(
     assert "QUJD" not in rendered
     assert "provider refused" not in rendered
     source_base64 = base64.b64encode(source).decode("ascii")
-    source_data_uri = _data_uri(source, "PNG")
+    source_data_uri = f"data:image/png;base64,{source_base64}"
+    source_repr = repr(source)
     for frame in _iter_komari_chat_frames(excinfo.value):
         frame_locals = _render_frame_locals(frame)
         assert _CURRENT_URL not in frame_locals
         assert source_base64 not in frame_locals
         assert source_data_uri not in frame_locals
+        assert source_repr not in frame_locals
+        assert _RAW_BYTE_CANARY not in frame_locals
         assert "provider refused" not in frame_locals
 
 
@@ -485,12 +494,7 @@ async def test_transient_image_provider_retry_success_does_not_emit_summary(
     from tests.komari_agent.dsh_test_support import HttpErrorResponse
 
     source = _source_image("PNG", size=(32, 32), color=(9, 8, 7))
-    downloader = _StaticDownloader({_CURRENT_URL: _data_uri(source, "PNG")})
-    monkeypatch.setattr(
-        native_module,
-        "ImageDownloadSession",
-        lambda _policy: downloader,
-    )
+    downloader = _StaticDownloader({_CURRENT_URL: _image(source, "PNG")})
     monkeypatch.setattr(
         service_module,
         "_user_data_config",
@@ -517,6 +521,7 @@ async def test_transient_image_provider_retry_success_does_not_emit_summary(
             uid_search=_empty_uid,
             favorability_getter=_favorability,
             group_bindings_getter=_group_bindings,
+            image_downloader_factory=lambda _policy: downloader,
         )
         result = await service.generate(
             message=_message(0, "重试图片"),
@@ -543,12 +548,7 @@ async def test_cancellation_during_image_model_request_releases_owned_cache(
     from tests.komari_agent.dsh_test_support import HangResponse
 
     source = _source_image("PNG", size=(32, 32), color=(4, 5, 6))
-    downloader = _StaticDownloader({_CURRENT_URL: _data_uri(source, "PNG")})
-    monkeypatch.setattr(
-        native_module,
-        "ImageDownloadSession",
-        lambda _policy: downloader,
-    )
+    downloader = _StaticDownloader({_CURRENT_URL: _image(source, "PNG")})
     monkeypatch.setattr(
         service_module,
         "_user_data_config",
@@ -571,6 +571,7 @@ async def test_cancellation_during_image_model_request_releases_owned_cache(
             uid_search=_empty_uid,
             favorability_getter=_favorability,
             group_bindings_getter=_group_bindings,
+            image_downloader_factory=lambda _policy: downloader,
         )
         task = asyncio.create_task(
             service.generate(
@@ -608,12 +609,7 @@ async def test_text_only_placeholder_route_http_failure_stays_generic(
     from tests.komari_agent.dsh_test_support import HttpErrorResponse
 
     source = _source_image("PNG", size=(16, 16), color=(3, 4, 5))
-    downloader = _StaticDownloader({_CURRENT_URL: _data_uri(source, "PNG")})
-    monkeypatch.setattr(
-        native_module,
-        "ImageDownloadSession",
-        lambda _policy: downloader,
-    )
+    downloader = _StaticDownloader({_CURRENT_URL: _image(source, "PNG")})
     monkeypatch.setattr(
         service_module,
         "_user_data_config",
@@ -640,6 +636,7 @@ async def test_text_only_placeholder_route_http_failure_stays_generic(
             uid_search=_empty_uid,
             favorability_getter=_favorability,
             group_bindings_getter=_group_bindings,
+            image_downloader_factory=lambda _policy: downloader,
         )
         with pytest.raises(AgentTaskError) as excinfo:
             await service.generate(

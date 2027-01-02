@@ -56,15 +56,14 @@ from tests.komari_chat.hindsight_recall_support import (
 )
 from tests.komari_chat.test_dsh_chat_image_real_runtime import (
     _config,
-    _data_uri,
     _empty_search,
     _empty_uid,
     _favorability,
     _group_bindings,
+    _image,
     _image_urls,
     _source_image,
     _StaticDownloader,
-    native_module,
     service_module,
 )
 from tests.komari_management.test_dsh_management_real_runtime import (
@@ -174,10 +173,7 @@ class _Lane:
         self.original = self.sentinel.read_bytes()
         self.digest = hashlib.sha256(self.original).digest()
         raster = _source_image("PNG", size=(24, 16), color=(20, 40, 60))
-        self.downloader = _StaticDownloader({_SOURCE: _data_uri(raster, "PNG")})
-        monkeypatch.setattr(
-            native_module, "ImageDownloadSession", lambda _policy: self.downloader
-        )
+        self.downloader = _StaticDownloader({_SOURCE: _image(raster, "PNG")})
         monkeypatch.setattr(
             service_module,
             "_user_data_config",
@@ -269,6 +265,7 @@ class _Lane:
             search_web=search,
             search_available_getter=lambda: True,
             fetch_available_getter=lambda: False,
+            image_downloader_factory=lambda _policy: self.downloader,
         )
         return await service.generate(
             message=MessageSchema(

@@ -96,6 +96,18 @@ test('malformed image descriptors fail before any provider I/O', async () => {
   assert.equal(result.requests, 0)
 })
 
+test('negative zero image index survives the task snapshot and fails before provider I/O', async () => {
+  // JSON text on the wire carries -0 intact; the task-owned snapshot must not
+  // normalize it to +0 before the single cross-process decoder rejects it.
+  const result = await runInvalidImage([descriptor({ index: -0 })], () => ({
+    image_index: 0,
+    offset: 0,
+    data: PNG_1X1.toString('base64'),
+    eof: true,
+  }))
+  assert.equal(result.requests, 0)
+})
+
 test('malformed or changing chunks fail before any provider I/O', async () => {
   const malformed = await runInvalidImage([descriptor()], () => ({
     image_index: 0,

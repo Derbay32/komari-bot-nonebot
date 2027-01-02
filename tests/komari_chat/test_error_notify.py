@@ -165,7 +165,7 @@ def _failure(
 
 def _image_summary() -> ImageFailureSummary:
     return ImageFailureSummary(
-        mode="delegated",
+        mode="native",
         all_images_unavailable=True,
         total_images=1,
         attempted_images=1,
@@ -429,7 +429,7 @@ async def test_image_failure_summary_reuses_shared_notifier_with_no_group_text(
         failure=_failure(
             reaction_sent=False,
             reason_code="ImageUnderstandingFailureError",
-            summary="图片理解失败（mode=delegated）",
+            summary="图片理解失败（mode=native）",
             image_failure_summary=summary,
         ),
         reason="platform_summon",
@@ -442,7 +442,7 @@ async def test_image_failure_summary_reuses_shared_notifier_with_no_group_text(
     assert card.splitlines() == [
         "群: 12345",
         "trace: trace-abc",
-        "图片模式: delegated",
+        "图片模式: native",
         "失败阶段: vision",
         "失败数量: 1",
         "失败类型: vision_failed",
@@ -470,7 +470,7 @@ async def test_image_failure_with_reaction_sends_group_apology_and_one_card(
         failure=_failure(
             reaction_sent=True,
             reason_code="ImageUnderstandingFailureError",
-            summary="图片理解失败（mode=delegated）",
+            summary="图片理解失败（mode=native）",
             image_failure_summary=_image_summary(),
         ),
         reason="platform_summon",
@@ -479,7 +479,7 @@ async def test_image_failure_with_reaction_sends_group_apology_and_one_card(
     _assert_group_reply(bot)
     assert len(bot.send_private_msg_calls) == 1
     card = str(bot.send_private_msg_calls[0]["message"])
-    assert "图片模式: delegated" in card
+    assert "图片模式: native" in card
     assert "失败类型: vision_failed" in card
     assert "任务:" not in card
     assert "阶段: generate" not in card
@@ -496,7 +496,7 @@ async def test_invalid_image_summary_mapping_failure_keeps_group_apology(
     _configure_runtime(monkeypatch)
     bot = _FakeBot()
     invalid_summary = ImageFailureSummary(
-        mode="delegated",
+        mode="native",
         all_images_unavailable=True,
         total_images=1,
         attempted_images=1,
@@ -511,7 +511,7 @@ async def test_invalid_image_summary_mapping_failure_keeps_group_apology(
         failure=_failure(
             reaction_sent=True,
             reason_code="ImageUnderstandingFailureError",
-            summary="图片理解失败（mode=delegated）",
+            summary="图片理解失败（mode=native）",
             image_failure_summary=invalid_summary,
         ),
         reason="platform_summon",
@@ -535,7 +535,7 @@ async def test_invalid_image_summary_mapping_failure_without_reaction_sends_noth
     _configure_runtime(monkeypatch)
     bot = _FakeBot()
     invalid_summary = ImageFailureSummary(
-        mode="delegated",
+        mode="native",
         all_images_unavailable=True,
         total_images=1,
         attempted_images=1,
@@ -647,7 +647,7 @@ async def test_image_failure_redis_fail_open_keeps_private_card(
     assert bot.call_api_calls == []
     assert len(bot.send_private_msg_calls) == 1
     card = str(bot.send_private_msg_calls[0]["message"])
-    assert "图片模式: delegated" in card
+    assert "图片模式: native" in card
 
 
 @pytest.mark.asyncio
@@ -727,7 +727,7 @@ async def test_process_message_success_with_image_failures_notifies_once(
     assert notification.group_text is None
     assert notification.task_kind == "chat_reply"
     expected_diagnostic = ImageFailureDiagnostic(
-        mode="delegated",
+        mode="native",
         failed_count=1,
         stages=("vision",),
         error_types=("vision_failed",),
