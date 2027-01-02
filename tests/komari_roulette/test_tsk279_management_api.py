@@ -20,6 +20,7 @@ from __future__ import annotations
 import builtins
 import importlib
 import json
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -31,7 +32,10 @@ from komari_bot.management.management_audit import (
     management_audit_span,
 )
 from komari_bot.plugins.komari_management.config_schema import ManagementConfig
-from komari_bot.plugins.komari_roulette.runtime import RouletteObservation
+from komari_bot.plugins.komari_roulette.runtime import (
+    FAULT_REASON_CODES,
+    RouletteObservation,
+)
 
 from .tsk279_management_support import (
     DISCREPANCY_CODES,
@@ -72,6 +76,7 @@ from .tsk279_management_support import (
     registered_api_routes,
     required_attr,
 )
+from .tsk279_support import LEAKY_FAULT_TOKENS, runtime_recording_fault
 
 APP_ID = "tsk279-c2-app"
 GROUP_OPENID = "tsk279-c2-group"
@@ -224,6 +229,40 @@ async def test_status_returns_every_lifecycle_state_through_the_real_getter(
         foreign = await client.get(STATUS_PATH, headers=auth_headers(FOREIGN_TOKEN))
         assert foreign.status_code == 403, foreign.text
     assert plane.audit.events == []
+
+
+@pytest.mark.parametrize("code", sorted(FAULT_REASON_CODES))
+async def test_status_observes_every_closed_fault_code_without_leaking(
+    monkeypatch: pytest.MonkeyPatch,
+    code: str,
+) -> None:
+    """每一个封闭故障码都能经真实生产路径到达 ``GET /status``。
+
+    每个码都由**生产边界**（依赖装配、周期扫描/保留、待确认读取、有界关闭或
+    未分类的计数读取）产生，绝不调用 ``note_fault("...")`` 伪造；HTTP 响应体
+    必须携带该聚合计数，且不回显异常正文或身份。
+    """
+
+    from komari_bot.plugins.komari_roulette import lifecycle
+
+    runtime = await runtime_recording_fault(code)
+    try:
+        monkeypatch.setattr(lifecycle._state, "app", SimpleNamespace(runtime=runtime))
+        plane = build_control_plane()
+        async with asgi_client(plane.app) as client:
+            response = await client.get(
+                STATUS_PATH, headers=auth_headers(READER_TOKEN)
+            )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert set(body) == STATUS_RESPONSE_FIELDS, body
+        counts = dict(body["fault_counts"])
+        assert counts.get(code, 0) >= 1, (code, counts)
+        rendered = json.dumps(body, ensure_ascii=False)
+        for token in LEAKY_FAULT_TOKENS:
+            assert token not in rendered, (token, rendered)
+    finally:
+        await runtime.close()
 
 
 async def test_status_fails_closed_when_no_application_owns_the_runtime() -> None:

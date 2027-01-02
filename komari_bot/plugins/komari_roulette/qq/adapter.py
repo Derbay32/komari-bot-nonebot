@@ -339,6 +339,40 @@ class RouletteQQAdapter:
         await self._service.mark_not_delivered(claim)
         return False
 
+    async def _async_gate_allowed(
+        self,
+        claim: FulfillmentClaim,
+        *,
+        phase: str,
+        check: Callable[[], Awaitable[bool]],
+    ) -> bool:
+        """Run one awaited post-claim authority check, converging the claim.
+
+        Both awaited post-claim gates (the per-call business recheck R10 and the
+        DB-clock credential-window recheck R11) share this one scaffold: a
+        raising check is fail-closed under a constant-label warning, a ``False``
+        answer is a real rejection, and either outcome records ``NOT_DELIVERED``
+        so nothing stays stuck in ``PENDING_CONFIRMATION``.  ``asyncio.
+        CancelledError`` is a cancellation, not a rejected check.
+        """
+
+        try:
+            allowed = await check()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning(
+                "[Roulette] {}失败，故障关闭: error_type={}",
+                phase,
+                type(error).__name__,
+            )
+            await self._service.mark_not_delivered(claim)
+            return False
+        if not allowed:
+            await self._service.mark_not_delivered(claim)
+            return False
+        return True
+
     async def _effect_allowed(
         self,
         claim: FulfillmentClaim,
@@ -346,53 +380,33 @@ class RouletteQQAdapter:
     ) -> bool:
         """Final per-call authority recheck after the claim, before the network.
 
-        Resolved for *this* receipt (the closure captured the original token), so
-        two concurrent groups never share a decision.  A rejected or raising
-        recheck records ``NOT_DELIVERED`` instead of leaving the claim stuck in
-        ``PENDING_CONFIRMATION``; a cancellation is a cancellation.
+        R10 in the pinned order.  Resolved for *this* receipt (the closure
+        captured the original token), so two concurrent groups never share a
+        decision.
         """
 
-        try:
-            allowed = await self._runtime.check_qq_business_effect(token)
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            logger.warning(
-                "[Roulette] 发送前最终裁决失败，故障关闭: error_type={}",
-                type(error).__name__,
-            )
-            await self._service.mark_not_delivered(claim)
-            return False
-        if not allowed:
-            await self._service.mark_not_delivered(claim)
-            return False
-        return True
+        async def check() -> bool:
+            return await self._runtime.check_qq_business_effect(token)
+
+        return await self._async_gate_allowed(
+            claim,
+            phase="发送前最终裁决",
+            check=check,
+        )
 
     async def _window_allowed(self, claim: FulfillmentClaim) -> bool:
         """Authoritative pre-send credential-window recheck from the DB clock.
 
-        This is the *last* remote/DB authority and runs immediately before any
-        network call: the claim alone is not enough authority, so a ``False``
-        answer or a raising check converges the claim to ``NOT_DELIVERED``
-        without re-claiming.  ``asyncio.CancelledError`` is a cancellation, not a
-        rejected check.  Nothing after it may touch the network or database.
+        R11 in the pinned order: this is the *last* remote/DB authority and runs
+        immediately before any network call, so the claim alone is never treated
+        as authority.  Nothing after it may touch the network or database.
         """
 
-        try:
-            allowed = await self._service.check_fulfillment_window(claim)
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            logger.warning(
-                "[Roulette] 发送前凭证窗口重核失败，故障关闭: error_type={}",
-                type(error).__name__,
-            )
-            await self._service.mark_not_delivered(claim)
-            return False
-        if not allowed:
-            await self._service.mark_not_delivered(claim)
-            return False
-        return True
+        return await self._async_gate_allowed(
+            claim,
+            phase="发送前凭证窗口重核",
+            check=lambda: self._service.check_fulfillment_window(claim),
+        )
 
     # ------------------------------------------------------------------
     # Internals

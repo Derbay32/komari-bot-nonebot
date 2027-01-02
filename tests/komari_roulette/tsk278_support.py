@@ -521,14 +521,25 @@ def message_markdown_content(message: Any) -> str:
     return str(getattr(message, "content", message))
 
 
-def message_keyboard_rows(message: Any) -> list[list["ButtonSpec"]]:
-    """Extract flattened keyboard rows from a real QQ Message payload."""
+def message_keyboard_payload(message: Any) -> dict[str, Any]:
+    """Serialize a message's real QQ ``MessageKeyboard`` as the SDK dict.
+
+    The ADR-0013 cases must read the *real* SDK model
+    (``keyboard.model_dump(exclude_none=True)``) instead of a test-only
+    projection, so every required button field is verified verbatim on the
+    payload the adapter really hands to ``post_group_messages``.
+    """
+
     if isinstance(message, Message):
         for segment in message:
             if segment.type == "keyboard":
-                return flatten_keyboard(segment.data["keyboard"])
+                payload = segment.data["keyboard"].model_dump(exclude_none=True)
+                assert isinstance(payload, dict)
+                return cast("dict[str, Any]", payload)
         raise AssertionError("no keyboard segment in message")  # noqa: TRY003
-    return flatten_keyboard(message)
+    payload = message.model_dump(exclude_none=True)
+    assert isinstance(payload, dict)
+    return cast("dict[str, Any]", payload)
 
 
 # ---------------------------------------------------------------------------

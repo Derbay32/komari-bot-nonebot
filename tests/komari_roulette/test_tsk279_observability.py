@@ -26,6 +26,7 @@ from komari_bot.plugins.komari_roulette.qq.renderer import build_live_reply_proj
 
 from .command_support import PG_REQUIRED
 from .tsk279_support import (
+    LEAKY_FAULT_TOKENS,
     RUNTIME_MODULE,
     ScriptedMaintenance,
     Tsk279Harness,
@@ -33,19 +34,14 @@ from .tsk279_support import (
     harness_fixture_body,
     load_module,
     load_symbol,
+    runtime_recording_fault,
     seed_aged_receipt,
 )
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-_LEAKY_TOKENS = (
-    "SECRET-OPENID-123",
-    "SECRET-BODY-456",
-    "SECRET-KEY-789",
-    "SECRET-CHAMBER",
-    "SECRET-REWARD",
-)
+_LEAKY_TOKENS = LEAKY_FAULT_TOKENS
 
 
 def _runtime_api() -> dict[str, Any]:
@@ -420,7 +416,7 @@ async def test_storage_unavailable_is_recorded_at_startup() -> None:
     runtime_module = load_module(RUNTIME_MODULE)
     with (
         patch.object(runtime_module, "shared_session_factory", _stub_session_factory),
-        patch.object(runtime_module, "_orm_reachable", _never_ready),
+        patch.object(runtime_module, "_orm_reachable", _storage_unavailable),
     ):
         app = await api["RouletteRuntime"].create(
             live_reply_projector_factory=build_live_reply_projector,
@@ -445,7 +441,7 @@ async def test_config_unavailable_is_recorded_at_startup() -> None:
 
     with (
         patch.object(runtime_module, "shared_session_factory", _stub_session_factory),
-        patch.object(runtime_module, "_orm_reachable", _always_ready),
+        patch.object(runtime_module, "_orm_reachable", _storage_ready),
         patch.object(runtime_module, "acquire_roulette_config_manager", failing_acquire),
     ):
         app = await api["RouletteRuntime"].create(
@@ -467,13 +463,17 @@ async def test_admission_unavailable_is_recorded_at_startup() -> None:
     config = RecordingConfig()
     with (
         patch.object(runtime_module, "shared_session_factory", _stub_session_factory),
-        patch.object(runtime_module, "_orm_reachable", _always_ready),
+        patch.object(runtime_module, "_orm_reachable", _storage_ready),
         patch.object(
             runtime_module,
             "acquire_roulette_config_manager",
             lambda: config,
         ),
-        patch.object(runtime_module, "_dependencies_ready", _never_ready),
+        patch.object(
+            runtime_module,
+            "_check_dependencies",
+            _admission_unavailable,
+        ),
     ):
         app = await api["RouletteRuntime"].create(
             live_reply_projector_factory=build_live_reply_projector,
@@ -506,7 +506,7 @@ async def test_scan_failed_is_recorded_only_by_the_periodic_entry() -> None:
     await runtime.start()
     worker.tick_error = RuntimeError(_leaky_round_message())
     runtime_module = load_module(RUNTIME_MODULE)
-    with patch.object(runtime_module, "_dependencies_ready", _always_ready):
+    with patch.object(runtime_module, "_check_dependencies", _ready_dependencies):
         await runtime.run_scan_tick()
     counts = _fault_counts(runtime)
     assert counts["scan_failed"] == 1
@@ -554,99 +554,100 @@ def test_unexpected_fault_is_the_fallback_for_an_unknown_reason() -> None:
 
 
 async def test_every_closed_fault_code_is_reachable_from_a_real_site() -> None:
-    """Coverage guard: no code in ``FAULT_REASON_CODES`` is dead.
+    """Coverage guard: every code in ``FAULT_REASON_CODES`` has a real producer.
 
-    The assertion is a superset check so a future code that is wired into an
-    additional site cannot make this guard fail spuriously, while a code that
-    loses its only producer does.
+    Each code is driven through the production boundary that classifies it
+    (dependency assembly, the periodic scan/retention entries, the pending read,
+    the bounded shutdown or an unexpected counter shape) - never through a
+    synthetic ``note_fault("...")`` call - and the guard also proves the counter
+    reaches the public observation without leaking exception text or identity.
     """
 
     api = _runtime_api()
     observed: set[str] = set()
-    runtime_module = load_module(RUNTIME_MODULE)
-
-    with (
-        patch.object(runtime_module, "shared_session_factory", _stub_session_factory),
-        patch.object(runtime_module, "_orm_reachable", _never_ready),
-    ):
-        bootstrap = await api["RouletteRuntime"].create(
-            live_reply_projector_factory=build_live_reply_projector,
-        )
-    observed |= set(dict(bootstrap.runtime.snapshot().fault_counts))
-    await bootstrap.runtime.close()
-
-    def failing_acquire() -> Any:
-        message = "config acquisition failed (coverage)"
-        raise RuntimeError(message)
-
-    with (
-        patch.object(runtime_module, "shared_session_factory", _stub_session_factory),
-        patch.object(runtime_module, "_orm_reachable", _always_ready),
-        patch.object(
-            runtime_module, "acquire_roulette_config_manager", failing_acquire
-        ),
-    ):
-        broken_config = await api["RouletteRuntime"].create(
-            live_reply_projector_factory=build_live_reply_projector,
-        )
-    observed |= set(dict(broken_config.runtime.snapshot().fault_counts))
-    await broken_config.runtime.close()
-
-    with (
-        patch.object(runtime_module, "shared_session_factory", _stub_session_factory),
-        patch.object(runtime_module, "_orm_reachable", _always_ready),
-        patch.object(
-            runtime_module,
-            "acquire_roulette_config_manager",
-            lambda: RecordingConfig(),
-        ),
-        patch.object(runtime_module, "_dependencies_ready", _never_ready),
-    ):
-        degraded = await api["RouletteRuntime"].create(
-            live_reply_projector_factory=build_live_reply_projector,
-        )
-    observed |= set(dict(degraded.runtime.snapshot().fault_counts))
-    await degraded.runtime.close()
-
-    worker = ScriptedMaintenance()
-    runtime = _runtime(worker=worker, session_factory=None)
-    await runtime.start()
-    worker.tick_error = RuntimeError("scan failure (coverage)")
-    with patch.object(runtime_module, "_dependencies_ready", _always_ready):
-        await runtime.run_scan_tick()
-    worker.tick_error = None
-    worker.cleanup_error = RuntimeError("cleanup failure (coverage)")
-    await runtime.run_cleanup()
-    runtime.note_fault("unknown-code-from-a-future-caller")
-    observed |= set(dict(runtime.snapshot().fault_counts))
-    await runtime.close()
-
-    recovery = ScriptedMaintenance()
-    recovery.tick_error = RuntimeError("initial recovery failure (coverage)")
-    failing = _runtime(worker=recovery)
-    await failing.start()
-    observed |= set(dict(failing.snapshot().fault_counts))
-    await failing.close()
-
-    broken = ScriptedMaintenance()
-
-    def unreadable_rounds() -> set[Any]:
-        message = "round registry unavailable (coverage)"
-        raise RuntimeError(message)
-
-    broken.in_flight_rounds = unreadable_rounds  # type: ignore[method-assign]
-    shutdown = _runtime(worker=broken)
-    await shutdown.start()
-    await shutdown.close()
-    observed |= set(dict(shutdown.snapshot().fault_counts))
+    for code in sorted(api["FAULT_REASON_CODES"]):
+        runtime = await runtime_recording_fault(code)
+        try:
+            observation = runtime.get_observation()
+            counts = dict(observation.fault_counts)
+            assert counts.get(code, 0) >= 1, (code, counts)
+            assert set(counts) <= api["FAULT_REASON_CODES"], (code, counts)
+            _assert_no_leak(observation.as_dict())
+            observed |= set(counts)
+        finally:
+            await runtime.close()
 
     assert observed >= api["FAULT_REASON_CODES"]
     assert observed <= api["OBSERVATION_REASON_CODES"]
 
 
-async def _always_ready() -> bool:
+async def test_mid_run_orm_outage_is_storage_unavailable_not_admission() -> None:
+    """A post-startup shared-ORM outage is a *storage* fault, never admission.
+
+    The dependency classifier must report the storage reason so a started (or
+    degraded) runtime revokes business authority with ``storage_unavailable``.
+    Collapsing the barrier into one boolean would mislabel a mid-run ORM outage
+    as ``admission_unavailable`` and send an operator to the wrong dependency.
+    """
+
+    runtime_module = load_module(RUNTIME_MODULE)
+    worker = ScriptedMaintenance()
+    runtime = _runtime(worker=worker)
+    await runtime.start()
+    assert runtime.accepting is True
+    ticks_before = worker.tick_calls
+
+    with patch.object(runtime_module, "_orm_reachable", _storage_unavailable):
+        assert await runtime.run_scan_tick() is False
+
+    observation = runtime.get_observation()
+    assert observation.runtime_status == "failed"
+    assert observation.runtime_reason == "storage_unavailable"
+    counts = dict(observation.fault_counts)
+    assert counts["storage_unavailable"] == 1
+    assert "admission_unavailable" not in counts
+    _assert_no_leak(observation.as_dict())
+    assert runtime.accepting is False
+    assert worker.tick_calls == ticks_before, (
+        "a storage outage must fail closed before dispatching a recovery page"
+    )
+    await runtime.close()
+
+
+async def test_recovered_storage_lets_the_next_scan_dispatch_recovery() -> None:
+    """A readable ORM after the outage recovers through the same periodic entry."""
+
+    runtime_module = load_module(RUNTIME_MODULE)
+    worker = ScriptedMaintenance()
+    runtime = _runtime(worker=worker)
+    await runtime.start()
+
+    with patch.object(runtime_module, "_orm_reachable", _storage_unavailable):
+        assert await runtime.run_scan_tick() is False
+    assert runtime.get_observation().runtime_reason == "storage_unavailable"
+
+    with patch.object(runtime_module, "_check_dependencies", _ready_dependencies):
+        assert await runtime.run_scan_tick() is True
+
+    recovered = runtime.get_observation()
+    assert recovered.runtime_status == "ready"
+    assert recovered.runtime_reason is None
+    assert recovered.latest_scan is not None
+    assert runtime.accepting is True
+    await runtime.close()
+
+
+async def _storage_ready() -> bool:
     return True
 
 
-async def _never_ready() -> bool:
+async def _storage_unavailable() -> bool:
     return False
+
+
+async def _ready_dependencies() -> str | None:
+    return None
+
+
+async def _admission_unavailable() -> str | None:
+    return "admission_unavailable"

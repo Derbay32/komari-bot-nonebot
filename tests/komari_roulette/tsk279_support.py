@@ -22,7 +22,8 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Self, cast
+from unittest.mock import patch
 from uuid import uuid4
 
 from sqlalchemy import text
@@ -64,10 +65,12 @@ _SCOPE_TABLES: tuple[str, ...] = (
 __all__ = [
     "CONFIG_SCHEMA_MODULE",
     "COPY_POOL_MODULE",
+    "LEAKY_FAULT_TOKENS",
     "MAINTENANCE_MODULE",
     "PG_REQUIRED",
     "RENDERER_MODULE",
     "RUNTIME_MODULE",
+    "ExplodingCleanupResult",
     "ScriptedConfig",
     "ScriptedCopyRandom",
     "ScriptedMaintenance",
@@ -84,9 +87,20 @@ __all__ = [
     "load_module",
     "load_symbol",
     "pg_now",
+    "runtime_recording_fault",
     "scope_counts",
     "seed_aged_receipt",
+    "zero_pending_session_factory",
 ]
+
+#: Canaries that must never reach a projected observation or an HTTP body.
+LEAKY_FAULT_TOKENS: tuple[str, ...] = (
+    "SECRET-OPENID-123",
+    "SECRET-BODY-456",
+    "SECRET-KEY-789",
+    "SECRET-CHAMBER",
+    "SECRET-REWARD",
+)
 
 
 def load_module(module_path: str) -> Any:
@@ -294,6 +308,202 @@ def build_runtime(
         maintenance=cast("Any", maintenance),
         session_factory=cast("Any", session_factory),
     )
+
+
+class ExplodingCleanupResult:
+    """A cleanup result whose counter read raises an *unclassified* error.
+
+    ``RouletteRuntime._note_cleanup`` reads the safe counters through
+    ``getattr``; a result that explodes on that read is a real production
+    boundary: the exception must be routed through ``note_fault(error)`` ->
+    ``safe_fault_projection`` (``unexpected_fault``) instead of escaping.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        message = f"unreadable cleanup field {name} body={LEAKY_FAULT_TOKENS[1]}"
+        raise ValueError(message)
+
+
+class _ZeroPendingSession:
+    """Read-only pending counter session: the case owns no receipt rows."""
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc_info: object) -> bool:
+        return False
+
+    async def scalar(self, *_args: Any, **_kwargs: Any) -> int:
+        return 0
+
+
+def zero_pending_session_factory() -> _ZeroPendingSession:
+    """A session factory whose pending count is a real (empty) read."""
+
+    return _ZeroPendingSession()
+
+
+def _never_open_session() -> Any:
+    """A session factory an assembly-only case must never open."""
+
+    message = "no shared session is used by this assembly case"
+    raise RuntimeError(message)
+
+
+def _unused_session_factory() -> Any:
+    """``shared_session_factory`` replacement returning a never-used factory."""
+
+    return _never_open_session
+
+
+async def _reachable_orm() -> bool:
+    return True
+
+
+async def _unreachable_orm() -> bool:
+    return False
+
+
+async def _ready_dependencies() -> str | None:
+    return None
+
+
+def _failing_config_acquisition() -> Any:
+    message = f"config acquisition failed api_key={LEAKY_FAULT_TOKENS[2]}"
+    raise RuntimeError(message)
+
+
+def _not_ready_binding() -> Any:
+    return SimpleNamespace(is_ready=False)
+
+
+def _reply_projector_factory() -> Any:
+    from komari_bot.plugins.komari_roulette.qq.renderer import (
+        build_live_reply_projector,
+    )
+
+    return build_live_reply_projector
+
+
+async def runtime_recording_fault(code: str) -> Any:  # noqa: PLR0911 一个码一个真实生产入口
+    """Drive one real runtime owner through the site that records ``code``.
+
+    Every closed fault code is produced by the *production* boundary that
+    classifies it - dependency assembly, the periodic scan/cleanup entries, the
+    pending read, the bounded shutdown or an unexpected counter shape - never by
+    a synthetic ``note_fault("...")`` call.  The returned runtime stays owned by
+    the caller, which reads the public observation and closes it.
+    """
+
+    from komari_bot.plugins import character_binding
+    from komari_bot.plugins.komari_roulette.runtime import RouletteRuntime
+
+    runtime_module = load_module(RUNTIME_MODULE)
+
+    def new_runtime(
+        *,
+        config: ScriptedConfig | None = None,
+        worker: ScriptedMaintenance | None = None,
+        session_factory: object = zero_pending_session_factory,
+    ) -> Any:
+        return build_runtime(
+            config_manager=config if config is not None else ScriptedConfig(),
+            maintenance=worker if worker is not None else ScriptedMaintenance(),
+            session_factory=session_factory,
+        )
+
+    match code:
+        case "storage_unavailable":
+            with (
+                patch.object(
+                    runtime_module,
+                    "shared_session_factory",
+                    _unused_session_factory,
+                ),
+                patch.object(runtime_module, "_orm_reachable", _unreachable_orm),
+            ):
+                app = await RouletteRuntime.create(
+                    live_reply_projector_factory=_reply_projector_factory(),
+                )
+            return app.runtime
+        case "config_unavailable":
+            with (
+                patch.object(
+                    runtime_module,
+                    "shared_session_factory",
+                    _unused_session_factory,
+                ),
+                patch.object(runtime_module, "_orm_reachable", _reachable_orm),
+                patch.object(
+                    runtime_module,
+                    "acquire_roulette_config_manager",
+                    _failing_config_acquisition,
+                ),
+            ):
+                app = await RouletteRuntime.create(
+                    live_reply_projector_factory=_reply_projector_factory(),
+                )
+            return app.runtime
+        case "admission_unavailable":
+            runtime = new_runtime()
+            await runtime.start()
+            with (
+                patch.object(runtime_module, "_orm_reachable", _reachable_orm),
+                patch.object(
+                    character_binding,
+                    "get_binding_manager",
+                    _not_ready_binding,
+                ),
+            ):
+                assert await runtime.run_scan_tick() is False
+            return runtime
+        case "recovery_failed":
+            worker = ScriptedMaintenance()
+            worker.tick_error = RuntimeError("initial recovery failure")
+            runtime = new_runtime(worker=worker)
+            await runtime.start()
+            return runtime
+        case "scan_failed":
+            worker = ScriptedMaintenance()
+            runtime = new_runtime(worker=worker)
+            await runtime.start()
+            worker.tick_error = RuntimeError("periodic scan failure")
+            with patch.object(runtime_module, "_check_dependencies", _ready_dependencies):
+                assert await runtime.run_scan_tick() is True
+            return runtime
+        case "cleanup_failed":
+            worker = ScriptedMaintenance()
+            runtime = new_runtime(worker=worker)
+            await runtime.start()
+            worker.cleanup_error = RuntimeError("retention drain failure")
+            assert await runtime.run_cleanup() is None
+            return runtime
+        case "pending_unavailable":
+            runtime = new_runtime(session_factory=None)
+            await runtime.start()
+            return runtime
+        case "runtime_failed":
+            worker = ScriptedMaintenance()
+
+            def unreadable_rounds() -> set[Any]:
+                message = f"round registry unavailable body={LEAKY_FAULT_TOKENS[1]}"
+                raise RuntimeError(message)
+
+            worker.in_flight_rounds = unreadable_rounds  # type: ignore[method-assign]
+            runtime = new_runtime(worker=worker)
+            await runtime.start()
+            await runtime.close()
+            return runtime
+        case "unexpected_fault":
+            worker = ScriptedMaintenance()
+            worker.cleanups.append(ExplodingCleanupResult())
+            runtime = new_runtime(worker=worker)
+            await runtime.start()
+            assert await runtime.run_cleanup() is None
+            return runtime
+        case _:
+            message = f"{code} has no production fault producer (TSK-253 guard)"
+            raise AssertionError(message)
 
 
 async def cancel_and_join(

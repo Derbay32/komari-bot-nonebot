@@ -49,7 +49,7 @@ from .tsk278_support import (
     make_direct_event,
     make_group_at_event,
     make_plain_group_event,
-    message_keyboard_rows,
+    message_keyboard_payload,
     message_markdown_content,
     projection,
     receipt,
@@ -223,15 +223,25 @@ def test_build_qq_message_with_frozen_keyboard_carries_the_real_segment() -> Non
     message = build_qq_message(frozen)
 
     assert has_keyboard_segment(message) is True
-    rows = message_keyboard_rows(message)
-    assert [[button.label for button in row] for row in rows] == [["🔫开枪"]]
-    button = rows[0][0]
-    # ADR-0013: the full explicit field set, never a client-default.
-    assert button.data == "/轮盘 开枪"
-    assert button.action_type == 2
-    assert button.permission_type == 2
-    assert button.reply is False
-    assert button.enter is False
+    # ADR-0013: assert on the *real* SDK serialized payload (the model the
+    # adapter hands to ``post_group_messages``), never on a test-only helper
+    # projection or a truthiness check.
+    payload = message_keyboard_payload(message)
+    rows = payload["content"]["rows"]
+    assert [
+        [button["render_data"]["label"] for button in row["buttons"]]
+        for row in rows
+    ] == [["🔫开枪"]]
+    button = rows[0]["buttons"][0]
+    assert button["render_data"]["label"] == "🔫开枪"
+    assert button["render_data"]["visited_label"] == "🔫开枪"
+    assert button["render_data"]["style"] == 0
+    assert button["action"]["type"] == 2
+    assert button["action"]["permission"]["type"] == 2
+    assert button["action"]["data"] == "/轮盘 开枪"
+    assert button["action"]["unsupport_tips"] == "当前客户端不支持此按钮。"
+    assert button["action"]["reply"] is False
+    assert button["action"]["enter"] is False
 
 
 def test_build_qq_message_with_empty_rows_carries_no_keyboard() -> None:

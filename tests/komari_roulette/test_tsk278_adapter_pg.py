@@ -60,7 +60,6 @@ from .tsk278_support import (
     ScriptedQQBot,
     admission_state,
     business_token,
-    flatten_keyboard,
     make_group_at_event,
     make_real_group_at_event,
     script_admission,
@@ -381,19 +380,24 @@ async def test_adapter_sends_the_real_sdk_button_payload(
         assert payload["msg_seq"] == 1
         assert payload["markdown"].content
 
-        rows = flatten_keyboard(payload["keyboard"])
-        assert [[button.label for button in row] for row in rows] == [["🔫开枪"]]
-        button = rows[0][0]
-        assert button.data == "/轮盘 开枪"
-        assert button.action_type == 2
-        assert button.permission_type == 2
-        assert button.reply is False
-        assert button.enter is False
-
-        raw_button = payload["keyboard"].content.rows[0].buttons[0]
-        assert raw_button.render_data.visited_label == "🔫开枪"
-        assert raw_button.render_data.style == 0
-        assert raw_button.action.unsupport_tips
+        # ADR-0013: assert on the real QQ SDK serialized payload (the exact
+        # dictionary ``post_group_messages`` receives), field by field.
+        keyboard = payload["keyboard"].model_dump(exclude_none=True)
+        rows = keyboard["content"]["rows"]
+        assert [
+            [button["render_data"]["label"] for button in row["buttons"]]
+            for row in rows
+        ] == [["🔫开枪"]]
+        button = rows[0]["buttons"][0]
+        assert button["render_data"]["label"] == "🔫开枪"
+        assert button["render_data"]["visited_label"] == "🔫开枪"
+        assert button["render_data"]["style"] == 0
+        assert button["action"]["type"] == 2
+        assert button["action"]["permission"]["type"] == 2
+        assert button["action"]["data"] == "/轮盘 开枪"
+        assert button["action"]["unsupport_tips"] == "当前客户端不支持此按钮。"
+        assert button["action"]["reply"] is False
+        assert button["action"]["enter"] is False
         assert (
             await _fulfillment_state(harness, current, "adapter-buttons-1")
             == "DELIVERED"

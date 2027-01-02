@@ -114,14 +114,6 @@ def _take_startup_tasks() -> set[asyncio.Task[Any]]:
     return tasks
 
 
-def _note_runtime_fault(reason_code: str) -> None:
-    """Aggregate one framework-level fault on the still-installed owner."""
-
-    app = _state.app
-    if app is not None:
-        app.runtime.note_fault(reason_code)
-
-
 def get_roulette_application() -> RouletteApplication | None:
     """Return the installed application, or ``None`` when it is not live."""
 
@@ -153,9 +145,14 @@ def _install_qq(app: RouletteApplication) -> None:
     Both authority checks (the pure-local switch/stop predicate and the
     per-effect business recheck) live on the runtime owner, so the composition
     root wires exactly two collaborators and owns no gate closure of its own.
+
+    The installed flag is claimed *here*, by the one place that really installs
+    the adapter: a failed install must never look installed, otherwise the
+    periodic entry would stop retrying it.
     """
 
     install_roulette_qq_adapter(service=app.service, runtime=app.runtime)
+    _state.qq_installed = True
 
 
 # ---------------------------------------------------------------------------
@@ -170,29 +167,66 @@ async def _recovery_entry() -> None:
     when it is still down; the QQ dispatch runtime is only installed once that
     barrier is genuinely ready *and* the generation still matches, so a shutdown
     that completed during the scan can never be followed by a late install.
+
+    The owner slot is live here, so both an exception escaping the runtime layer
+    and a failing install are recorded on that owner instead of being dropped or
+    raised into APScheduler: ``note_fault(error)`` classifies an unexpected
+    exception, and a refused install is the classified ``runtime_failed``.
     """
 
     app = _state.app
     if app is None:
         return
     generation = _state.generation
-    ready = await app.runtime.run_scan_tick()
+    try:
+        ready = await app.runtime.run_scan_tick()
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.warning(
+            "[Roulette] 周期扫描出现未分类异常，故障已记录: error_type={}",
+            type(error).__name__,
+        )
+        app.runtime.note_fault(error)
+        return
     if not ready:
         return
     if _state.app is not app or _state.generation != generation:
         return
-    if not _state.qq_installed:
+    if _state.qq_installed:
+        return
+    try:
         _install_qq(app)
-        _state.qq_installed = True
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.warning(
+            "[Roulette] QQ 适配器安装失败，故障已记录: error_type={}",
+            type(error).__name__,
+        )
+        app.runtime.note_fault(RUNTIME_FAILED_REASON)
 
 
 async def _cleanup_entry() -> None:
-    """Owned daily 04:00 retention entry: drain the backlog in bounded pages."""
+    """Owned daily 04:00 retention entry: drain the backlog in bounded pages.
+
+    An exception that still escapes the runtime layer is projected onto the live
+    owner as ``unexpected_fault`` instead of escaping into APScheduler.
+    """
 
     app = _state.app
     if app is None:
         return
-    await app.runtime.run_cleanup()
+    try:
+        await app.runtime.run_cleanup()
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.warning(
+            "[Roulette] 周期保留清理出现未分类异常，故障已记录: error_type={}",
+            type(error).__name__,
+        )
+        app.runtime.note_fault(error)
 
 
 def _register_owned_jobs() -> None:
@@ -219,13 +253,14 @@ def _register_owned_jobs() -> None:
     )
 
 
-def _remove_owned_jobs() -> None:
+def _remove_owned_jobs(app: RouletteApplication | None) -> None:
     """Remove only the two owned jobs, tolerating an already-absent job.
 
     Deliberately uses ``remove_job`` (never ``get_job``) so any scheduler
     exposing only the APScheduler removal surface keeps working, and repeated /
     foreign-scheduler shutdowns stay idempotent.  Any other removal failure is a
-    real runtime fault and is aggregated as ``runtime_failed``.
+    real runtime fault and is aggregated as ``runtime_failed`` on the
+    application that owned the jobs (the process slot may already be cleared).
     """
 
     for job_id in (RECOVERY_JOB_ID, CLEANUP_JOB_ID):
@@ -238,7 +273,8 @@ def _remove_owned_jobs() -> None:
                 "[Roulette] 注销自有周期任务失败: error_type={}",
                 type(error).__name__,
             )
-            _note_runtime_fault(RUNTIME_FAILED_REASON)
+            if app is not None:
+                app.runtime.note_fault(RUNTIME_FAILED_REASON)
 
 
 # ---------------------------------------------------------------------------
@@ -283,10 +319,25 @@ async def _start_application() -> RouletteApplication:
             with suppress(Exception):
                 await app.runtime.close()
             raise RouletteStartupAbortedError
-        if app.state is RouletteApplicationState.STARTED:
-            _install_qq(app)
-            _state.qq_installed = True
-        _register_owned_jobs()
+        try:
+            if app.state is RouletteApplicationState.STARTED:
+                _install_qq(app)
+            _register_owned_jobs()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # The process slot is not published yet, so the classified fault is
+            # recorded on the application this assembly really created - a
+            # slot-based recorder would drop it entirely - and that graph is
+            # cleaned up (dispatch cancelled first) before the failure reaches
+            # the startup hook.
+            app.runtime.note_fault(RUNTIME_FAILED_REASON)
+            _state.qq_installed = False
+            with suppress(Exception):
+                clear_roulette_qq_adapter()
+            with suppress(Exception):
+                await app.runtime.close()
+            raise
         _state.app = app
         return app
 
@@ -301,13 +352,18 @@ async def stop_roulette_application() -> None:
     then the in-flight tick).  The startup hook's own task(s) are
     bounded-cancelled/joined last.  The shared ORM engine is never disposed, and
     repeated shutdowns share the same idempotent path.
+
+    Every step that can fail (job removal, the bounded close, the startup-task
+    settlement) records ``runtime_failed`` on the application that really owned
+    it: the process slot is cleared *before* the drain, so nothing may depend on
+    that slot to classify a shutdown failure.
     """
 
     async with _stop_lock:
         _state.generation += 1
         app = _state.app
         _state.qq_installed = False
-        _remove_owned_jobs()
+        _remove_owned_jobs(app)
         clear_roulette_qq_adapter()
         _state.app = None
         # Drain the startup registry *before* any wait: a blocked startup must be
@@ -320,14 +376,32 @@ async def stop_roulette_application() -> None:
             # maintenance drain releases the group lock.  The runtime itself flips
             # the maintenance stop flag before bounding the in-flight rounds.
             app.runtime.freeze()
-            with suppress(Exception):
+            try:
                 await app.runtime.close()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.warning(
+                    "[Roulette] 运行时关闭失败，故障已记录: error_type={}",
+                    type(error).__name__,
+                )
+                app.runtime.note_fault(RUNTIME_FAILED_REASON)
         # Settle the startup hook's own task(s) last: the generation guard already
         # blocks a late install, and this bound guarantees shutdown does not
         # return while that task is still pending (never awaiting self).
-        await bounded_cancel_tasks(
-            startup_tasks, budget_seconds=STARTUP_CANCEL_TIMEOUT_SECONDS
-        )
+        try:
+            await bounded_cancel_tasks(
+                startup_tasks, budget_seconds=STARTUP_CANCEL_TIMEOUT_SECONDS
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning(
+                "[Roulette] 启动任务收束失败，故障已记录: error_type={}",
+                type(error).__name__,
+            )
+            if app is not None:
+                app.runtime.note_fault(RUNTIME_FAILED_REASON)
 
 
 async def _startup() -> None:
@@ -342,7 +416,6 @@ async def _startup() -> None:
             "[Roulette] 生命周期启动失败，故障关闭: error_type={}",
             type(error).__name__,
         )
-        _note_runtime_fault(RUNTIME_FAILED_REASON)
 
 
 async def _shutdown() -> None:
@@ -355,7 +428,6 @@ async def _shutdown() -> None:
             "[Roulette] 生命周期关闭失败: error_type={}",
             type(error).__name__,
         )
-        _note_runtime_fault(RUNTIME_FAILED_REASON)
 
 
 def _install_lifecycle(driver: Driver) -> None:

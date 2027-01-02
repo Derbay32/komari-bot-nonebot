@@ -553,7 +553,7 @@ async def test_periodic_scan_failure_is_recorded_as_scan_failed() -> None:
     worker.tick_error = RuntimeError("scan page failed (test port)")
     with patch.object(
         load_module(RUNTIME_MODULE),
-        "_dependencies_ready",
+        "_check_dependencies",
         _ready_dependencies,
     ):
         assert await runtime.run_scan_tick() is True
@@ -575,7 +575,7 @@ async def test_periodic_scan_with_partial_page_is_recorded_as_scan_failed() -> N
     worker.pages.append(clean_scan_page(advanced=0, failed=2))
     with patch.object(
         load_module(RUNTIME_MODULE),
-        "_dependencies_ready",
+        "_check_dependencies",
         _ready_dependencies,
     ):
         await runtime.run_scan_tick()
@@ -583,6 +583,77 @@ async def test_periodic_scan_with_partial_page_is_recorded_as_scan_failed() -> N
         await runtime.run_scan_tick()
 
     assert dict(runtime.snapshot().fault_counts)["scan_failed"] == 2
+    await runtime.close()
+
+
+async def test_periodic_scan_never_dispatches_while_the_live_config_is_unreadable() -> None:
+    """A ready dependency barrier is not enough: the live config must read.
+
+    ``run_scan_tick`` must fail closed (``config_unavailable``) and skip the
+    recovery page when the live config port raises or returns a malformed
+    snapshot, instead of dispatching a tick the retired config-gated entry
+    refused.  The runtime must not claim ``scan_failed`` for a config outage.
+    """
+
+    runtime_module = load_module(RUNTIME_MODULE)
+    config = ScriptedConfig()
+    worker = ScriptedMaintenance()
+    runtime = _runtime(config, worker)
+    await runtime.start()
+    assert runtime.get_state().status is api_status_ready()
+    ticks_before = worker.tick_calls
+
+    config.fails = True
+    with patch.object(runtime_module, "_check_dependencies", _ready_dependencies):
+        assert await runtime.run_scan_tick() is False
+
+    state = runtime.get_state()
+    assert state.status is api_status_failed()
+    assert state.reason_code == "config_unavailable"
+    assert state.recovery_completed is False
+    assert worker.tick_calls == ticks_before, (
+        "an unreadable live config must fail closed before any recovery page"
+    )
+    counts = dict(runtime.snapshot().fault_counts)
+    assert counts["config_unavailable"] == 1
+    assert "scan_failed" not in counts
+
+    # A malformed (non-bool) switch value is not coerced either; the live read
+    # stays untrustworthy and the scan still refuses to dispatch.
+    config.fails = False
+    config.roulette_enabled = "not-a-bool"  # type: ignore[assignment]
+    with patch.object(runtime_module, "_check_dependencies", _ready_dependencies):
+        assert await runtime.run_scan_tick() is False
+    assert runtime.get_state().reason_code == "config_unavailable"
+    assert worker.tick_calls == ticks_before
+    await runtime.close()
+
+
+async def test_periodic_scan_recovers_once_the_live_config_is_readable_again() -> None:
+    """A readable live config still dispatches the recovery tick after a fault.
+
+    The new config gate must not turn a transiently failed runtime into a
+    permanently stuck one: ``_refresh_safe_state()`` returns the live ``bool``
+    (not ``None``) here, so the same periodic entry dispatches and recovers.
+    """
+
+    runtime_module = load_module(RUNTIME_MODULE)
+    config = ScriptedConfig()
+    worker = ScriptedMaintenance()
+    worker.tick_error = RuntimeError("transient recovery failure (test port)")
+    runtime = _runtime(config, worker)
+    await runtime.start()
+    assert runtime.get_state().status is api_status_failed()
+    assert runtime.get_state().reason_code == "recovery_failed"
+
+    worker.tick_error = None
+    with patch.object(runtime_module, "_check_dependencies", _ready_dependencies):
+        assert await runtime.run_scan_tick() is True
+
+    recovered = runtime.get_state()
+    assert recovered.status is api_status_ready()
+    assert recovered.recovery_completed is True
+    assert runtime.accepting is True
     await runtime.close()
 
 
@@ -611,8 +682,16 @@ async def test_periodic_cleanup_failure_is_recorded_as_cleanup_failed() -> None:
     await runtime.close()
 
 
-async def _ready_dependencies() -> bool:
-    return True
+async def _ready_dependencies() -> str | None:
+    return None
+
+
+def api_status_ready() -> Any:
+    return _runtime_api()["RouletteRuntimeStatus"].READY
+
+
+def api_status_failed() -> Any:
+    return _runtime_api()["RouletteRuntimeStatus"].FAILED
 
 
 # ---------------------------------------------------------------------------

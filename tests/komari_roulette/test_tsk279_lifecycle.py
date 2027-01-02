@@ -16,6 +16,8 @@ error.
 from __future__ import annotations
 
 import asyncio
+import importlib
+import json
 from contextlib import suppress
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -34,6 +36,7 @@ from .command_support import (
     hold_group_lock,
 )
 from .tsk279_lifecycle_support import (
+    LIFECYCLE_MODULE,
     QQ_MODULE,
     application_api,
     delete_roulette_config,
@@ -45,6 +48,7 @@ from .tsk279_lifecycle_support import (
     require_single_startup_hook,
 )
 from .tsk279_support import (
+    LEAKY_FAULT_TOKENS,
     harness_fixture_body,
     insert_waiting_game,
     seed_aged_receipt,
@@ -434,6 +438,242 @@ async def test_owned_job_removal_failure_is_recorded_as_runtime_failed(
             counts = dict(app.runtime.get_observation().fault_counts)
             assert counts["runtime_failed"] == 2, counts
             assert application_api()["get_roulette_application"]() is None
+    finally:
+        await delete_roulette_config(harness.engine)
+
+
+# --------------------------------------------------------------------------
+# Classified faults on the live owner (TSK-253 review findings)
+# --------------------------------------------------------------------------
+
+
+@PG_REQUIRED
+async def test_recovery_entry_install_failure_is_runtime_failed_and_observable(
+    harness: Tsk279Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An install failure on the live 60-second entry is a classified fault.
+
+    ``_state.app`` is live while the periodic entry installs the QQ runtime, so a
+    failing install must be recorded as ``runtime_failed`` on that owner - which
+    is exactly what makes it observable through
+    ``GET /api/v2/komari-roulette/status`` - and the scheduler callback must
+    still return normally with no QQ dispatch left installed.  A later tick may
+    still retry the install (the flag was never set).
+    """
+
+    from komari_bot.plugins.komari_roulette.maintenance import RECOVERY_JOB_ID
+
+    await delete_roulette_config(harness.engine)
+    try:
+        async with lifecycle_context(
+            monkeypatch,
+            acquisition_error=RuntimeError("config storage unavailable (C1 test)"),
+        ) as ctx:
+            await invoke_hook(require_single_startup_hook(ctx))
+            app = application_api()["get_roulette_application"]()
+            assert app is not None
+            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
+            assert qq.get_roulette_qq_adapter() is None
+
+            lifecycle_module = importlib.import_module(LIFECYCLE_MODULE)
+            original_install = lifecycle_module.install_roulette_qq_adapter
+            failed_installs: list[Any] = []
+
+            def failing_install(*, service: Any, runtime: Any) -> Any:
+                failed_installs.append((service, runtime))
+                message = "qq adapter install failed (TSK-253 test)"
+                raise RuntimeError(message)
+
+            monkeypatch.setattr(
+                lifecycle_module, "install_roulette_qq_adapter", failing_install
+            )
+            ctx.config_getter_state["error"] = None
+            job = ctx.scheduler.get_job(RECOVERY_JOB_ID)
+            assert job is not None
+            await job["func"]()
+
+            assert len(failed_installs) == 1
+            observation = lifecycle_symbol("get_roulette_observation")()
+            assert observation is not None
+            counts = dict(observation.fault_counts)
+            assert counts.get("runtime_failed") == 1, counts
+            assert qq.get_roulette_qq_adapter() is None
+
+            # The failed install really did not claim the slot: a later tick
+            # retries and then installs the real adapter.
+            monkeypatch.setattr(
+                lifecycle_module, "install_roulette_qq_adapter", original_install
+            )
+            await job["func"]()
+            assert qq.get_roulette_qq_adapter() is not None
+    finally:
+        await delete_roulette_config(harness.engine)
+
+
+@PG_REQUIRED
+async def test_startup_install_failure_records_runtime_failed_on_the_created_app(
+    harness: Tsk279Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A startup install failure must not silently drop the classified fault.
+
+    ``_state.app`` is not published yet while the startup installs the QQ
+    runtime, so a slot-based recorder would drop the fault entirely.  The
+    assembly records it on the application it really created (and cleans that
+    application up) instead of losing it to a log line.
+    """
+
+    await delete_roulette_config(harness.engine)
+    captured: list[Any] = []
+    try:
+        async with lifecycle_context(monkeypatch) as ctx:
+            lifecycle_module = importlib.import_module(LIFECYCLE_MODULE)
+
+            def failing_install(app: Any) -> None:
+                captured.append(app)
+                message = "qq adapter install failed at startup (TSK-253 test)"
+                raise RuntimeError(message)
+
+            monkeypatch.setattr(lifecycle_module, "_install_qq", failing_install)
+            await invoke_hook(require_single_startup_hook(ctx))
+
+            assert len(captured) == 1
+            assert application_api()["get_roulette_application"]() is None
+            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
+            assert qq.get_roulette_qq_adapter() is None
+            assert ctx.scheduler.jobs == [], (
+                "a startup that failed to install QQ must not register the "
+                "owned jobs behind an unpublished application"
+            )
+            counts = dict(captured[0].runtime.get_observation().fault_counts)
+            assert counts.get("runtime_failed") == 1, counts
+    finally:
+        await delete_roulette_config(harness.engine)
+
+
+@PG_REQUIRED
+async def test_shutdown_close_failure_is_recorded_on_the_owned_app(
+    harness: Tsk279Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed bounded close is classified on the app that really owned it.
+
+    The process slot is cleared before the bounded drain, so a slot-based
+    recorder drops a close failure.  The shutdown keeps the local owner, records
+    ``runtime_failed`` on it and still completes the rest of the ordering (QQ
+    dispatch cleared, owned jobs removed).
+    """
+
+    from komari_bot.plugins.komari_roulette.maintenance import (
+        CLEANUP_JOB_ID,
+        RECOVERY_JOB_ID,
+    )
+
+    await delete_roulette_config(harness.engine)
+    try:
+        async with lifecycle_context(monkeypatch) as ctx:
+            await invoke_hook(require_single_startup_hook(ctx))
+            app = application_api()["get_roulette_application"]()
+            assert app is not None
+
+            async def failing_close() -> None:
+                message = "runtime close failed (TSK-253 test)"
+                raise RuntimeError(message)
+
+            monkeypatch.setattr(app.runtime, "close", failing_close)
+            await invoke_hook(require_single_shutdown_hook(ctx))
+
+            assert application_api()["get_roulette_application"]() is None
+            qq = __import__(QQ_MODULE, fromlist=["get_roulette_qq_adapter"])
+            assert qq.get_roulette_qq_adapter() is None
+            assert ctx.scheduler.get_job(RECOVERY_JOB_ID) is None
+            assert ctx.scheduler.get_job(CLEANUP_JOB_ID) is None
+            counts = dict(app.runtime.get_observation().fault_counts)
+            assert counts.get("runtime_failed") == 1, counts
+    finally:
+        await delete_roulette_config(harness.engine)
+
+
+@PG_REQUIRED
+async def test_recovery_entry_unexpected_error_is_unexpected_fault(
+    harness: Tsk279Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unclassified exception escaping the runtime layer keeps a healthy job.
+
+    The entry catches it, logs the type only and projects it through
+    ``note_fault(error)`` -> ``safe_fault_projection``: the live owner records
+    ``unexpected_fault`` and never the exception text, so the periodic entry
+    remains schedulable instead of failing silently.
+    """
+
+    from komari_bot.plugins.komari_roulette.maintenance import RECOVERY_JOB_ID
+
+    await delete_roulette_config(harness.engine)
+    try:
+        async with lifecycle_context(monkeypatch) as ctx:
+            await invoke_hook(require_single_startup_hook(ctx))
+            app = application_api()["get_roulette_application"]()
+            assert app is not None
+
+            async def exploding_scan() -> bool:
+                message = f"unclassified scan failure {LEAKY_FAULT_TOKENS[1]}"
+                raise ValueError(message)
+
+            monkeypatch.setattr(app.runtime, "run_scan_tick", exploding_scan)
+            job = ctx.scheduler.get_job(RECOVERY_JOB_ID)
+            assert job is not None
+            await job["func"]()
+
+            observation = lifecycle_symbol("get_roulette_observation")()
+            assert observation is not None
+            counts = dict(observation.fault_counts)
+            assert counts.get("unexpected_fault") == 1, counts
+            assert "scan_failed" not in counts, (
+                "an unclassified exception must not masquerade as a classified "
+                "scan failure"
+            )
+            rendered = json.dumps(observation.as_dict(), ensure_ascii=False)
+            for token in LEAKY_FAULT_TOKENS:
+                assert token not in rendered, (token, rendered)
+    finally:
+        await delete_roulette_config(harness.engine)
+
+
+@PG_REQUIRED
+async def test_cleanup_entry_unexpected_error_is_unexpected_fault(
+    harness: Tsk279Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The daily entry classifies an escaping exception as ``unexpected_fault``."""
+
+    from komari_bot.plugins.komari_roulette.maintenance import CLEANUP_JOB_ID
+
+    await delete_roulette_config(harness.engine)
+    try:
+        async with lifecycle_context(monkeypatch) as ctx:
+            await invoke_hook(require_single_startup_hook(ctx))
+            app = application_api()["get_roulette_application"]()
+            assert app is not None
+
+            async def exploding_cleanup() -> Any:
+                message = f"unclassified cleanup failure {LEAKY_FAULT_TOKENS[2]}"
+                raise KeyError(message)
+
+            monkeypatch.setattr(app.runtime, "run_cleanup", exploding_cleanup)
+            job = ctx.scheduler.get_job(CLEANUP_JOB_ID)
+            assert job is not None
+            await job["func"]()
+
+            observation = lifecycle_symbol("get_roulette_observation")()
+            assert observation is not None
+            counts = dict(observation.fault_counts)
+            assert counts.get("unexpected_fault") == 1, counts
+            assert "cleanup_failed" not in counts
+            rendered = json.dumps(observation.as_dict(), ensure_ascii=False)
+            for token in LEAKY_FAULT_TOKENS:
+                assert token not in rendered, (token, rendered)
     finally:
         await delete_roulette_config(harness.engine)
 

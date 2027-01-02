@@ -485,33 +485,37 @@ async def _orm_reachable() -> bool:
     return value == 1
 
 
-async def _dependencies_ready() -> bool:
-    """Recheck the real dependency barrier (ORM + binding + admission).
+async def _check_dependencies() -> str | None:
+    """Classify the real dependency barrier into one fixed failure reason.
 
     ``character_binding`` / ``group_admission`` are resolved as *module*
     attributes at call time (never bound at import), so the live public
-    ``is_ready`` seams are observed.  Any failure is fail-closed.
+    ``is_ready`` seams are observed.  A shared-ORM outage keeps its own
+    ``storage_unavailable`` code instead of collapsing into the generic
+    readiness boolean: on a started/degraded runtime a mid-run ORM outage must
+    never be reported as ``admission_unavailable``.  ``None`` means every
+    dependency really is ready; any failure is fail-closed.
     """
 
     if not await _orm_reachable():
-        return False
+        return STORAGE_UNAVAILABLE_REASON
     try:
         binding = character_binding.get_binding_manager()
         if not bool(getattr(binding, "is_ready", False)):
-            return False
+            return ADMISSION_UNAVAILABLE_REASON
     except asyncio.CancelledError:
         raise
     except Exception:
-        return False
+        return ADMISSION_UNAVAILABLE_REASON
     try:
         state = group_admission.get_runtime_state()
         if not bool(getattr(state, "is_ready", False)):
-            return False
+            return ADMISSION_UNAVAILABLE_REASON
     except asyncio.CancelledError:
         raise
     except Exception:
-        return False
-    return True
+        return ADMISSION_UNAVAILABLE_REASON
+    return None
 
 
 def _dynamic_config(
@@ -753,13 +757,15 @@ class RouletteRuntime:
                 live_reply_projector_factory,
             )
         _abort_if_stale(still_current)
-        if not await _dependencies_ready():
+        dependency_problem = await _check_dependencies()
+        if dependency_problem is not None:
             logger.error("[Roulette] 依赖尚未就绪，故障关闭并等待周期恢复")
             return cls._degraded_application(
                 config_port,
                 session_factory,
                 still_current,
                 live_reply_projector_factory,
+                reason_code=dependency_problem,
             )
         _abort_if_stale(still_current)
         app = cls._build_application(
@@ -840,6 +846,8 @@ class RouletteRuntime:
         session_factory: SessionFactory,
         still_current: Callable[[], bool],
         live_reply_projector_factory: LiveReplyProjectorFactory,
+        *,
+        reason_code: str = ADMISSION_UNAVAILABLE_REASON,
     ) -> RouletteApplication:
         app = cls._build_application(
             config_port,
@@ -848,7 +856,7 @@ class RouletteRuntime:
             live_reply_projector_factory=live_reply_projector_factory,
         )
         _abort_if_stale(still_current)
-        app.runtime._record_dependency_fault(ADMISSION_UNAVAILABLE_REASON)
+        app.runtime._record_dependency_fault(reason_code)
         return app
 
     # ------------------------------------------------------------------
@@ -1052,6 +1060,13 @@ class RouletteRuntime:
         with a stale ``READY``; the runtime is published ``READY`` again only by
         a real successful tick.
 
+        A still-ready dependency barrier is not sufficient authority to run
+        recovery: when the live config cannot be read (or carries a malformed
+        switch) the scan fails closed as ``config_unavailable`` and dispatches
+        nothing.  A readable live config remains dispatchable even while the
+        runtime is ``FAILED`` from an earlier transient fault, so the same
+        entry recovers the graph.
+
         A scan failure is aggregated under ``scan_failed`` and never escapes to
         APScheduler unseen - which is exactly the difference between a periodic
         scan failure and the startup/initial recovery failure.
@@ -1060,6 +1075,8 @@ class RouletteRuntime:
         if self._closed:
             return False
         if not await self._ensure_dependencies():
+            return False
+        if self._refresh_safe_state() is None:
             return False
         try:
             await self._dispatch_tick(fault_reason=SCAN_FAILED_REASON)
@@ -1080,7 +1097,9 @@ class RouletteRuntime:
 
         A cleanup failure is aggregated under ``cleanup_failed`` instead of
         propagating out of the cron callback, and the recorded counters stay
-        from the last successful run.
+        from the last successful run.  A settled page whose safe counters cannot
+        be projected is an *unclassified* fault and is routed through
+        ``note_fault(error)`` / ``safe_fault_projection`` instead of escaping.
         """
 
         if self._closed:
@@ -1096,8 +1115,21 @@ class RouletteRuntime:
                 type(error).__name__,
             )
             return None
-        self._note_cleanup(result)
-        await self._refresh_pending_safely()
+        try:
+            self._note_cleanup(result)
+            await self._refresh_pending_safely()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            # The drain settled but its safe projection raised: classify it
+            # through the shared projection (never the exception body) and keep
+            # the cron callback from escaping into APScheduler.
+            logger.warning(
+                "[Roulette] 保留清理结果处理出现未分类异常，故障已记录: error_type={}",
+                type(error).__name__,
+            )
+            self.note_fault(error)
+            return None
         return result
 
     async def refresh_pending(self) -> int:
@@ -1206,30 +1238,50 @@ class RouletteRuntime:
 
         if self._closed:
             return False
-        config_port = self._config_manager
-        if isinstance(config_port, _DeferredConfigResource):
-            if not await _orm_reachable():
-                logger.warning("[Roulette] 共享 ORM 尚不可读，故障关闭")
-                self._record_dependency_fault(STORAGE_UNAVAILABLE_REASON)
+        try:
+            config_port = self._config_manager
+            if isinstance(config_port, _DeferredConfigResource):
+                # Bootstrap graph: the shared ORM must be readable before the
+                # real config resource can be acquired, and an acquisition
+                # failure keeps its own code; only then is the readiness
+                # barrier classified.
+                if not await _orm_reachable():
+                    logger.warning("[Roulette] 共享 ORM 尚不可读，故障关闭")
+                    self._record_dependency_fault(STORAGE_UNAVAILABLE_REASON)
+                    return False
+                try:
+                    await config_port.initialize_async()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    logger.warning(
+                        "[Roulette] 配置依赖仍未恢复，保持故障关闭: error_type={}",
+                        type(error).__name__,
+                    )
+                    self._record_dependency_fault(CONFIG_UNAVAILABLE_REASON)
+                    return False
+            dependency_problem = await _check_dependencies()
+            if dependency_problem is not None:
+                # A not-ready dependency must never be mistaken for a clean
+                # empty scan: revoke business authority instead of leaving a
+                # stale ``READY`` published.  This is not gated by the business
+                # ``roulette_enabled`` switch, and the storage reason keeps its
+                # own code so a mid-run ORM outage is never blamed on admission.
+                logger.warning("[Roulette] 依赖尚未就绪，故障关闭")
+                self._record_dependency_fault(dependency_problem)
                 return False
-            try:
-                await config_port.initialize_async()
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                logger.warning(
-                    "[Roulette] 配置依赖仍未恢复，保持故障关闭: error_type={}",
-                    type(error).__name__,
-                )
-                self._record_dependency_fault(CONFIG_UNAVAILABLE_REASON)
-                return False
-        if not await _dependencies_ready():
-            # A not-ready binding/admission dependency must never be mistaken for
-            # a clean empty scan: revoke business authority instead of leaving a
-            # stale ``READY`` published.  This is not gated by the business
-            # ``roulette_enabled`` switch.
-            logger.warning("[Roulette] 依赖尚未就绪，故障关闭")
-            self._record_dependency_fault(ADMISSION_UNAVAILABLE_REASON)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            # An unclassified error inside the barrier is still a fail-closed
+            # condition: revoke authority and project the fault safely instead
+            # of returning a bare ``False`` with no operator-visible record.
+            logger.warning(
+                "[Roulette] 依赖检查出现未分类异常，故障关闭: error_type={}",
+                type(error).__name__,
+            )
+            self.mark_unavailable(NOT_READY_REASON)
+            self.note_fault(error)
             return False
         return not self._closed
 
@@ -1273,15 +1325,32 @@ class RouletteRuntime:
                 self._set_failed(RECOVERY_FAILED_REASON)
                 self._note_fault_reason(fault_reason)
             raise
-        self._note_scan(result)
-        if not self._closed:
-            # Read-only ground truth *after* the real scan ran; never a
-            # claim/resend.
-            await self._refresh_pending_safely()
-        if not self._closed and _validated_failure_count(result) != 0:
-            # ``failed > 0`` and a malformed result are both "not a clean scan".
-            self._note_fault_reason(fault_reason)
-        self._apply_tick_result(result)
+        try:
+            self._note_scan(result)
+            if not self._closed:
+                # Read-only ground truth *after* the real scan ran; never a
+                # claim/resend.
+                await self._refresh_pending_safely()
+            if not self._closed and _validated_failure_count(result) != 0:
+                # ``failed > 0`` and a malformed result are both "not a clean
+                # scan".
+                self._note_fault_reason(fault_reason)
+            self._apply_tick_result(result)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            # The page settled but recording/applying it raised an unclassified
+            # error: project it through the shared safe projection
+            # (``unexpected_fault``) instead of letting a foreign body reach the
+            # observation, then keep the caller's own failure boundary.
+            logger.warning(
+                "[Roulette] 恢复结果处理出现未分类异常，故障关闭: error_type={}",
+                type(error).__name__,
+            )
+            if not self._closed:
+                self._set_failed(RECOVERY_FAILED_REASON)
+                self.note_fault(error)
+            raise
         return result
 
     def _apply_tick_result(self, result: object) -> None:
