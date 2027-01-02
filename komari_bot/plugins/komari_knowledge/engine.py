@@ -1,30 +1,37 @@
+"""Komari Knowledge 常识库核心引擎。
+
+本模块只是共享混合检索存储深模块
+（:mod:`komari_bot.db.hybrid_retrieval`）之上的薄领域适配器：
+
+- 初始化、向量维度核对、版本化关键词索引、查询预算与改写、两层混合检索、
+  分页列表、``xmin::text`` 安全更新全部由共享模块承接；
+- 本模块只保留知识库专属的表级描述（表名、投影、编码文本、可更新列）、
+  ``source_key`` 幂等写入与 ``get_all_knowledge`` 等知识领域操作。
+
+运行期依赖（连接池、向量化适配器、配置读取器、期望维度读取器）一律由
+插件入口或 :func:`create_standalone_knowledge_engine` 显式注入：本模块不再
+探测 ``sys.modules``，也不深导入配置管理插件的内部存储模块。
 """
-Komari Knowledge 常识库核心引擎。
 
-提供混合检索功能：
-- Layer 1: 关键词精确匹配（内存，微秒级）
-- Layer 2: 向量语义检索（PostgreSQL pgvector，毫秒级）
+from __future__ import annotations
 
-支持两种运行模式：
-1. NoneBot 模式：使用 config_manager 插件加载配置
-2. 独立模式：从 PostgreSQL 读取配置，缺失时使用 schema 默认值
-"""
-
-import asyncio
-import hashlib
 import logging
-import sys
 from collections import defaultdict
-from collections.abc import Callable
-from typing import Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final
 
+from komari_bot.db.hybrid_retrieval import (
+    UNSET,
+    HybridRetrievalDescriptor,
+    HybridRetrievalStore,
+    LoopBoundLock,
+    RetrievalSource,
+    UpdateField,
+)
 from komari_bot.db.orm_connection import get_shared_orm_connection_pool
-from komari_bot.db.pgvector_schema import ensure_vector_column_dimension
 from komari_bot.db.sql_like_utils import escape_like_pattern
-from komari_bot.db.versioned_keyword_index import VersionedKeywordIndex
 from komari_bot.llm.content_budget import (
     CONTENT_TEXT_BUDGET,
-    KEYWORD_TEXT_BUDGET,
+    IDENTIFIER_TEXT_BUDGET,
     NOTES_TEXT_BUDGET,
     QUERY_TEXT_BUDGET,
     normalize_keywords,
@@ -36,289 +43,259 @@ from komari_bot.llm.content_budget import (
 from .config_schema import DynamicConfigSchema
 from .models import KnowledgeCategory, KnowledgeEntry, SearchResult
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from komari_bot.db.versioned_keyword_index import KeywordIndexEntries
+
+__all__ = [
+    "KNOWLEDGE_RETRIEVAL_DESCRIPTOR",
+    "UNSET",
+    "KnowledgeEngine",
+    "SearchResult",
+    "create_standalone_knowledge_engine",
+    "get_engine",
+    "initialize_engine",
+]
+
 
 class PluginState:
-    """存放插件全局运行状态的容器"""
+    """存放插件全局运行状态的容器。"""
 
     def __init__(self) -> None:
-        self.nonebot_mode: bool = "nonebot" in sys.modules
-        self.config_manager: Any = None
-        self.standalone_config: DynamicConfigSchema | None = None
         self.engine: KnowledgeEngine | None = None
-        self.logger: logging.Logger | Any = logging.getLogger("komari_knowledge")
+        # 全局单飞初始化锁：绑定当前事件循环，换循环时重建（LoopBoundLock）。
+        self.initialize_lock = LoopBoundLock()
+        # 共享层与本模块统一使用标准库 logging：NoneBot 已经把 stdlib 日志
+        # 重定向到 loguru，因此既保持无框架依赖又沿用既有日志出口。
+        self.logger: logging.Logger = logging.getLogger("komari_knowledge")
 
 
 # 初始化全局状态单例
 state = PluginState()
-_engine_initialize_lock: asyncio.Lock | None = None
-_engine_initialize_lock_loop: asyncio.AbstractEventLoop | None = None
 
 
-def _get_engine_initialize_lock() -> asyncio.Lock:
-    """获取绑定当前事件循环的全局初始化锁。"""
-    global _engine_initialize_lock, _engine_initialize_lock_loop  # noqa: PLW0603
-    loop = asyncio.get_running_loop()
-    if _engine_initialize_lock is None or _engine_initialize_lock_loop is not loop:
-        _engine_initialize_lock = asyncio.Lock()
-        _engine_initialize_lock_loop = loop
-    return _engine_initialize_lock
+async def _load_keyword_index_entries(conn: Any) -> dict[str, set[int]]:
+    """从同一数据库快照加载关键词映射（只索引非空关键词）。"""
+    rows = await conn.fetch(
+        """
+        SELECT id, keywords
+        FROM komari_knowledge
+        WHERE keywords IS NOT NULL AND array_length(keywords, 1) > 0
+        """
+    )
+    entries: dict[str, set[int]] = defaultdict(set)
+    for row in rows:
+        kid = int(row["id"])
+        for keyword in list(row["keywords"] or []):
+            entries[str(keyword).lower()].add(kid)
+    return entries
 
 
-# 只有在 NoneBot 环境中才尝试加载 config_manager
-if state.nonebot_mode:
-    try:
-        from nonebot import logger as nb_logger
-        from nonebot.plugin import require
-
-        require("config_manager")
-        from komari_bot.plugins import config_manager as config_manager_plugin
-
-        config_manager = config_manager_plugin.get_config_manager(
-            "komari_knowledge", DynamicConfigSchema
-        )
-        state.logger = nb_logger
-    except (ImportError, RuntimeError):
-        # 回退到独立模式
-        state.nonebot_mode = False
-        config_manager = None
-        state.logger = logging.getLogger("komari_knowledge")
+def _match_keyword_entries(entries: KeywordIndexEntries, query: str) -> set[int]:
+    """第一层匹配：索引关键词是整段查询的子串。"""
+    query_lower = query.lower()
+    matched_ids: set[int] = set()
+    for keyword, entry_ids in entries.items():
+        if keyword in query_lower:
+            matched_ids.update(entry_ids)
+    return matched_ids
 
 
-def _load_standalone_config() -> DynamicConfigSchema:
-    """独立模式：从 PostgreSQL 读取配置，缺失时使用默认配置。"""
-    try:
-        from komari_bot.plugins.config_manager.storage import get_config_storage
-
-        stored = get_config_storage().fetch("komari_knowledge")
-    except Exception as exc:
-        state.logger.warning(f"[Komari Knowledge] PG 配置读取失败: {exc}，使用默认配置")
-        return DynamicConfigSchema()
-    if stored is None:
-        state.logger.warning("[Komari Knowledge] PG 中无配置，使用默认配置")
-        return DynamicConfigSchema()
-    state.logger.info("[Komari Knowledge] 已从 PostgreSQL 加载独立模式配置")
-    return DynamicConfigSchema(**stored.config_data)
+def _build_search_result(row: Mapping[str, Any], source: RetrievalSource) -> SearchResult:
+    """把数据库行映射为检索结果。"""
+    return SearchResult(
+        id=int(row["id"]),
+        category=row["category"],
+        content=str(row["content"]),
+        similarity=1.0 if source == "keyword" else row["similarity"],
+        source=source,
+    )
 
 
-def get_config() -> DynamicConfigSchema:
-    """获取当前配置（兼容两种模式）。
-
-    Returns:
-        当前配置对象
-    """
-    if state.nonebot_mode:
-        # 告诉 pylance config_manager 不可能为空
-        assert config_manager is not None, (
-            "config_manager 应该在 NoneBot 模式下已初始化"
-        )
-        return cast("DynamicConfigSchema", config_manager.get())
-    if state.standalone_config is None:
-        state.standalone_config = _load_standalone_config()
-    return state.standalone_config
+def _build_knowledge_entry(row: Mapping[str, Any]) -> KnowledgeEntry:
+    """把数据库记录转换为统一知识条目模型。"""
+    return KnowledgeEntry(
+        id=int(row["id"]),
+        category=row["category"],
+        keywords=list(row.get("keywords") or []),
+        content=str(row["content"]),
+        notes=row.get("notes"),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
 
 
-UNSET: Final[object] = object()
+def _build_list_filter(
+    query: str | None,
+    category: object | None,
+) -> tuple[str, list[object]]:
+    """构造知识库列表过滤条件（文本查询 + 分类）。"""
+    conditions: list[str] = []
+    params: list[object] = []
+    param_idx = 1
+
+    if query is not None:
+        keyword = query.strip()
+        if keyword:
+            validate_text_budget(
+                keyword,
+                label="列表查询文本",
+                budget=QUERY_TEXT_BUDGET,
+            )
+            keyword_pattern = f"%{escape_like_pattern(keyword)}%"
+            conditions.append(
+                f"""
+                    (
+                        content ILIKE ${param_idx} ESCAPE '\\'
+                        OR EXISTS (
+                            SELECT 1
+                            FROM unnest(COALESCE(keywords, ARRAY[]::text[])) AS keyword
+                            WHERE keyword ILIKE ${param_idx} ESCAPE '\\'
+                        )
+                    )
+                    """
+            )
+            params.append(keyword_pattern)
+            param_idx += 1
+
+    if category is not None:
+        conditions.append(f"category = ${param_idx}")
+        params.append(category)
+        param_idx += 1
+
+    if not conditions:
+        return ("", params)
+    return (f"WHERE {' AND '.join(conditions)}", params)
 
 
-def _query_fingerprint(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+def _normalize_update_content(value: object) -> object:
+    if not isinstance(value, str):
+        msg = "content 更新值必须是字符串"
+        raise TypeError(msg)
+    return normalize_required_text(
+        value,
+        label="知识内容",
+        budget=CONTENT_TEXT_BUDGET,
+    )
+
+
+def _normalize_update_keywords(value: object) -> object:
+    if not isinstance(value, list):
+        msg = "keywords 更新值必须是字符串列表"
+        raise TypeError(msg)
+    return normalize_keywords(value, require_nonempty=True)
+
+
+def _normalize_update_category(value: object) -> object:
+    if not isinstance(value, str):
+        msg = "category 更新值必须是字符串"
+        raise TypeError(msg)
+    return value
+
+
+def _normalize_update_notes(value: object) -> object:
+    if value is not None and not isinstance(value, str):
+        msg = "notes 更新值必须是字符串或 None"
+        raise TypeError(msg)
+    return normalize_optional_text(
+        value,
+        label="备注",
+        budget=NOTES_TEXT_BUDGET,
+    )
+
+
+KNOWLEDGE_RETRIEVAL_DESCRIPTOR: Final[HybridRetrievalDescriptor] = (
+    HybridRetrievalDescriptor(
+        table_name="komari_knowledge",
+        index_name="komari_knowledge",
+        dimension_label="KomariKnowledge",
+        keyword_entries_loader=_load_keyword_index_entries,
+        keyword_matcher=_match_keyword_entries,
+        hit_projection="id, category, content",
+        hit_order_clause="",
+        build_hit=_build_search_result,
+        list_projection="id, category, keywords, content, notes, created_at, updated_at",
+        build_list_entry=_build_knowledge_entry,
+        build_list_filter=_build_list_filter,
+        update_fields=(
+            UpdateField(
+                column="content",
+                normalize=_normalize_update_content,
+                reembed=True,
+            ),
+            UpdateField(
+                column="keywords",
+                normalize=_normalize_update_keywords,
+            ),
+            UpdateField(
+                column="category",
+                normalize=_normalize_update_category,
+            ),
+            UpdateField(
+                column="notes",
+                normalize=_normalize_update_notes,
+            ),
+        ),
+        build_update_embedding_text=lambda row: str(row["content"]),
+        update_conflict_message="知识条目被并发修改次数过多，请稍后重试",
+    )
+)
 
 
 class KnowledgeEngine:
-    """
-    常识库核心引擎。
+    """常识库核心引擎（共享混合检索存储的领域适配器）。"""
 
-    负责管理数据库连接池、向量模型和检索逻辑。
-    """
+    def __init__(
+        self,
+        *,
+        store: HybridRetrievalStore,
+        embedding_service: Any = None,
+    ) -> None:
+        """装配知识库引擎。
 
-    def __init__(self) -> None:
-        """初始化引擎。"""
-        self._pool: Any = None
-        self._embedding_service: Any = None
-        self._keyword_index = VersionedKeywordIndex("komari_knowledge")
-        self._initialize_lock: asyncio.Lock | None = None
-        self._initialize_lock_loop: asyncio.AbstractEventLoop | None = None
-        self._initialized = False
+        Args:
+            store: 已注入连接池、向量化适配器与配置读取器的共享检索存储。
+            embedding_service: 独立运行模式下本引擎负责关闭的嵌入服务；
+                NoneBot 运行期由插件注入全局适配器，此处为 ``None``。
+        """
+        self._store = store
+        self._embedding_service = embedding_service
+
+    @property
+    def embedding_service(self) -> Any:
+        """本引擎负责关闭的独立嵌入服务（NoneBot 运行期为 ``None``）。"""
+        return self._embedding_service
 
     async def initialize(self) -> None:
-        """单飞初始化引擎。"""
-        async with self._get_initialize_lock():
-            if self._initialized:
-                return
-            await self._initialize_once()
+        """单飞初始化共享检索存储。"""
+        await self._store.initialize()
 
-    def _get_initialize_lock(self) -> asyncio.Lock:
-        """获取绑定当前事件循环的实例初始化锁。"""
-        loop = asyncio.get_running_loop()
-        if self._initialize_lock is None or self._initialize_lock_loop is not loop:
-            self._initialize_lock = asyncio.Lock()
-            self._initialize_lock_loop = loop
-        return self._initialize_lock
+    async def close(self) -> None:
+        """关闭自有嵌入服务并重置共享检索存储的就绪状态。"""
+        errors: list[BaseException] = []
 
-    async def _initialize_once(self) -> None:
-        """初始化引擎（加载模型、建立连接池、构建索引）。"""
-        state.logger.info("[Komari Knowledge] 正在初始化常识库引擎...")
-
-        # 获取配置
-        get_config()
+        if self._embedding_service is not None:
+            try:
+                await self._embedding_service.cleanup()
+                state.logger.info("[Komari Knowledge] 独立嵌入服务已关闭")
+            except Exception as exc:
+                errors.append(exc)
+                state.logger.exception("[Komari Knowledge] 关闭独立嵌入服务失败")
+            finally:
+                self._embedding_service = None
 
         try:
-            # 1. 加载向量嵌入模型
-            if state.nonebot_mode:
-                state.logger.info("[Komari Knowledge] 使用全局 EmbeddingProvider 服务")
-            elif getattr(self, "_embedding_service", None) is None:
-                state.logger.info("[Komari Knowledge] 加载独立嵌入服务...")
-                from komari_bot.plugins.embedding_provider import (
-                    create_standalone_embedding_service,
-                )
+            await self._store.close()
+        except Exception as exc:
+            errors.append(exc)
+            state.logger.exception("[Komari Knowledge] 关闭检索存储失败")
 
-                pool_for_tuning = (
-                    self._pool
-                    if self._pool is not None
-                    else get_shared_orm_connection_pool()
-                )
-                self._embedding_service = await create_standalone_embedding_service(
-                    "Komari Knowledge",
-                    pool=pool_for_tuning,
-                )
-                state.logger.info("[Komari Knowledge] 独立嵌入服务初始化完成")
+        if state.engine is self:
+            state.engine = None
 
-            # 2. 建立数据库连接（共享引擎，表结构由 Alembic 迁移统一管理）
-            if self._pool is None:
-                self._pool = get_shared_orm_connection_pool()
-                state.logger.info("[Komari Knowledge] 已接入共享数据库引擎")
-                expected_dimension = self._resolve_expected_embedding_dimension()
-                await self._validate_embedding_dimension(expected_dimension)
-
-            # 3. 构建关键词索引（内存预热）
-            await self._build_keyword_index()
-            self._initialized = True
-            state.logger.info("[Komari Knowledge] 常识库引擎初始化完成")
-        except Exception:
-            try:
-                await self.close()
-            except Exception:
-                state.logger.exception("[Komari Knowledge] 初始化失败后的清理失败")
-            raise
-
-    def _resolve_expected_embedding_dimension(self) -> int | None:
-        """解析当前 embedding 配置的目标维度。"""
-        expected_dimension: int | None = None
-        if state.nonebot_mode:
-            from komari_bot.plugins import embedding_provider
-
-            get_dimension = getattr(embedding_provider, "get_embedding_dimension", None)
-            if callable(get_dimension):
-                raw_dimension = get_dimension()
-                if isinstance(raw_dimension, int):
-                    expected_dimension = raw_dimension
-                elif isinstance(raw_dimension, str):
-                    expected_dimension = int(raw_dimension)
-                elif raw_dimension is not None:
-                    msg = f"embedding_provider 返回了无效维度类型: {type(raw_dimension)!r}"
-                    raise TypeError(msg)
-        elif getattr(self, "_embedding_service", None) is not None:
-            expected_dimension = int(self._embedding_service.config.embedding_dimension)
-        return expected_dimension
-
-    async def _validate_embedding_dimension(
-        self,
-        expected_dimension: int | None,
-    ) -> None:
-        """校验知识库向量列与当前 embedding 配置一致。"""
-        if self._pool is None:
-            msg = "数据库连接池未初始化"
-            raise RuntimeError(msg)
-
-        await ensure_vector_column_dimension(
-            self._pool,
-            table_name="komari_knowledge",
-            column_name="embedding",
-            expected_dimension=expected_dimension,
-            label="KomariKnowledge",
-        )
-
-    async def _build_keyword_index(self) -> None:
-        """构建关键词内存索引。
-
-        启动时将所有关键词加载到内存字典中，实现微秒级匹配。
-        """
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-
-        rebuilt = await self._keyword_index.rebuild(
-            self._pool,
-            self._load_keyword_index_entries,
-        )
-        if rebuilt:
-            entry_ids = {
-                entry_id
-                for indexed_ids in self._keyword_index.entries.values()
-                for entry_id in indexed_ids
-            }
-            state.logger.info(
-                f"[Komari Knowledge] 关键词索引构建完成，共 {len(entry_ids)} 条知识"
-            )
-
-    async def _load_keyword_index_entries(self, conn: Any) -> dict[str, set[int]]:
-        """从同一数据库快照加载关键词映射。"""
-        rows = await conn.fetch(
-            """
-            SELECT id, keywords
-            FROM komari_knowledge
-            WHERE keywords IS NOT NULL AND array_length(keywords, 1) > 0
-            """
-        )
-        entries: dict[str, set[int]] = defaultdict(set)
-        for row in rows:
-            kid = int(row["id"])
-            for keyword in list(row["keywords"] or []):
-                entries[str(keyword).lower()].add(kid)
-        return entries
-
-    async def _ensure_keyword_index_fresh(self) -> None:
-        """按版本戳刷新其他 worker 已修改的索引。"""
-        if self._pool is None:
-            return
-        await self._keyword_index.ensure_fresh(
-            self._pool,
-            self._load_keyword_index_entries,
-        )
-
-    async def _get_embedding(self, text: str) -> list[float]:
-        """生成文本的向量嵌入。
-
-        Args:
-            text: 输入文本
-
-        Returns:
-            向量数组
-        """
-        if state.nonebot_mode:
-            from komari_bot.plugins import embedding_provider
-
-            return await embedding_provider.embed(text)
-        if getattr(self, "_embedding_service", None) is None:
-            raise RuntimeError("独立嵌入服务未初始化")
-        return await self._embedding_service.embed(text)
-
-    def _rewrite_query(self, query: str) -> str:
-        """应用查询重写规则。
-
-        将用户查询中的代词替换为具体实体，提高检索准确率。
-        例如："你喜欢什么" -> "小鞠喜欢什么"
-
-        Args:
-            query: 原始查询
-
-        Returns:
-            重写后的查询
-        """
-        rules = get_config().query_rewrite_rules
-        rewritten = query
-        for old, new in rules.items():
-            rewritten = rewritten.replace(old, new)
-        return rewritten
+        if errors:
+            raise errors[0]
 
     async def search(
         self,
@@ -329,289 +306,18 @@ class KnowledgeEngine:
         embedding_guard: Callable[[], bool] | None = None,
         raw_query: bool = False,
     ) -> list[SearchResult]:
-        """
-        混合检索：关键词 + 向量。
-
-        Args:
-            query: 用户查询文本
-            limit: 最大返回数量，None 使用配置默认值
-            query_vec: 预先计算好的查询特征向量，若提供则跳过模型推理
-            embedding_guard: 仅在需要即时生成查询向量时调用；返回 False 或
-                抛出普通异常时跳过向量层，不发起 embedding 或向量查询。
-            raw_query: 为 True 时跳过旧查询改写规则，仅使用调用方原文；默认
-                为 False，保持独立调用方的既有语义。
-
-        Returns:
-            检索结果列表，按相关性排序
-        """
-        if not query or not query.strip():
-            return []
-        original_input = query
-        query = normalize_required_text(
+        """混合检索：关键词层优先，向量层在剩余预算内补漏。"""
+        return await self._store.search(
             query,
-            label="查询文本",
-            budget=QUERY_TEXT_BUDGET,
+            limit,
+            query_vec,
+            embedding_guard=embedding_guard,
+            raw_query=raw_query,
         )
-        if query != original_input:
-            query_vec = None
-
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化，请先调用 initialize()")  # noqa:TRY003
-
-        config = get_config()
-        # 确保 limit 是 int 类型
-        if limit is None:
-            limit = config.total_limit
-
-        # pylance 不知道 config 插件会存取什么东西，写个 assert 告诉它 limit 此时一定是 int
-        assert isinstance(limit, int), "limit should be int"
-        if limit <= 0:
-            return []
-
-        # 应用查询重写；自动聊天原文查询明确跳过这一历史规则。
-        original_query = query
-        if not raw_query:
-            query = self._rewrite_query(query)
-            validate_text_budget(
-                query,
-                label="改写后查询文本",
-                budget=QUERY_TEXT_BUDGET,
-            )
-
-            if query != original_query:
-                state.logger.info(
-                    "[Komari Knowledge] 查询已重写: "
-                    f"original_chars={len(original_query)} rewritten_chars={len(query)} "
-                    f"query_hash={_query_fingerprint(query)}"
-                )
-                if query_vec is not None:
-                    state.logger.debug(
-                        "[Komari Knowledge] 查询文本已改写，丢弃预生成向量并使用新查询重算"
-                    )
-                    query_vec = None
-
-        results: list[SearchResult] = []
-        seen_ids: set[int] = set()
-
-        # --- Layer 1: 关键词精确匹配（内存，微秒级） ---
-        keyword_limit = min(limit, config.layer1_limit)
-        keyword_hits = (
-            await self._layer1_keyword_search(query, keyword_limit)
-            if keyword_limit > 0
-            else []
-        )
-        for hit in keyword_hits:
-            if hit.id not in seen_ids:
-                results.append(hit)
-                seen_ids.add(hit.id)
-
-        # --- Layer 2: 向量语义检索（补漏） ---
-        vector_hits: list[SearchResult] = []
-        vector_limit = min(
-            config.layer2_limit,
-            max(0, limit - len(results)),
-        )
-        if vector_limit > 0:
-            vector_hits = await self._layer2_vector_search(
-                query,
-                vector_limit,
-                seen_ids,
-                query_vec=query_vec,
-                embedding_guard=embedding_guard,
-            )
-            results.extend(vector_hits)
-
-        state.logger.debug(
-            "[Komari Knowledge] 检索完成: "
-            f"query_hash={_query_fingerprint(query)} "
-            f"关键词命中 {len(keyword_hits)} 条，向量补充 {len(vector_hits)} 条"
-        )
-
-        return results
 
     async def search_by_keyword(self, keyword: str) -> list[SearchResult]:
-        """通过关键词精确查询知识。
-
-        Args:
-            keyword: 关键词（如用户 UID）
-
-        Returns:
-            检索结果列表
-        """
-        if not keyword.strip():
-            return []
-        keyword = normalize_required_text(
-            keyword,
-            label="关键词查询",
-            budget=KEYWORD_TEXT_BUDGET,
-        )
-        await self._ensure_keyword_index_fresh()
-        if not self._keyword_index.loaded:
-            return []
-
-        # 在内存索引中查找
-        keyword_lower = keyword.lower()
-        entries = self._keyword_index.entries
-        if keyword_lower not in entries:
-            return []
-
-        matched_ids = entries[keyword_lower]
-
-        # 从数据库获取完整内容
-        if self._pool is None:
-            return []
-
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT id, category, content
-                FROM komari_knowledge
-                WHERE id = ANY($1)
-                """,
-                list(matched_ids),
-            )
-
-        return [
-            SearchResult(
-                id=row["id"],
-                category=row["category"],
-                content=row["content"],
-                similarity=1.0,
-                source="keyword",
-            )
-            for row in rows
-        ]
-
-    async def _layer1_keyword_search(
-        self, query: str, limit: int
-    ) -> list[SearchResult]:
-        """
-        Layer 1: 关键词匹配。
-
-        在内存索引中查找包含查询关键词的知识。
-
-        Args:
-            query: 查询文本
-            limit: 最大返回数量
-
-        Returns:
-            检索结果列表
-        """
-        await self._ensure_keyword_index_fresh()
-        if not self._keyword_index.loaded:
-            return []
-
-        matched_ids: set[int] = set()
-
-        # 检查查询中是否包含已知关键词
-        query_lower = query.lower()
-        for kw, kid_set in self._keyword_index.entries.items():
-            if kw in query_lower:
-                matched_ids.update(kid_set)
-
-        if not matched_ids:
-            return []
-
-        # 从数据库获取完整内容
-        if self._pool is None:
-            return []
-
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT id, category, content
-                FROM komari_knowledge
-                WHERE id = ANY($1)
-                LIMIT $2
-                """,
-                list(matched_ids),
-                limit,
-            )
-        return [
-            SearchResult(
-                id=row["id"],
-                category=row["category"],
-                content=row["content"],
-                similarity=1.0,  # 关键词匹配视为完全相关
-                source="keyword",
-            )
-            for row in rows
-        ]
-
-    async def _layer2_vector_search(
-        self,
-        query: str,
-        limit: int,
-        exclude_ids: set[int],
-        query_vec: list[float] | None = None,
-        *,
-        embedding_guard: Callable[[], bool] | None = None,
-    ) -> list[SearchResult]:
-        """
-        Layer 2: 向量语义检索。
-
-        使用 pgvector 计算余弦相似度。
-
-        Args:
-            query: 查询文本
-            limit: 最大返回数量
-            exclude_ids: 要排除的知识 ID（已被关键词匹配）
-            query_vec: 预先计算好的查询向量
-            embedding_guard: 即时生成查询向量前的最后一道同步准入检查。
-
-        Returns:
-            检索结果列表
-        """
-        if self._pool is None:
-            return []
-
-        # 获取配置
-        config = get_config()
-
-        # 生成查询向量。准入只保护紧随其后的 embedding 效果；已提供的
-        # query_vec 不需要生成向量，因此无需调用 guard。
-        if query_vec is None:
-            if embedding_guard is not None:
-                try:
-                    admitted = embedding_guard()
-                except Exception:
-                    return []
-                if not admitted:
-                    return []
-            query_vec = await self._get_embedding(query)
-
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT
-                    id,
-                    category,
-                    content,
-                    1 - (embedding <=> $1::vector) as similarity
-                FROM komari_knowledge
-                WHERE
-                    embedding IS NOT NULL
-                    AND id != ALL($2)
-                ORDER BY embedding <=> $1::vector
-                LIMIT $3
-                """,
-                str(query_vec),
-                list(exclude_ids) if exclude_ids else [-1],
-                limit,
-            )
-
-            # 应用相似度阈值过滤
-            return [
-                SearchResult(
-                    id=row["id"],
-                    category=row["category"],
-                    content=row["content"],
-                    similarity=row["similarity"],
-                    source="vector",
-                )
-                for row in rows
-                if row["similarity"] >= config.similarity_threshold
-            ]
+        """按关键词精确查询知识。"""
+        return await self._store.search_by_keyword(keyword)
 
     async def add_knowledge(
         self,
@@ -622,22 +328,12 @@ class KnowledgeEngine:
         *,
         source_key: str | None = None,
     ) -> int:
+        """添加知识到数据库。
+
+        预算校验先于一切数据库与外网访问；``source_key`` 先按统一可选文本
+        规范归一（空白归 ``None``），只有归一后非空的来源键才会在发起外部
+        向量化之前预查既有行，命中即零嵌入直接返回既有标识。
         """
-        添加知识到数据库。
-
-        Args:
-            content: 知识内容
-            keywords: 关键词列表
-            category: 分类
-            notes: 备注
-            source_key: 外部来源幂等键
-
-        Returns:
-            新知识的 ID
-        """
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-
         content = normalize_required_text(
             content,
             label="知识内容",
@@ -650,10 +346,28 @@ class KnowledgeEngine:
             budget=NOTES_TEXT_BUDGET,
         )
 
-        # 生成向量
-        embedding = await self._get_embedding(content)
+        pool = self._store.pool
+        normalized_source_key = normalize_optional_text(
+            source_key,
+            label="来源键",
+            budget=IDENTIFIER_TEXT_BUDGET,
+        )
+        if normalized_source_key is not None:
+            async with pool.acquire() as conn:
+                existing_id = await conn.fetchval(
+                    "SELECT id FROM komari_knowledge WHERE source_key = $1",
+                    normalized_source_key,
+                )
+            if existing_id is not None:
+                state.logger.info(
+                    f"[Komari Knowledge] 来源键已存在，复用知识: ID={existing_id}"
+                )
+                return int(existing_id)
 
-        async with self._pool.acquire() as conn:
+        # 外部向量化：此时不持有任何数据库连接。
+        embedding = await self._store.embed_text(content)
+
+        async with pool.acquire() as conn:
             kid = await conn.fetchval(
                 """
                 INSERT INTO komari_knowledge (
@@ -669,20 +383,17 @@ class KnowledgeEngine:
                 category,
                 str(embedding),
                 notes,
-                source_key,
+                normalized_source_key,
             )
 
-        await self._build_keyword_index()
+        await self._store.rebuild_keyword_index()
 
         state.logger.info(f"[Komari Knowledge] 添加知识: ID={kid}, keywords={keywords}")
-        return kid
+        return int(kid)
 
     async def get_all_knowledge(self) -> list[dict[str, Any]]:
         """获取所有知识。"""
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-
-        async with self._pool.acquire() as conn:
+        async with self._store.pool.acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT
@@ -698,33 +409,11 @@ class KnowledgeEngine:
                 """
             )
 
-        return [self._build_knowledge_entry(dict(row)).model_dump() for row in rows]
+        return [_build_knowledge_entry(dict(row)).model_dump() for row in rows]
 
     async def get_knowledge(self, kid: int) -> KnowledgeEntry | None:
         """按 ID 获取单条知识。"""
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-
-        async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                SELECT
-                    id,
-                    category,
-                    keywords,
-                    content,
-                    notes,
-                    created_at,
-                    updated_at
-                FROM komari_knowledge
-                WHERE id = $1
-                """,
-                kid,
-            )
-
-        if row is None:
-            return None
-        return self._build_knowledge_entry(dict(row))
+        return await self._store.get_by_id(kid)
 
     async def list_knowledge(
         self,
@@ -735,73 +424,12 @@ class KnowledgeEngine:
         category: KnowledgeCategory | None = None,
     ) -> tuple[list[KnowledgeEntry], int]:
         """分页获取知识列表，并支持关键词/内容过滤。"""
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-
-        conditions: list[str] = []
-        params: list[object] = []
-        param_idx = 1
-
-        if query is not None:
-            keyword = query.strip()
-            if keyword:
-                validate_text_budget(
-                    keyword,
-                    label="列表查询文本",
-                    budget=QUERY_TEXT_BUDGET,
-                )
-                keyword_pattern = f"%{escape_like_pattern(keyword)}%"
-                conditions.append(
-                    f"""
-                    (
-                        content ILIKE ${param_idx} ESCAPE '\\'
-                        OR EXISTS (
-                            SELECT 1
-                            FROM unnest(COALESCE(keywords, ARRAY[]::text[])) AS keyword
-                            WHERE keyword ILIKE ${param_idx} ESCAPE '\\'
-                        )
-                    )
-                    """
-                )
-                params.append(keyword_pattern)
-                param_idx += 1
-
-        if category is not None:
-            conditions.append(f"category = ${param_idx}")
-            params.append(category)
-            param_idx += 1
-
-        where_clause = ""
-        if conditions:
-            where_clause = f"WHERE {' AND '.join(conditions)}"
-
-        count_query = f"""
-            SELECT COUNT(*)
-            FROM komari_knowledge
-            {where_clause}
-        """
-        data_query = f"""
-            SELECT
-                id,
-                category,
-                keywords,
-                content,
-                notes,
-                created_at,
-                updated_at
-            FROM komari_knowledge
-            {where_clause}
-            ORDER BY created_at DESC
-            LIMIT ${param_idx}
-            OFFSET ${param_idx + 1}
-        """
-
-        async with self._pool.acquire() as conn:
-            total = await conn.fetchval(count_query, *params)
-            rows = await conn.fetch(data_query, *params, limit, offset)
-
-        items = [self._build_knowledge_entry(dict(row)) for row in rows]
-        return items, int(total)
+        return await self._store.list_page(
+            limit=limit,
+            offset=offset,
+            query=query,
+            category=category,
+        )
 
     async def delete_knowledge(self, kid: int) -> bool:
         """删除知识。
@@ -812,24 +440,10 @@ class KnowledgeEngine:
         Returns:
             是否删除成功
         """
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-
-        async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT id FROM komari_knowledge WHERE id = $1", kid
-            )
-
-            if row is None:
-                return False
-
-            # 删除记录
-            await conn.execute("DELETE FROM komari_knowledge WHERE id = $1", kid)
-
-        await self._build_keyword_index()
-
-        state.logger.info(f"[Komari Knowledge] 删除知识: ID={kid}")
-        return True
+        deleted = await self._store.delete_by_id(kid)
+        if deleted:
+            state.logger.info(f"[Komari Knowledge] 删除知识: ID={kid}")
+        return deleted
 
     async def update_knowledge(
         self,
@@ -839,8 +453,10 @@ class KnowledgeEngine:
         category: KnowledgeCategory | object = UNSET,
         notes: str | None | object = UNSET,
     ) -> bool:
-        """
-        更新知识。
+        """更新知识。
+
+        共享模块先读快照并释放数据库连接，再执行外部向量化，最后按
+        ``xmin::text`` 乐观并发提交；并发冲突自动重试，次数耗尽抛错。
 
         Args:
             kid: 知识 ID
@@ -852,125 +468,16 @@ class KnowledgeEngine:
         Returns:
             是否更新成功
         """
-        if self._pool is None:
-            raise RuntimeError("数据库连接池未初始化")
-
-        # 至少需要一个更新字段
-        if all(v is UNSET for v in [content, keywords, category, notes]):
-            raise ValueError("至少提供一个要更新的字段")
-
-        async with self._pool.acquire() as conn:
-            # 获取现有数据
-            row = await conn.fetchrow(
-                "SELECT content, keywords, category, notes FROM komari_knowledge WHERE id = $1",
-                kid,
-            )
-
-            if row is None:
-                return False
-
-            # 构建更新字段
-            updates = []
-            params = []
-            param_idx = 2  # $1 是 kid
-
-            # 内容改变需要重新生成向量
-            if content is not UNSET:
-                assert isinstance(content, str), "content 更新值必须是字符串"
-                content = normalize_required_text(
-                    content,
-                    label="知识内容",
-                    budget=CONTENT_TEXT_BUDGET,
-                )
-                embedding = await self._get_embedding(content)
-                updates.append(f"content = ${param_idx}")
-                params.append(content)
-                param_idx += 1
-                updates.append(f"embedding = ${param_idx}")
-                params.append(str(embedding))
-                param_idx += 1
-
-            if keywords is not UNSET:
-                assert isinstance(keywords, list), "keywords 更新值必须是字符串列表"
-                keywords = normalize_keywords(keywords, require_nonempty=True)
-                updates.append(f"keywords = ${param_idx}")
-                params.append(keywords)
-                param_idx += 1
-
-            if category is not UNSET:
-                assert isinstance(category, str), "category 更新值必须是字符串"
-                updates.append(f"category = ${param_idx}")
-                params.append(category)
-                param_idx += 1
-
-            if notes is not UNSET:
-                assert notes is None or isinstance(notes, str), (
-                    "notes 更新值必须是字符串或 None"
-                )
-                notes = normalize_optional_text(
-                    notes,
-                    label="备注",
-                    budget=NOTES_TEXT_BUDGET,
-                )
-                updates.append(f"notes = ${param_idx}")
-                params.append(notes)
-                param_idx += 1
-
-            # 更新 updated_at
-            updates.append("updated_at = CURRENT_TIMESTAMP")
-
-            # 执行更新
-            query = f"UPDATE komari_knowledge SET {', '.join(updates)} WHERE id = $1"
-            await conn.execute(query, kid, *params)
-
-        await self._build_keyword_index()
-
-        state.logger.info(f"[Komari Knowledge] 更新知识: ID={kid}")
-        return True
-
-    def _build_knowledge_entry(self, payload: dict[str, Any]) -> KnowledgeEntry:
-        """把数据库记录转换为统一知识条目模型。"""
-        return KnowledgeEntry(
-            id=int(payload["id"]),
-            category=payload["category"],
-            keywords=list(payload.get("keywords") or []),
-            content=str(payload["content"]),
-            notes=payload.get("notes"),
-            created_at=payload["created_at"],
-            updated_at=payload["updated_at"],
+        updated = await self._store.update_row(
+            kid,
+            content=content,
+            keywords=keywords,
+            category=category,
+            notes=notes,
         )
-
-    async def close(self) -> None:
-        """关闭连接池并清理资源。"""
-        errors: list[BaseException] = []
-
-        if self._embedding_service is not None:
-            try:
-                await self._embedding_service.cleanup()
-                state.logger.info("[Komari Knowledge] 独立嵌入服务已关闭")
-            except Exception as e:
-                errors.append(e)
-                state.logger.exception("[Komari Knowledge] 关闭独立嵌入服务失败")
-            finally:
-                self._embedding_service = None
-
-        if self._pool:
-            try:
-                await self._pool.close()
-                state.logger.info("[Komari Knowledge] 连接池已关闭")
-            except Exception as e:
-                errors.append(e)
-                state.logger.exception("[Komari Knowledge] 关闭连接池失败")
-            finally:
-                self._pool = None
-
-        await self._keyword_index.reset()
-        self._initialized = False
-        if state.engine is self:
-            state.engine = None
-
-        if errors:
-            raise errors[0]
+        if updated:
+            state.logger.info(f"[Komari Knowledge] 更新知识: ID={kid}")
+        return updated
 
 
 def get_engine() -> KnowledgeEngine | None:
@@ -978,16 +485,73 @@ def get_engine() -> KnowledgeEngine | None:
     return state.engine
 
 
-async def initialize_engine() -> KnowledgeEngine:
-    """初始化全局引擎实例。
+async def create_standalone_knowledge_engine(
+    *,
+    pool: Any = None,
+    config: DynamicConfigSchema | None = None,
+    embedding_service: Any = None,
+    logger: logging.Logger | None = None,
+) -> KnowledgeEngine:
+    """ADR-0020 显式独立（非 NoneBot）构造工厂。
+
+    调用方显式传入连接池、配置对象与/或独立嵌入服务，本工厂不做任何框架
+    探测；缺省使用共享 ORM 连接池、Schema 默认配置与 dotenv 构造的独立
+    嵌入服务。
+    """
+    resolved_pool = pool if pool is not None else get_shared_orm_connection_pool()
+    resolved_config = config if config is not None else DynamicConfigSchema()
+    resolved_logger = logger or state.logger
+
+    service = embedding_service
+    if service is None:
+        from komari_bot.plugins.embedding_provider import (
+            create_standalone_embedding_service,
+        )
+
+        service = await create_standalone_embedding_service(
+            "Komari Knowledge",
+            pool=resolved_pool,
+        )
+
+    store = HybridRetrievalStore(
+        descriptor=KNOWLEDGE_RETRIEVAL_DESCRIPTOR,
+        pool=resolved_pool,
+        embed=service.embed,
+        config_reader=lambda: resolved_config,
+        expected_dimension_reader=lambda: int(service.config.embedding_dimension),
+        logger=resolved_logger,
+    )
+    return KnowledgeEngine(store=store, embedding_service=service)
+
+
+async def initialize_engine(
+    build_engine: Callable[[], KnowledgeEngine],
+) -> KnowledgeEngine:
+    """在全局单飞锁内构造并初始化全局引擎实例。
+
+    构造方式由插件入口显式注入（NoneBot 运行期用全局服务，独立运行期用
+    :func:`create_standalone_knowledge_engine`），引擎模块不再读取任何模块级
+    全局依赖；初始化失败不保留半成品实例。
 
     Returns:
         引擎实例
     """
-    async with _get_engine_initialize_lock():
+    async with state.initialize_lock.get():
         if state.engine is None:
-            engine = KnowledgeEngine()
-            await engine.initialize()
+            engine = build_engine()
+            try:
+                await engine.initialize()
+            except Exception:
+                await _discard_failed_engine(engine)
+                raise
             state.engine = engine
 
     return state.engine
+
+
+async def _discard_failed_engine(engine: KnowledgeEngine) -> None:
+    """初始化失败时尽力清理半成品引擎，且不覆盖原始异常。"""
+    try:
+        await engine.close()
+    except Exception:
+        state.logger.exception("[Komari Knowledge] 初始化失败后的清理失败")

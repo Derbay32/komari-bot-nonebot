@@ -4,15 +4,31 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from komari_bot.plugins.komari_help.engine import HelpEngine
+from komari_bot.plugins.komari_help import engine as help_engine_module
 from komari_bot.plugins.komari_help.scanner import (
     HelpScanAlreadyRunningError,
     scan_and_sync,
 )
+from tests.db.hybrid_retrieval_support import FakePool
+from tests.komari_help.help_engine_support import (
+    RecordingEmbeddingService,
+    build_help_engine,
+    configured_help_schema,
+)
+
+if TYPE_CHECKING:
+    from komari_bot.plugins.komari_help.engine import HelpEngine
+
+
+@pytest.fixture(autouse=True)
+def _inject_config_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    """进程级配置读取器由插件入口显式装配；测试同模式显式注入。"""
+    config = configured_help_schema()
+    monkeypatch.setattr(help_engine_module.state, "config_reader", lambda: config)
 
 
 class _FakeScanLeaseEngine:
@@ -89,9 +105,6 @@ def test_scan_and_sync_rebuilds_keyword_index_once(
             self.sync_calls.append(kwargs)
             return kwargs["plugin_name"] == "demo_plugin"
 
-        async def _build_keyword_index(self) -> None:
-            self.index_rebuild_count += 1
-
     monkeypatch.setattr(
         "komari_bot.plugins.komari_help.scanner.get_loaded_plugins",
         lambda: plugins,
@@ -147,9 +160,6 @@ def test_scan_and_sync_skips_disabled_plugins(
             self.sync_calls.append(kwargs)
             return True
 
-        async def _build_keyword_index(self) -> None:
-            self.index_rebuild_count += 1
-
     monkeypatch.setattr(
         "komari_bot.plugins.komari_help.scanner.get_loaded_plugins",
         lambda: plugins,
@@ -168,26 +178,27 @@ def test_scan_and_sync_skips_disabled_plugins(
     assert engine.index_rebuild_count == 1
 
 
-def test_sync_auto_generated_help_returns_false_for_disabled_plugin(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    engine = HelpEngine()
-
-    monkeypatch.setattr(
-        "komari_bot.plugins.komari_help.engine.get_disabled_auto_help_plugins",
-        lambda: {"demo_plugin"},
+async def test_sync_auto_generated_help_returns_false_for_disabled_plugin() -> None:
+    pool = FakePool()
+    service = RecordingEmbeddingService()
+    engine = build_help_engine(
+        pool=pool,
+        embedding_service=service,
+        config=configured_help_schema(disabled_auto_help_plugins=["demo_plugin"]),
     )
+    await engine.initialize()
+    pool.statements.clear()
 
-    changed = asyncio.run(
-        engine.sync_auto_generated_help(
-            plugin_name="demo_plugin",
-            title="演示插件",
-            content="/demo help",
-            keywords=["演示", "帮助"],
-        )
+    changed = await engine.sync_auto_generated_help(
+        plugin_name="demo_plugin",
+        title="演示插件",
+        content="/demo help",
+        keywords=["演示", "帮助"],
     )
 
     assert changed is False
+    assert service.embed_calls == []
+    assert pool.statements == []
 
 
 def test_scan_and_sync_rebuilds_index_when_only_disabled_cleanup_happens(
@@ -209,9 +220,6 @@ def test_scan_and_sync_rebuilds_index_when_only_disabled_cleanup_happens(
 
         async def sync_auto_generated_help(self, **_kwargs: object) -> bool:
             raise AssertionError
-
-        async def _build_keyword_index(self) -> None:
-            self.index_rebuild_count += 1
 
     monkeypatch.setattr(
         "komari_bot.plugins.komari_help.scanner.get_loaded_plugins",

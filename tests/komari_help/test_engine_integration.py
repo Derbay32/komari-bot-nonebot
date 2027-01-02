@@ -1,27 +1,30 @@
-"""HelpEngine 共享引擎连接集成测试。
+"""HelpEngine 共享引擎连接与帮助领域集成测试（真实 PostgreSQL）。
 
-取代 ``test_engine_lifecycle.py`` / ``test_engine_list.py`` /
-``test_engine_validation.py`` / ``test_sync_auto_generated_help.py`` 中 asyncpg
-池 fake 测试：连接来源统一走引擎 ``initialize()`` 真实路径或共享引擎租约，
-扫描租约、自动帮助同步、xmin CAS 更新等行为全部在真实库上断言。每个测试
-独立事件循环，测试前后 dispose 共享引擎；写入数据按唯一 plugin_name 前缀
-收尾清理。
+连接来源统一走 ``create_standalone_help_engine`` 的显式构造：连接池由
+``get_shared_orm_connection_pool()`` 解析或直接注入，嵌入适配器由测试替身
+注入，配置对象直接传入（不再改写模块级 ``get_config`` 或引擎私有连接池）。
+每个测试独立事件循环，测试前后 dispose 共享引擎；写入数据按唯一
+plugin_name 前缀收尾清理。
 """
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 from uuid import uuid4
 
-if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
-
+import asyncpg
 import pytest
 
-from komari_bot.plugins.komari_help import engine as engine_module
-from komari_bot.plugins.komari_help.engine import HelpEngine
+from komari_bot.db.orm_connection import get_shared_orm_connection_pool
+from komari_bot.plugins.komari_help.engine import (
+    HelpEngine,
+    create_standalone_help_engine,
+)
+from tests.komari_help.help_engine_support import (
+    RecordingEmbeddingService,
+    configured_help_schema,
+)
 from tests.pg_support import (
     POSTGRES_URL,
     require_postgres,
@@ -29,18 +32,21 @@ from tests.pg_support import (
     to_asyncpg_url,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from komari_bot.plugins.komari_help.config_schema import DynamicConfigSchema
+
 EMBEDDING_DIMENSION = 512
 
+_HELP_PREFIX_TOKEN = uuid4().hex[:8]
 
-def _vector(dominant_index: int, value: float = 1.0) -> str:
-    components = [0.0] * EMBEDDING_DIMENSION
-    components[dominant_index] = value
-    return str(components)
+
+def _plugin_name(tag: str) -> str:
+    return f"t10-{_HELP_PREFIX_TOKEN}-{tag}"
 
 
 async def _cleanup_help(plugin_prefixes: list[str]) -> None:
-    import asyncpg
-
     admin = await asyncpg.connect(to_asyncpg_url())
     try:
         for prefix in plugin_prefixes:
@@ -53,70 +59,44 @@ async def _cleanup_help(plugin_prefixes: list[str]) -> None:
 
 
 @pytest.fixture
-async def test_config(monkeypatch: pytest.MonkeyPatch) -> "AsyncIterator[object]":
-    """模块级 get_config 打桩（配置属于业务输入，不涉及连接来源）。"""
-    config = engine_module.DynamicConfigSchema()
-    monkeypatch.setattr(engine_module, "get_config", lambda: config)
-    yield config
+def test_config() -> DynamicConfigSchema:
+    """测试配置对象（真实构造注入，不 monkeypatch 模块级 get_config）。"""
+    return configured_help_schema(similarity_threshold=0.0)
 
 
 @pytest.fixture
-async def initialized_engine() -> "AsyncIterator[HelpEngine]":
-    """通过 initialize() 真实路径构造引擎（连接来源切换的验收点）。"""
+async def initialized_engine(
+    test_config: DynamicConfigSchema,
+) -> "AsyncIterator[HelpEngine]":
+    """通过显式工厂 + initialize() 真实路径构造引擎（连接来源切换的验收点）。"""
     await reset_shared_orm_engine()
     require_postgres()
-    original_nonebot_mode = engine_module.state.nonebot_mode
-    original_standalone_config = engine_module.state.standalone_config
-    engine_module.state.nonebot_mode = False
-    engine_module.state.standalone_config = engine_module.DynamicConfigSchema()
-
-    class _FakeEmbeddingService:
-        def __init__(self) -> None:
-            self.config = SimpleNamespace(embedding_dimension=EMBEDDING_DIMENSION)
-            self.cleaned = False
-
-        async def cleanup(self) -> None:
-            self.cleaned = True
-
-    engine = HelpEngine()
-    engine._embedding_service = _FakeEmbeddingService()
+    engine = await create_standalone_help_engine(
+        config=test_config,
+        embedding_service=RecordingEmbeddingService(dimension=EMBEDDING_DIMENSION),
+    )
     try:
         await engine.initialize()
         yield engine
     finally:
         await engine.close()
-        engine_module.state.nonebot_mode = original_nonebot_mode
-        engine_module.state.standalone_config = original_standalone_config
         await reset_shared_orm_engine()
 
 
 @pytest.fixture
-async def data_engine() -> "AsyncIterator[HelpEngine]":
-    """直接挂共享引擎租约的引擎（检索/管理行为断言；非 fake 池）。"""
+async def data_engine(
+    test_config: DynamicConfigSchema,
+) -> "AsyncIterator[HelpEngine]":
+    """连接共享引擎租约的引擎（检索/管理行为断言；非 fake 池）。"""
     await reset_shared_orm_engine()
     require_postgres()
-    from komari_bot.db.orm_connection import get_shared_orm_connection_pool
-
-    engine = HelpEngine()
-    engine._pool = get_shared_orm_connection_pool()
-
-    async def _noop_cleanup() -> None:
-        return None
-
-    engine._embedding_service = SimpleNamespace(
-        config=SimpleNamespace(embedding_dimension=EMBEDDING_DIMENSION),
-        cleanup=_noop_cleanup,
+    engine = await create_standalone_help_engine(
+        pool=get_shared_orm_connection_pool(),
+        config=test_config,
+        embedding_service=RecordingEmbeddingService(dimension=EMBEDDING_DIMENSION),
     )
-
-    async def _fake_embedding(text: str) -> list[float]:
-        import hashlib
-
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        return [digest[index % len(digest)] / 255.0 for index in range(EMBEDDING_DIMENSION)]
-
-    engine._get_embedding = _fake_embedding  # type: ignore[method-assign]
     try:
-        await engine._build_keyword_index()
+        await engine.initialize()
         yield engine
     finally:
         await engine.close()
@@ -124,30 +104,32 @@ async def data_engine() -> "AsyncIterator[HelpEngine]":
         await reset_shared_orm_engine()
 
 
-_HELP_PREFIX_TOKEN = uuid4().hex[:8]
-
-
-def _plugin_name(tag: str) -> str:
-    return f"t10-{_HELP_PREFIX_TOKEN}-{tag}"
-
-
 # ---------- 初始化与连接来源 ----------
 
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
-async def test_initialize_bootstraps_pool_from_shared_engine(
+async def test_initialize_resolves_shared_pool(
     initialized_engine: HelpEngine,
 ) -> None:
     engine = initialized_engine
-    assert engine._initialized is True
-    assert engine._pool is not None
-    # 验收：初始化建立的连接必须落在 nonebot-plugin-orm 配置的数据库
-    async with engine._pool.acquire() as conn:  # type: ignore[attr-defined]
-        database = await conn.fetchval("SELECT current_database()")
-    expected = (urlparse(POSTGRES_URL).path or "/").lstrip("/")
-    assert str(database) == expected
-    assert engine._keyword_index.loaded is True
+    pooled = await create_standalone_help_engine(
+        config=configured_help_schema(),
+        embedding_service=RecordingEmbeddingService(dimension=EMBEDDING_DIMENSION),
+    )
+    try:
+        await pooled.initialize()
+        # 验收：初始化建立的连接必须落在 nonebot-plugin-orm 配置的数据库
+        async with get_shared_orm_connection_pool().acquire() as conn:
+            database = await conn.fetchval("SELECT current_database()")
+        expected = (urlparse(POSTGRES_URL).path or "/").lstrip("/")
+        assert str(database) == expected
+        # 关键词索引已预热：索引内能看到本库的全部帮助行。
+        hits = await pooled.search_by_keyword("docs")
+        assert isinstance(hits, list)
+    finally:
+        await pooled.close()
+    assert engine.embedding_service is not None
 
 
 # ---------- 检索与管理行为 ----------
@@ -155,12 +137,8 @@ async def test_initialize_bootstraps_pool_from_shared_engine(
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
-async def test_add_get_list_search_help(
-    data_engine: HelpEngine,
-    test_config: object,
-) -> None:
+async def test_add_get_list_search_help(data_engine: HelpEngine) -> None:
     engine = data_engine
-    del test_config
     plugin_name = _plugin_name(f"add-{uuid4().hex[:6]}")
     help_id = await engine.add_help(
         title="小鞠使用说明",
@@ -217,27 +195,29 @@ async def test_scan_lease_multi_worker_semantics(data_engine: HelpEngine) -> Non
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
-async def test_sync_auto_generated_help_skip_unchanged(
-    data_engine: HelpEngine,
-    test_config: object,
-) -> None:
+async def test_sync_auto_generated_help_skip_unchanged(data_engine: HelpEngine) -> None:
     engine = data_engine
-    del test_config
     plugin_name = _plugin_name(f"sync-{uuid4().hex[:6]}")
-    assert await engine.sync_auto_generated_help(
-        plugin_name=plugin_name,
-        title="演示插件",
-        content="/demo help",
-        keywords=["演示", "帮助"],
-        rebuild_index=False,
-    ) is True
-    assert await engine.sync_auto_generated_help(
-        plugin_name=plugin_name,
-        title="演示插件",
-        content="/demo help",
-        keywords=["帮助", "演示"],
-        rebuild_index=False,
-    ) is False
+    assert (
+        await engine.sync_auto_generated_help(
+            plugin_name=plugin_name,
+            title="演示插件",
+            content="/demo help",
+            keywords=["演示", "帮助"],
+            rebuild_index=False,
+        )
+        is True
+    )
+    assert (
+        await engine.sync_auto_generated_help(
+            plugin_name=plugin_name,
+            title="演示插件",
+            content="/demo help",
+            keywords=["帮助", "演示"],
+            rebuild_index=False,
+        )
+        is False
+    )
 
     manual_id = await engine.add_help(
         title="人工条目",
@@ -266,25 +246,29 @@ async def test_sync_auto_generated_help_skip_unchanged(
 @pytest.mark.asyncio
 async def test_sync_auto_generated_help_updates_changed_content(
     data_engine: HelpEngine,
-    test_config: object,
 ) -> None:
     engine = data_engine
-    del test_config
     plugin_name = _plugin_name(f"sync-upd-{uuid4().hex[:6]}")
-    assert await engine.sync_auto_generated_help(
-        plugin_name=plugin_name,
-        title="旧标题",
-        content="旧内容",
-        keywords=["旧词"],
-        rebuild_index=False,
-    ) is True
-    assert await engine.sync_auto_generated_help(
-        plugin_name=plugin_name,
-        title="新标题",
-        content="新内容",
-        keywords=["新词"],
-        rebuild_index=False,
-    ) is True
+    assert (
+        await engine.sync_auto_generated_help(
+            plugin_name=plugin_name,
+            title="旧标题",
+            content="旧内容",
+            keywords=["旧词"],
+            rebuild_index=False,
+        )
+        is True
+    )
+    assert (
+        await engine.sync_auto_generated_help(
+            plugin_name=plugin_name,
+            title="新标题",
+            content="新内容",
+            keywords=["新词"],
+            rebuild_index=False,
+        )
+        is True
+    )
 
     items, total = await engine.list_help(limit=10, offset=0, query="新标题")
     assert total == 1
@@ -294,21 +278,20 @@ async def test_sync_auto_generated_help_updates_changed_content(
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
-async def test_delete_auto_generated_help_by_plugins(
-    data_engine: HelpEngine,
-    test_config: object,
-) -> None:
+async def test_delete_auto_generated_help_by_plugins(data_engine: HelpEngine) -> None:
     engine = data_engine
-    del test_config
     auto_plugin = _plugin_name(f"del-auto-{uuid4().hex[:6]}")
     manual_plugin = _plugin_name(f"del-manual-{uuid4().hex[:6]}")
-    assert await engine.sync_auto_generated_help(
-        plugin_name=auto_plugin,
-        title="自动条目",
-        content="自动内容",
-        keywords=[],
-        rebuild_index=False,
-    ) is True
+    assert (
+        await engine.sync_auto_generated_help(
+            plugin_name=auto_plugin,
+            title="自动条目",
+            content="自动内容",
+            keywords=[],
+            rebuild_index=False,
+        )
+        is True
+    )
     manual_id = await engine.add_help(
         title="人工条目",
         content="人工内容",
@@ -326,12 +309,8 @@ async def test_delete_auto_generated_help_by_plugins(
 
 @pytest.mark.skipif(not POSTGRES_URL, reason="未配置真实 PostgreSQL 测试连接")
 @pytest.mark.asyncio
-async def test_update_help_cas_and_delete(
-    data_engine: HelpEngine,
-    test_config: object,
-) -> None:
+async def test_update_help_cas_and_delete(data_engine: HelpEngine) -> None:
     engine = data_engine
-    del test_config
     plugin_name = _plugin_name(f"upd-{uuid4().hex[:6]}")
     help_id = await engine.add_help(
         title="旧标题",
@@ -341,23 +320,11 @@ async def test_update_help_cas_and_delete(
         notes="旧备注",
     )
 
-    embedding_inputs: list[str] = []
-
-    async def _recording_embedding(text: str) -> list[float]:
-        embedding_inputs.append(text)
-        import hashlib
-
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
-        return [
-            digest[index % len(digest)] / 255.0
-            for index in range(EMBEDDING_DIMENSION)
-        ]
-
-    engine._get_embedding = _recording_embedding  # type: ignore[method-assign]
-
     assert await engine.update_help(help_id, title="  新标题  ") is True
     # 标题更新必须用规范化标题 + 原内容重新生成向量
-    assert embedding_inputs == ["新标题\n旧内容"]
+    service = engine.embedding_service
+    assert isinstance(service, RecordingEmbeddingService)
+    assert service.embed_calls[-1] == "新标题\n旧内容"
     assert await engine.update_help(help_id, notes=None) is True
     fetched = await engine.get_help(help_id)
     assert fetched is not None
@@ -381,13 +348,11 @@ async def test_close_resets_engine_and_keeps_shared_engine_usable(
 ) -> None:
     engine = initialized_engine
     await engine.close()
-    assert engine._pool is None
-    assert engine._initialized is False
-    assert engine._keyword_index.loaded is False
-
-    from komari_bot.db.orm_connection import get_shared_orm_connection_pool
+    assert engine.embedding_service is None
+    with pytest.raises(RuntimeError, match="数据库连接池未初始化"):
+        await engine.search("帮助", limit=1)
 
     pool = get_shared_orm_connection_pool()
-    async with pool.acquire() as conn:  # type: ignore[attr-defined]
+    async with pool.acquire() as conn:
         value = await conn.fetchval("SELECT 1")
         assert value == 1

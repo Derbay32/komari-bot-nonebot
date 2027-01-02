@@ -2,37 +2,38 @@
 
 The permanent regression drives the real chat core, the real prompt builder,
 the actual public ``komari_knowledge.search_knowledge`` wrapper and the actual
-``KnowledgeEngine``. Only the external SDK/DB/embedding boundaries are
-substituted.
+``KnowledgeEngine`` built through its public constructor. Only the external
+SDK/DB/embedding boundaries are substituted.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
-from contextlib import asynccontextmanager
-from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from komari_bot.plugins import embedding_provider
+import komari_bot.plugins.komari_knowledge as knowledge_plugin
+from komari_bot.db import versioned_keyword_index as versioned_keyword_index_module
 from komari_bot.plugins.komari_chat.services.dsh_chat_service import (
     ChatSubmissionAdmissionError,
 )
 from komari_bot.plugins.komari_knowledge import engine as engine_module
-from komari_bot.plugins.komari_knowledge.engine import KnowledgeEngine
+from tests.db.hybrid_retrieval_support import FakePool
 from tests.group_admission.chat_admission_support import (
     ScriptedAdjudicate,
     install_scripted_adjudicate,
 )
+from tests.komari_knowledge.knowledge_engine_support import (
+    build_knowledge_engine,
+    configured_schema,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
-
-    from komari_bot.plugins.komari_knowledge.engine import SearchResult
+    from komari_bot.plugins.komari_knowledge.config_schema import DynamicConfigSchema
+    from komari_bot.plugins.komari_knowledge.engine import KnowledgeEngine
 
 _EMBEDDING = [0.1, 0.2, 0.3]
 _KNOWLEDGE_CONTENT = "知识命中"
@@ -44,7 +45,7 @@ _KNOWLEDGE_ROW = {
 }
 
 
-def _config(**overrides: Any) -> SimpleNamespace:
+def _config(**overrides: Any) -> DynamicConfigSchema:
     values: dict[str, Any] = {
         "knowledge_enabled": True,
         "query_rewrite_rules": {},
@@ -54,141 +55,52 @@ def _config(**overrides: Any) -> SimpleNamespace:
         "similarity_threshold": 0.5,
     }
     values.update(overrides)
-    return SimpleNamespace(**values)
+    return configured_schema(**values)
 
 
-class _RecordingPool:
-    """Minimal shared-pool substitute that records query starts."""
-
-    def __init__(
-        self,
-        *,
-        keyword_rows: list[dict[str, Any]] | None = None,
-        vector_rows: list[dict[str, Any]] | None = None,
-    ) -> None:
-        self.queries: list[str] = []
-        self.keyword_rows = list(keyword_rows or [])
-        self.vector_rows = list(vector_rows or [])
-
-    @asynccontextmanager
-    async def acquire(self) -> AsyncIterator["_RecordingConnection"]:
-        yield _RecordingConnection(self)
-
-    @property
-    def vector_queries(self) -> list[str]:
-        return [query for query in self.queries if "embedding <=>" in query]
-
-
-class _RecordingConnection:
-    def __init__(self, pool: _RecordingPool) -> None:
-        self.pool = pool
-
-    async def fetch(
-        self,
-        query: str,
-        *_args: object,
-    ) -> list[dict[str, Any]]:
-        self.pool.queries.append(query)
-        if "embedding <=>" in query:
-            return list(self.pool.vector_rows)
-        return list(self.pool.keyword_rows)
-
-
-class _KeywordIndex:
-    """Loaded in-memory keyword index with optional async refresh hook."""
-
-    def __init__(
-        self,
-        entries: dict[str, set[int]] | None = None,
-        *,
-        on_ensure: Any = None,
-    ) -> None:
-        self.loaded = entries is not None
-        self.entries = entries or {}
-        self.on_ensure = on_ensure
-        self.ensure_calls = 0
-
-    async def ensure_fresh(self, _pool: Any, _loader: Any) -> bool:
-        self.ensure_calls += 1
-        if self.on_ensure is not None:
-            await self.on_ensure()
-        return False
-
-
-class _DriverStub:
-    """NoneBot driver substitute for loading the real public wrapper module."""
-
-    def on_startup(self, callback: Any) -> Any:
-        return callback
-
-    def on_shutdown(self, callback: Any) -> Any:
-        return callback
-
-
-def _load_public_wrapper(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """Execute the real package entry module without plugin-startup side effects."""
-    import nonebot
-
-    monkeypatch.setattr(nonebot, "get_driver", lambda: _DriverStub())
-    package_dir = (
-        Path(__file__).resolve().parents[2]
-        / "komari_bot"
-        / "plugins"
-        / "komari_knowledge"
+def _install_public_config(monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> None:
+    """给真实 ``komari_knowledge`` 顶层包装面装配动态配置替身。"""
+    monkeypatch.setattr(
+        knowledge_plugin,
+        "config_manager",
+        SimpleNamespace(get=lambda: _config(**overrides)),
     )
-    package_name = "komari_bot.plugins.komari_knowledge"
-    previous_package = sys.modules.get(package_name)
-    spec = importlib.util.spec_from_file_location(
-        package_name,
-        package_dir / "__init__.py",
-        submodule_search_locations=[str(package_dir)],
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[package_name] = module
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        if previous_package is None:
-            sys.modules.pop(package_name, None)
-        else:
-            sys.modules[package_name] = previous_package
-    return module
 
 
 @pytest.fixture
 def actual_wrapper(monkeypatch: pytest.MonkeyPatch) -> Any:
-    return _load_public_wrapper(monkeypatch)
+    """真实的 ``komari_knowledge`` 顶层包装面（已装配动态配置替身）。"""
+    _install_public_config(monkeypatch)
+    return knowledge_plugin
 
 
-def _build_engine(
-    monkeypatch: pytest.MonkeyPatch,
+async def _build_engine(
     *,
     embedding_calls: list[str],
-    config: SimpleNamespace | None = None,
-    pool: _RecordingPool | None = None,
-    index: _KeywordIndex | None = None,
+    config: Any = None,
+    pool: FakePool | None = None,
+    keyword_index_rows: Any = None,
 ) -> KnowledgeEngine:
-    monkeypatch.setattr(engine_module, "get_config", lambda: config or _config())
-    monkeypatch.setattr(engine_module.state, "nonebot_mode", True)
-
     async def _embed(text: str) -> list[float]:
         embedding_calls.append(text)
         return list(_EMBEDDING)
 
-    monkeypatch.setattr(embedding_provider, "embed", _embed)
-    engine = KnowledgeEngine()
-    engine._pool = pool or _RecordingPool()
-    engine._keyword_index = cast("Any", index or _KeywordIndex())
+    resolved_pool = pool if pool is not None else FakePool()
+    if keyword_index_rows is not None:
+        resolved_pool.keyword_index_rows = list(keyword_index_rows)
+    engine = build_knowledge_engine(
+        pool=resolved_pool,
+        config=config or _config(),
+        embed=_embed,
+    )
+    await engine.initialize()
     return engine
 
 
-async def test_engine_guard_false_skips_embedding_and_vector_query(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_engine_guard_false_skips_embedding_and_vector_query() -> None:
     embedding_calls: list[str] = []
-    pool = _RecordingPool()
-    engine = _build_engine(monkeypatch, embedding_calls=embedding_calls, pool=pool)
+    pool = FakePool()
+    engine = await _build_engine(embedding_calls=embedding_calls, pool=pool)
     guard_calls: list[str] = []
 
     def _deny() -> bool:
@@ -203,12 +115,10 @@ async def test_engine_guard_false_skips_embedding_and_vector_query(
     assert pool.vector_queries == []
 
 
-async def test_engine_guard_exception_fails_closed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_engine_guard_exception_fails_closed() -> None:
     embedding_calls: list[str] = []
-    pool = _RecordingPool()
-    engine = _build_engine(monkeypatch, embedding_calls=embedding_calls, pool=pool)
+    pool = FakePool()
+    engine = await _build_engine(embedding_calls=embedding_calls, pool=pool)
 
     def _raise() -> bool:
         raise RuntimeError("admission unavailable")  # noqa: TRY003
@@ -220,12 +130,10 @@ async def test_engine_guard_exception_fails_closed(
     assert pool.vector_queries == []
 
 
-async def test_supplied_query_vector_needs_no_embedding_guard(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_supplied_query_vector_needs_no_embedding_guard() -> None:
     embedding_calls: list[str] = []
-    pool = _RecordingPool()
-    engine = _build_engine(monkeypatch, embedding_calls=embedding_calls, pool=pool)
+    pool = FakePool()
+    engine = await _build_engine(embedding_calls=embedding_calls, pool=pool)
     guard_calls: list[str] = []
 
     def _guard() -> bool:
@@ -245,13 +153,10 @@ async def test_supplied_query_vector_needs_no_embedding_guard(
     assert len(pool.vector_queries) == 1
 
 
-async def test_rewrite_invalidated_vector_rechecks_guard(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_rewrite_invalidated_vector_rechecks_guard() -> None:
     embedding_calls: list[str] = []
-    pool = _RecordingPool()
-    engine = _build_engine(
-        monkeypatch,
+    pool = FakePool()
+    engine = await _build_engine(
         embedding_calls=embedding_calls,
         pool=pool,
         config=_config(query_rewrite_rules={"你好": "改写过"}),
@@ -275,17 +180,15 @@ async def test_rewrite_invalidated_vector_rechecks_guard(
     assert pool.vector_queries == []
 
 
-async def test_keyword_only_fill_never_embeds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_keyword_only_fill_never_embeds() -> None:
     embedding_calls: list[str] = []
-    pool = _RecordingPool(keyword_rows=[_KNOWLEDGE_ROW])
-    index = _KeywordIndex({"你好": {7}})
-    engine = _build_engine(
-        monkeypatch,
+    pool = FakePool(
+        keyword_rows=[_KNOWLEDGE_ROW],
+    )
+    engine = await _build_engine(
         embedding_calls=embedding_calls,
         pool=pool,
-        index=index,
+        keyword_index_rows=[{"id": 7, "keywords": ["你好"]}],
         config=_config(layer1_limit=1, layer2_limit=2, total_limit=1),
     )
     guard_calls: list[str] = []
@@ -301,20 +204,15 @@ async def test_keyword_only_fill_never_embeds(
     assert guard_calls == []
     assert embedding_calls == []
     assert pool.vector_queries == []
-    assert index.ensure_calls == 1
 
 
-async def test_denied_vector_keeps_keyword_results(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_denied_vector_keeps_keyword_results() -> None:
     embedding_calls: list[str] = []
-    pool = _RecordingPool(keyword_rows=[_KNOWLEDGE_ROW])
-    index = _KeywordIndex({"你好": {7}})
-    engine = _build_engine(
-        monkeypatch,
+    pool = FakePool(keyword_rows=[_KNOWLEDGE_ROW])
+    engine = await _build_engine(
         embedding_calls=embedding_calls,
         pool=pool,
-        index=index,
+        keyword_index_rows=[{"id": 7, "keywords": ["你好"]}],
         config=_config(layer1_limit=1, layer2_limit=1, total_limit=2),
     )
     guard_calls: list[str] = []
@@ -336,8 +234,8 @@ async def test_public_wrapper_forwards_embedding_guard(
     actual_wrapper: Any,
 ) -> None:
     embedding_calls: list[str] = []
-    pool = _RecordingPool()
-    engine = _build_engine(monkeypatch, embedding_calls=embedding_calls, pool=pool)
+    pool = FakePool()
+    engine = await _build_engine(embedding_calls=embedding_calls, pool=pool)
     monkeypatch.setattr(engine_module.state, "engine", engine)
     guard_calls: list[str] = []
 
@@ -362,8 +260,8 @@ async def test_independent_knowledge_caller_without_guard_still_embeds(
     actual_wrapper: Any,
 ) -> None:
     embedding_calls: list[str] = []
-    pool = _RecordingPool(vector_rows=[_KNOWLEDGE_ROW])
-    engine = _build_engine(monkeypatch, embedding_calls=embedding_calls, pool=pool)
+    pool = FakePool(vector_rows=[_KNOWLEDGE_ROW])
+    engine = await _build_engine(embedding_calls=embedding_calls, pool=pool)
     monkeypatch.setattr(engine_module.state, "engine", engine)
 
     hits = await actual_wrapper.search_knowledge("你好", limit=3)
@@ -386,10 +284,11 @@ async def _run_chat_knowledge_turn(
 
     admission = ScriptedAdjudicate("admitted")
     install_scripted_adjudicate(monkeypatch, admission)
-    actual_wrapper = _load_public_wrapper(monkeypatch)
+    _install_public_config(monkeypatch)
+    actual_wrapper = knowledge_plugin
     embedding_calls: list[str] = []
-    pool = _RecordingPool(vector_rows=[_KNOWLEDGE_ROW])
-    engine = _build_engine(monkeypatch, embedding_calls=embedding_calls, pool=pool)
+    pool = FakePool(vector_rows=[_KNOWLEDGE_ROW])
+    engine = await _build_engine(embedding_calls=embedding_calls, pool=pool)
     monkeypatch.setattr(engine_module.state, "engine", engine)
 
     generate_calls: list[Any] = []
@@ -473,39 +372,40 @@ async def test_chat_knowledge_after_recall_admitted_embeds_and_injects(
 async def test_revocation_during_async_keyword_refresh_blocks_embedding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """异步索引刷新期间撤权：向量化前的最后一次准入必须失败关闭。"""
     scripted = ScriptedAdjudicate("admitted")
     install_scripted_adjudicate(monkeypatch, scripted)
 
-    async def _revoke_during_refresh() -> None:
+    clock = {"now": monotonic()}
+    monkeypatch.setattr(
+        versioned_keyword_index_module,
+        "monotonic",
+        lambda: clock["now"],
+    )
+
+    def _revoke_during_refresh() -> None:
         scripted.set_state("restricted")
 
-    index = _KeywordIndex(
-        {"你好": set()},
-        on_ensure=_revoke_during_refresh,
-    )
+    pool = FakePool(on_version_check=_revoke_during_refresh)
     embedding_calls: list[str] = []
-    pool = _RecordingPool()
-    engine = _build_engine(
-        monkeypatch,
+    engine = await _build_engine(
         embedding_calls=embedding_calls,
         pool=pool,
-        index=index,
+        keyword_index_rows=[{"id": 7, "keywords": ["你好"]}],
         config=_config(layer1_limit=1),
     )
+    monkeypatch.setattr(engine_module.state, "engine", engine)
+    clock["now"] += 2.0
     guard_calls: list[str] = []
 
     def _live_guard() -> bool:
         guard_calls.append("called")
         return scripted.state == "admitted"
 
-    hits: list[SearchResult] = await engine.search(
-        "你好",
-        limit=3,
-        embedding_guard=_live_guard,
-    )
+    hits = await engine.search("你好", limit=3, embedding_guard=_live_guard)
 
     assert hits == []
-    assert index.ensure_calls == 1
+    assert pool.version_polls == 2, "撤权应发生在一次真实的索引版本轮询之后"
     assert guard_calls == ["called"]
     assert embedding_calls == []
     assert pool.vector_queries == []

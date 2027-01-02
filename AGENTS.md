@@ -54,6 +54,7 @@ komari-bot/
 │   │   ├── orm_connection.py             #   共享引擎的 asyncpg 兼容 raw 连接适配
 │   │   ├── pgvector_schema.py            #   向量列维度校验等辅助
 │   │   ├── vector_sync.py                #   托管向量表（knowledge/help）向量列/索引同步与 CLI
+│   │   ├── hybrid_retrieval.py           #   零 NoneBot 混合向量+关键词检索深模块
 │   │   ├── sql_like_utils.py             #   LIKE 模式转义等 SQL 工具
 │   │   └── versioned_keyword_index.py    #   版本化关键词索引
 │   ├── decision/                         # 判定纯契约（无 NoneBot / SDK 依赖）

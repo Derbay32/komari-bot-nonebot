@@ -81,7 +81,6 @@ def _ensure_package_shim(plugin_name: str) -> None:
 
 _ensure_package_shim("komari_context")
 _ensure_package_shim("komari_memory")
-_ensure_package_shim("komari_knowledge")
 _ensure_package_shim("komari_management")
 _ensure_package_shim("character_binding")
 _ensure_package_shim("komari_chat")
@@ -527,13 +526,6 @@ _inject_package_exports(
         "HindsightUnavailableError": HindsightUnavailableError,
     },
 )
-_inject_package_exports(
-    "komari_knowledge",
-    {
-        "search_knowledge": _DummyKnowledgePlugin.search_knowledge,
-        "search_by_keyword": _DummyKnowledgePlugin.search_by_keyword,
-    },
-)
 
 
 # ---------------------------------------------------------------------------
@@ -553,12 +545,6 @@ from komari_bot.plugins.character_binding.repair import (
 from komari_bot.plugins.character_binding.repair import (
     set_binding_repair_service as _real_set_binding_repair_service,
 )
-from komari_bot.plugins.komari_knowledge.api import (
-    register_knowledge_api as _real_register_knowledge_api,
-)
-from komari_bot.plugins.komari_knowledge.engine import (
-    get_engine as _real_get_knowledge_engine,
-)
 from komari_bot.plugins.user_ban.api import (
     register_user_ban_api as _real_register_user_ban_api,
 )
@@ -566,13 +552,6 @@ from komari_bot.plugins.user_ban.service import (
     get_service as _real_get_user_ban_service,
 )
 
-_inject_package_exports(
-    "komari_knowledge",
-    {
-        "register_knowledge_api": _real_register_knowledge_api,
-        "get_engine": _real_get_knowledge_engine,
-    },
-)
 _inject_package_exports(
     "user_ban",
     {
