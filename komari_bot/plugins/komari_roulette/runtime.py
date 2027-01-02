@@ -42,7 +42,7 @@ import random
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from nonebot import logger
 from sqlalchemy import text
@@ -56,7 +56,6 @@ from .command_service import RouletteCommandService
 from .config_schema import DynamicConfigSchema
 from .copy_pool import compile_copy_pool
 from .maintenance import RecoveryTickResult, RouletteMaintenance
-from .qq.renderer import build_live_reply_projector
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -69,8 +68,12 @@ if TYPE_CHECKING:
     from komari_bot.plugins.config_manager import ConfigManager
     from komari_bot.plugins.group_admission import QQAdmissionToken
 
-    from .command_service import SessionFactory
-    from .copy_pool import CopyPoolSnapshot
+    from .command_service import (
+        ReplyProjection,
+        ReplyProjectionContext,
+        SessionFactory,
+    )
+    from .copy_pool import CopyPoolSnapshot, CopyRandomSource
     from .domain import ItemType
     from .maintenance import CleanupResult
 
@@ -641,6 +644,23 @@ def _abort_if_stale(still_current: Callable[[], bool]) -> None:
 # ---------------------------------------------------------------------------
 
 
+class LiveReplyProjectorFactory(Protocol):
+    """Composition seam for one receipt body projection.
+
+    The runtime owner drives the lifecycle, the workers and the observation, but
+    it never imports the QQ presentation lane: the composition root supplies how
+    a live copy snapshot becomes a rendered receipt body, so this module stays
+    free of platform, Markdown and keyboard knowledge.
+    """
+
+    def __call__(
+        self,
+        *,
+        snapshot_provider: Callable[[], CopyPoolSnapshot],
+        random_source: CopyRandomSource,
+    ) -> Callable[[ReplyProjectionContext], ReplyProjection]: ...
+
+
 class RouletteRuntime:
     """Own the roulette lifecycle, workers, health counters and observation.
 
@@ -684,6 +704,7 @@ class RouletteRuntime:
     async def create(
         cls,
         *,
+        live_reply_projector_factory: LiveReplyProjectorFactory,
         still_current: Callable[[], bool] = _always_current,
     ) -> RouletteApplication:
         """Assemble the real graph in dependency order.
@@ -697,6 +718,10 @@ class RouletteRuntime:
         graph (real config, no first tick, no business authority).  Neither
         variant installs QQ dispatch or claims success.
 
+        ``live_reply_projector_factory`` is the composition root's presentation
+        seam (see :class:`LiveReplyProjectorFactory`): this module never imports
+        the QQ lane, so it must be supplied on every assembly path.
+
         ``still_current`` is the framework adapter's race guard: a shutdown that
         completed while this assembly was awaiting must never let a late graph
         be installed, so the abort is raised *before* anything is handed back.
@@ -706,7 +731,10 @@ class RouletteRuntime:
         if not await _orm_reachable():
             logger.error("[Roulette] 共享 ORM 尚不可读，故障关闭并等待周期恢复")
             return cls._bootstrap_application(
-                session_factory, STORAGE_UNAVAILABLE_REASON, still_current
+                session_factory,
+                STORAGE_UNAVAILABLE_REASON,
+                still_current,
+                live_reply_projector_factory,
             )
         try:
             config_port = acquire_roulette_config_manager()
@@ -719,19 +747,26 @@ class RouletteRuntime:
                 type(error).__name__,
             )
             return cls._bootstrap_application(
-                session_factory, CONFIG_UNAVAILABLE_REASON, still_current
+                session_factory,
+                CONFIG_UNAVAILABLE_REASON,
+                still_current,
+                live_reply_projector_factory,
             )
         _abort_if_stale(still_current)
         if not await _dependencies_ready():
             logger.error("[Roulette] 依赖尚未就绪，故障关闭并等待周期恢复")
             return cls._degraded_application(
-                config_port, session_factory, still_current
+                config_port,
+                session_factory,
+                still_current,
+                live_reply_projector_factory,
             )
         _abort_if_stale(still_current)
         app = cls._build_application(
             config_port,
             session_factory,
             state=RouletteApplicationState.STARTED,
+            live_reply_projector_factory=live_reply_projector_factory,
         )
         await app.runtime.start()
         if still_current():
@@ -747,13 +782,14 @@ class RouletteRuntime:
         session_factory: SessionFactory,
         *,
         state: RouletteApplicationState,
+        live_reply_projector_factory: LiveReplyProjectorFactory,
     ) -> RouletteApplication:
         """Build one graph around an already-resolved config resource."""
 
         admission = _MaintenanceAdmission()
         service = RouletteCommandService(
             session_factory=session_factory,
-            reply_projector=build_live_reply_projector(
+            reply_projector=live_reply_projector_factory(
                 snapshot_provider=lambda: _snapshot_provider(config_port),
                 random_source=_CopyPoolRandom(),
             ),
@@ -784,10 +820,14 @@ class RouletteRuntime:
         session_factory: SessionFactory,
         reason_code: str,
         still_current: Callable[[], bool],
+        live_reply_projector_factory: LiveReplyProjectorFactory,
     ) -> RouletteApplication:
         lazy = _DeferredConfigResource()
         app = cls._build_application(
-            lazy, session_factory, state=RouletteApplicationState.BOOTSTRAP
+            lazy,
+            session_factory,
+            state=RouletteApplicationState.BOOTSTRAP,
+            live_reply_projector_factory=live_reply_projector_factory,
         )
         _abort_if_stale(still_current)
         app.runtime._record_dependency_fault(reason_code)
@@ -799,11 +839,13 @@ class RouletteRuntime:
         config_port: ConfigManager | _DeferredConfigResource,
         session_factory: SessionFactory,
         still_current: Callable[[], bool],
+        live_reply_projector_factory: LiveReplyProjectorFactory,
     ) -> RouletteApplication:
         app = cls._build_application(
             config_port,
             session_factory,
             state=RouletteApplicationState.DEGRADED,
+            live_reply_projector_factory=live_reply_projector_factory,
         )
         _abort_if_stale(still_current)
         app.runtime._record_dependency_fault(ADMISSION_UNAVAILABLE_REASON)
@@ -1390,6 +1432,7 @@ __all__ = [
     "RUNTIME_STATUS_VALUES",
     "UNEXPECTED_FAULT_REASON",
     "UNKNOWN_RUNTIME_REASON",
+    "LiveReplyProjectorFactory",
     "PendingRefreshUnavailableError",
     "RouletteApplication",
     "RouletteApplicationState",

@@ -22,6 +22,8 @@ from uuid import uuid4
 
 import pytest
 
+from komari_bot.plugins.komari_roulette.qq.renderer import build_live_reply_projector
+
 from .command_support import PG_REQUIRED
 from .tsk279_support import (
     RUNTIME_MODULE,
@@ -420,7 +422,9 @@ async def test_storage_unavailable_is_recorded_at_startup() -> None:
         patch.object(runtime_module, "shared_session_factory", _stub_session_factory),
         patch.object(runtime_module, "_orm_reachable", _never_ready),
     ):
-        app = await api["RouletteRuntime"].create()
+        app = await api["RouletteRuntime"].create(
+            live_reply_projector_factory=build_live_reply_projector,
+        )
     observation = app.runtime.get_observation()
     assert app.state.value == "bootstrap"
     assert observation.runtime_status == "failed"
@@ -444,7 +448,9 @@ async def test_config_unavailable_is_recorded_at_startup() -> None:
         patch.object(runtime_module, "_orm_reachable", _always_ready),
         patch.object(runtime_module, "acquire_roulette_config_manager", failing_acquire),
     ):
-        app = await api["RouletteRuntime"].create()
+        app = await api["RouletteRuntime"].create(
+            live_reply_projector_factory=build_live_reply_projector,
+        )
     observation = app.runtime.get_observation()
     assert app.state.value == "bootstrap"
     assert observation.runtime_reason == "config_unavailable"
@@ -469,7 +475,9 @@ async def test_admission_unavailable_is_recorded_at_startup() -> None:
         ),
         patch.object(runtime_module, "_dependencies_ready", _never_ready),
     ):
-        app = await api["RouletteRuntime"].create()
+        app = await api["RouletteRuntime"].create(
+            live_reply_projector_factory=build_live_reply_projector,
+        )
     observation = app.runtime.get_observation()
     assert app.state.value == "degraded"
     assert observation.runtime_reason == "admission_unavailable"
@@ -561,7 +569,9 @@ async def test_every_closed_fault_code_is_reachable_from_a_real_site() -> None:
         patch.object(runtime_module, "shared_session_factory", _stub_session_factory),
         patch.object(runtime_module, "_orm_reachable", _never_ready),
     ):
-        bootstrap = await api["RouletteRuntime"].create()
+        bootstrap = await api["RouletteRuntime"].create(
+            live_reply_projector_factory=build_live_reply_projector,
+        )
     observed |= set(dict(bootstrap.runtime.snapshot().fault_counts))
     await bootstrap.runtime.close()
 
@@ -576,7 +586,9 @@ async def test_every_closed_fault_code_is_reachable_from_a_real_site() -> None:
             runtime_module, "acquire_roulette_config_manager", failing_acquire
         ),
     ):
-        broken_config = await api["RouletteRuntime"].create()
+        broken_config = await api["RouletteRuntime"].create(
+            live_reply_projector_factory=build_live_reply_projector,
+        )
     observed |= set(dict(broken_config.runtime.snapshot().fault_counts))
     await broken_config.runtime.close()
 
@@ -590,7 +602,9 @@ async def test_every_closed_fault_code_is_reachable_from_a_real_site() -> None:
         ),
         patch.object(runtime_module, "_dependencies_ready", _never_ready),
     ):
-        degraded = await api["RouletteRuntime"].create()
+        degraded = await api["RouletteRuntime"].create(
+            live_reply_projector_factory=build_live_reply_projector,
+        )
     observed |= set(dict(degraded.runtime.snapshot().fault_counts))
     await degraded.runtime.close()
 

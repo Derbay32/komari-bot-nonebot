@@ -10,7 +10,8 @@ This module is deliberately thin.  It owns exactly four framework concerns:
 * APScheduler registration/removal of the two *owned* jobs (a 60-second
   recovery scan and a daily 04:00 retention cron, in the scheduler's own
   deployment timezone) - foreign jobs are never touched;
-* installation/clearing of the deep QQ adapter.
+* installation/clearing of the deep QQ adapter, and the live reply projector the
+  assembly needs, so the runtime owner never imports the QQ lane.
 
 Everything else - the closed reason/status sets, the observation snapshot, the
 dependency-ordered assembly, the single-flight recovery tick, the scan/cleanup
@@ -48,6 +49,7 @@ from .maintenance import (
     RECOVERY_JOB_ID,
 )
 from .qq import clear_roulette_qq_adapter, install_roulette_qq_adapter
+from .qq.renderer import build_live_reply_projector
 from .runtime import (
     RUNTIME_FAILED_REASON,
     RouletteApplication,
@@ -274,7 +276,8 @@ async def _start_application() -> RouletteApplication:
             return _state.app
         generation = _state.generation
         app = await RouletteRuntime.create(
-            still_current=lambda: generation == _state.generation
+            still_current=lambda: generation == _state.generation,
+            live_reply_projector_factory=build_live_reply_projector,
         )
         if generation != _state.generation:
             with suppress(Exception):
