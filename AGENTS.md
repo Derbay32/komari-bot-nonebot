@@ -375,11 +375,13 @@ debug 只返回安全结果，不保留逐轮明细或用量聚合。
 ### 3.4 俄罗斯轮盘 (`komari_roulette`)
 
 - **启动与配置**：`QQ_BOTS` 非空时注册官 Bot 适配器；可信官 Bot 数字 QQ 按 `QQ_OFFICIAL_BOT_QQ_BY_APP` 启动配置。迁移 0019/0020/0021 建立游戏、收据/履约和强类型配置；`roulette_enabled` 默认 false，动态生效。按共享 ORM → 合法配置 → binding/admission → storage/recovery 顺序启动，首次成功恢复前不放行业务。
+- **运行态**：单一深模块 `runtime.py::RouletteRuntime` 唯一拥有闭集状态/原因/故障码（3 状态、8 运行原因、9 故障原因）、依赖序装配、单飞恢复扫描、周期扫描与保留清理驱动、单次有界取消关闭，以及固定 6 键观测快照（无进程级状态持有者）。装配所需的文案投影由组合根经 `LiveReplyProjectorFactory` 注入，运行时模块不 import QQ 通道。9 个故障码全部接到真实失败点，未知异常收敛为 `unexpected_fault`；故障按固定原因聚合，日志只出现常量标签与异常类型名，绝不出现正文、`repr`、群/成员标识或凭据。`lifecycle.py` 只保留 driver 启动/关闭各一次、两个自有 APScheduler 任务（60 秒扫描 + 调度器时区 04:00 清理）与 QQ 适配器装卸。
 - **领域与事务**：2～6 人、6 发弹仓、15 分钟绝对行动期限；稳定 `join_seq` 不重排或复用。开始时冻结名字、编号顺序与道具权重。命令、收据、游戏状态和胜场通过 PG 事务/约束/锁/CAS 一致提交，不新增轮盘专用 Redis 依赖。
-- **QQ 交互**：仅群 @ `/轮盘 …`，目标用稳定玩家编号，不依赖第二个 mention。按钮只填入命令，用户手动发送才执行。终局为完整普通单段，无引用/粗体/按钮；提及使用胜者已知 OpenID，不从昵称猜测。
+- **QQ 交互**：仅群 @ `/轮盘 …`，目标用稳定玩家编号，不依赖第二个 mention。单一深模块 `qq/adapter.py` 独占准入交接、观测预读、前门/群锁内/发送前逐效果复查与一次性投递顺序（build → claim → 本地 → 效果 → DB 时钟窗口 → 窗口后本地 → send → mark），`QQMessageSender` 是唯一平台接缝；未安装适配器时 matcher 完全静默。按钮只填入命令，用户手动发送才执行。终局为完整普通单段，无引用/粗体/按钮；提及使用胜者已知 OpenID，不从昵称猜测。
 - **一次履约**：领域提交后冻结文案与投影；配置变化不重渲染旧收据。发送开始后异常、取消或缺失合法平台 ID 保持 UNKNOWN / `PENDING_CONFIRMATION`，不得回滚领域事实、重抽、重发或猜测确认。后台无合法入站消息 ID 不创建群消息 outbox。
-- **恢复与清理**：关闭开关不暂停绝对期限；受限群不推进，恢复后只处理旧当前玩家一次，下一人取得完整 15 分钟。每 60 秒小批扫描，每日调度器时区 04:00 清理，PG UTC 比较保留边界；收据/履约 7 天，cancelled/expired/failed 30 天，completed/结果玩家/胜场长期保留，waiting/active 不清理。关闭先撤权和调度，再有界收束自有工作，不 dispose 共享 ORM。
+- **恢复与清理**：关闭开关不暂停绝对期限；受限群不推进，恢复后只处理旧当前玩家一次，下一人取得完整 15 分钟。每 60 秒小批扫描，每日调度器时区 04:00 清理，PG UTC 比较保留边界；收据/履约 7 天，cancelled/expired/failed 30 天，completed/结果玩家/胜场长期保留，waiting/active 不清理。保留清理是 ADR-0012 `TECHNICAL_CLEANUP`：只取群作用域锁，不做群准入复查。关闭先撤权和调度，再有界收束自有工作，不 dispose 共享 ORM。
 - **控制面**：`/api/v2/komari-roulette/status` 与 `/leaderboards/{inspect,rebuild}`；read/manage 分权。仅按 completed 真源校验/重建，不提供任意加分、重置、恢复发送或强制终局。`latest_scan/latest_cleanup` 是结果计数，不是时间戳。
+- **导出边界**：顶层包面只导出四个外部消费符号 `GroupRef` / `PostgresRouletteStorage` / `get_roulette_observation` / `register_roulette_management_api`（ADR-0006）；其余内部类型一律从 `command_service` / `domain` / `mapper` / `storage` 定义子模块引用。`tests/komari_roulette/test_export_boundaries.py` 静态守护导出面、跨插件深导入与已删除模块。
 - **交付边界**：Huly `komari-bot` 团队空间的[升级运维手册](https://huly.derbaynas.top:2096/workbench/derbaysworkspace/document/6aaa95dd649daed23e114cfa)记录升级、旧名主动迁移、运维与最终 QQ 样本；自动化及旧原型不代替当前部署版本的真实 QQ 展示/通知验收。
 
 ### 4. Hindsight 共享长期记忆 (`komari_memory`)
@@ -832,4 +834,4 @@ KOMARI_TEST_POSTGRES_URL=postgresql+asyncpg://user:pass@host:5432/komari_bot_tes
 
 ---
 
-*本文件由 AI 生成于 2026-04-26，最后更新于 TSK-265（封堵 `komari_debug` 全部跨插件深导入、聊天顶层调试入口收口引用/图片补取、受限群调试回复与调试总结完全静默、总结业务异常细分安全错误码、共享上下文配置改走 `komari_context` 顶层暴露面）。发现不一致请以实际代码为准并更新本文档。*
+*本文件由 AI 生成于 2026-04-26，最后更新于 TSK-270（收窄 `komari_roulette` 顶层导出面至四个外部消费符号并新增静态导出/导入边界守卫，记录单深模块 `RouletteRuntime` 的 9 个故障码与有界取消关闭、薄 `lifecycle.py`、单一深 `qq/adapter.py` 与 `QQMessageSender` 平台接缝）。发现不一致请以实际代码为准并更新本文档。*
